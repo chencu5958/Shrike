@@ -184,22 +184,29 @@ local KEEP_S = 600.0 -- the game does not clean the crew up for this long
 local DRIVE_FLAGS = 0xC0236 -- viDuty's Code 3 driving
 local DRIVE_V = 30.0
 local TOW_V = 16.0 -- the tow truck drives as traffic does
+-- near_max: the longest list the game's near-point lookup gave this session
+-- (logged when a unit finds nothing); older: units from earlier calls.
+local COUNT = { near_max = 0, older = 0 }
 local WANDER_FLAGS = 0x36
 
 local ped_type: number? = nil -- the _GET_ENTITIES_NEAR_POINT type that lists people (1 or 3)
 
 -- Entities of a kind within r of a point (the game's list in an itemset made
--- and destroyed in this call), with their models (upper case).
+-- and destroyed in this call), with their models (upper case). Past 12 m it
+-- also asks at a quarter and half of r: by a busy road the 40 m list left out
+-- a hurt man 6 m away and the burning car (live 2026-12-19; a capped list?).
 local function near(kind: number, x: number, y: number, z: number, r: number, getter_name: string?): { [string]: string }
 	local found: { [string]: string } = {}
+	local getter = getter_name
+		or if kind == VEHICLES then "MISC::_GET_VEHICLE_FROM_INDEXED_ITEM" else "MISC::_GET_PED_FROM_INDEXED_ITEM"
+	for _, rr in (if r > 12 then { r * 0.25, r * 0.5, r } else { r }) do
 	local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
 	if not ok_set then
 		return found
 	end
-	local getter = getter_name
-		or if kind == VEHICLES then "MISC::_GET_VEHICLE_FROM_INDEXED_ITEM" else "MISC::_GET_PED_FROM_INDEXED_ITEM"
-	if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", x, y, z, r, set, kind) then
+	if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", x, y, z, rr, set, kind) then
 		local ok_n, n = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
+		if ok_n and type(n) == "number" and n > COUNT.near_max then COUNT.near_max = n end
 		if ok_n and type(n) == "number" then
 			for i = 0, n - 1 do
 				local ok_i, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
@@ -214,6 +221,7 @@ local function near(kind: number, x: number, y: number, z: number, r: number, ge
 		end
 	end
 	call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
+	end
 	return found
 end
 
@@ -1174,7 +1182,6 @@ local function finish(u: Unit, why: string)
 end
 
 local AGAIN_S = 60.0 -- the same service can be called again this long after
-local older = 0
 
 local function send(svc: Service): boolean
 	local cur = units[svc.key]
@@ -1183,8 +1190,8 @@ local function send(svc: Service): boolean
 			return false
 		end
 		-- A second call: the first unit carries on under another key, a new one comes.
-		older += 1
-		units[svc.key .. "#" .. older] = cur
+		COUNT.older += 1
+		units[svc.key .. "#" .. COUNT.older] = cur
 		log(svc.key .. ": called again, another unit comes")
 	end
 	local car_model, preset, look, crew, who = svc.car, svc.preset, nil :: { number }?, svc.crew, "the default"
@@ -1261,8 +1268,8 @@ local function send_extra(role: string)
 		crew = { ag.officers[math.random(#ag.officers)], ag.officers[math.random(#ag.officers)] }
 		who = ag.name .. " police backup"
 	end
-	older += 1
-	units["police#" .. older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
+	COUNT.older += 1
+	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0, role = role }
 	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
@@ -1326,7 +1333,7 @@ local DRAW_AGAIN_S = 8.0
 local OFFICER_FIGHT = { 7, 17, 23, 141 }
 local ALWAYS_FLEE, NEVER_FLEE, USE_COVER = 8, 2, 102
 local FIRE_M = 40.0
-local HURT_SHARE = 0.75 -- people under this share of their health are patients
+local HURT_SHARE = 0.95 -- people under this share of their health are patients (0.75 missed one at 67 of 150 live)
 local CARE_S = 8.0
 local REACH_M = 2.5
 local NOTHING_S = 20.0 -- nothing to do: they leave after this long
@@ -1728,6 +1735,17 @@ local function hose_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 		if tt.e ~= nil and sc.steps >= 2 and valid(tt.e) then
 			call("FIRE::STOP_ENTITY_FIRE", "h,b,b->", tt.e, false, false)
 		end
+		if sc.steps >= 2 then
+			-- A car's own fire isn't a fire on the ground: the hose puts out cars on fire
+			-- by the spot too (live 2026-12-19 a burning car outlasted 14 ground fires).
+			for v in near(VEHICLES, tt.x, tt.y, tt.z, HOSE.near_m + 2) do
+				local _, on = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", v)
+				if on == true then
+					call("FIRE::STOP_ENTITY_FIRE", "h,b,b->", v, false, false)
+					log("fire unit: a car on fire put out")
+				end
+			end
+		end
 	end
 end
 
@@ -1774,6 +1792,14 @@ local function fire_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 			log("fire unit: put out what was left")
 			call("FIRE::STOP_FIRE_IN_RANGE", "v3,f32->", site.x, site.y, site.z, FIRE_M)
 			call("FIRE::STOP_FIRE_IN_RANGE", "v3,f32->", px, py, pz, FIRE_M)
+			local things = 0
+			for _, b in burning(u, ped, px, py, pz) do
+				if b.e ~= nil and valid(b.e) then
+					call("FIRE::STOP_ENTITY_FIRE", "h,b,b->", b.e, false, false)
+					things += 1
+				end
+			end
+			if things > 0 then log(string.format("fire unit: %d things on fire put out too", things)) end
 		end
 		return true
 	end
@@ -1938,7 +1964,17 @@ local TOWK = {
 		0x938581E5, 0x13391A09, 0x41E1775D, 0xA2D2ECC9, 0x7CA87402, 0x689467FE },
 	contact = nil :: number?, -- the Tow Truck contact
 	next_try = 0.0,
+	-- The game's hook takes the car for the hook-up (it looks right), but twice
+	-- live it let go 150-190 m into the drive: for the drive it's fixed behind.
+	fix_for_drive = true,
+	fix = nil :: any,
 }
+-- The car fixed behind the truck, level with it: its middle ahead_m behind the
+-- truck's, at the height difference the two had on the ground (t.dz).
+TOWK.fix = function(t: any, car: string, truck: string): boolean
+	return (call("ENTITY::ATTACH_ENTITY_TO_ENTITY", "h,h,i32,v3,v3,b,b,b,b,i32->", car, truck, -1,
+		0.0, -TOWK.ahead_m, t.dz or 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2))
+end
 -- The police impound lots (the game's map points), the nearest one it goes to.
 local IMPOUND = {
 	{ -2546.4, 7919.4, 26.1 }, { -2888.3, 4299.7, 24.3 }, { -7095.4, 248.7, 7.4 }, { -2678.0, -3583.6, 8.0 },
@@ -2159,6 +2195,8 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		-- says is a tow truck; else the hook's own attach (which checks).
 		call("VEHICLE::SET_VEHICLE_DISABLE_TOWING", "h,b->", car, false)
 		call("VEHICLE::SET_VEHICLE_TOW_TRUCK_ARM_POSITION", "h,f32->", truck, 0.0)
+		local _, _, tz0 = position(truck :: string)
+		if tz0 ~= nil then t.dz = math.clamp(cz - tz0, -1.0, 1.0) end -- both on the ground still
 		local _, is_tow = call("VEHICLE::_VEHICLE_IS_TOW_TRUCK", "h->b", truck)
 		t.is_tow = is_tow == true
 		if is_tow == true then
@@ -2186,8 +2224,7 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		elseif OPT.tow_fixed then
 			-- The hook won't take it: the car is carried fixed behind the truck instead
 			-- (ATTACH_ENTITY_TO_ENTITY, as viDuty attaches its dog to a car).
-			local ok = call("ENTITY::ATTACH_ENTITY_TO_ENTITY", "h,h,i32,v3,v3,b,b,b,b,i32->", car, truck, -1,
-				0.0, -TOWK.ahead_m, 0.35, 0.0, 0.0, 0.0, false, false, false, false, 2)
+			local ok = TOWK.fix(t, car, truck :: string)
 			log("tow: the hook did not take: the car is fixed behind the truck instead" .. (if ok then "" else " (failed)"))
 			t.fixed = ok
 			t.stage = "leave"
@@ -2206,6 +2243,20 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	if t.stage == "board" then
 		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, truck)
 		if (ok and seated == true) or clock - t.at >= 25 then
+			if t.hooked and OPT.tow_fixed and TOWK.fix_for_drive and car ~= nil and valid(car) then
+				-- Off the hook, then (a poll later, once the game has let go) fixed behind.
+				if t.unhook_at == nil then
+					call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car)
+					t.unhook_at = clock
+					return
+				elseif clock - t.unhook_at < 0.5 then
+					return
+				end
+				t.hooked = false
+				t.fixed = TOWK.fix(t, car, truck :: string)
+				log(if t.fixed then "tow: off the hook, fixed behind the truck for the drive"
+					else "tow: off the hook, but it would not go on behind: the truck leaves without it")
+			end
 			if t.hooked or t.fixed then
 				local best, best_d = IMPOUND[1], math.huge
 				for _, l in IMPOUND do
@@ -2236,8 +2287,7 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			log(string.format("tow: the car came off the hook (%.0f m out, the truck at %.0f m/s, the car %.0f m from it)",
 				if from ~= nil then dist(tx, ty, from[1], from[2]) else -1, if type(speed) == "number" then speed else -1, gap))
 			if OPT.tow_fixed and gap <= 30 then
-				local ok = call("ENTITY::ATTACH_ENTITY_TO_ENTITY", "h,h,i32,v3,v3,b,b,b,b,i32->", car, truck, -1,
-					0.0, -TOWK.ahead_m, 0.35, 0.0, 0.0, 0.0, false, false, false, false, 2)
+				local ok = TOWK.fix(t, car, truck :: string)
 				if ok then
 					t.hooked, t.fixed, t.dropped = false, true, false
 					log("tow: the car is fixed behind the truck instead")
@@ -2426,6 +2476,19 @@ local function unit_poll(u: Unit, ped: string)
 		if done or clock - u.since >= MAX_SCENE_S or far then
 			log(string.format("%s unit: %s", svc.key, if far then "you left" elseif done then
 				(if sc.acted then "all clear" else "nothing going on") else "time is up"))
+			if done and not sc.acted and svc.key == "ems" then
+				-- Why: who was by you and how hurt (the game's longest near list so far).
+				local seen, worst, share = 0, "", 2.0
+				for _, p in people_near(px, py, pz, FIRE_M, ped) do
+					seen += 1
+					local ph, pm = health(p)
+					if ph ~= nil and pm ~= nil and ph / pm < share then
+						share, worst = ph / pm, string.format("%d of %d", ph, pm)
+					end
+				end
+				log(string.format("ems unit: %d people within %.0f m, the most hurt %s; longest near list %d",
+					seen, FIRE_M, if worst == "" then "none" else worst, COUNT.near_max))
+			end
 			u.doing = if done and not sc.acted then "all quiet" else "all clear"
 			scene_end(u, ped)
 			if svc.key == "ems" then ems_done(u) end
