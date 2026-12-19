@@ -186,7 +186,7 @@ local DRIVE_V = 30.0
 local TOW_V = 16.0 -- the tow truck drives as traffic does
 -- near_max: the longest list the game's near-point lookup gave this session
 -- (logged when a unit finds nothing); older: units from earlier calls.
-local COUNT = { near_max = 0, older = 0 }
+local COUNT = { near_max = 0, older = 0, patient = nil :: string? } -- patient: named by a test script
 local WANDER_FLAGS = 0x36
 
 local ped_type: number? = nil -- the _GET_ENTITIES_NEAR_POINT type that lists people (1 or 3)
@@ -1847,6 +1847,17 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 					end
 				end
 			end
+			-- Someone a test script named (by handle), if the game's list left them out.
+			local named = COUNT.patient
+			if patient == nil and named ~= nil and valid(named) and not sc.done[named] then
+				local ph, pm = health(named)
+				local x, y = position(named)
+				if (not alive(named) or (ph ~= nil and pm ~= nil and ph < pm * HURT_SHARE))
+					and x ~= nil and y ~= nil and dist(x, y, px, py) < FIRE_M then
+					patient = named
+					log("ems unit: the person the call was about (not in the game's list)")
+				end
+			end
 		end
 		if patient ~= nil then
 			sc.patient, sc.care_from, sc.step_at, sc.since_patient, sc.hold = patient, nil, clock - 99, clock, nil
@@ -3265,6 +3276,10 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 				end
 			end
 			return out
+		elseif cmd == "patient" and type(key) == "string" then
+			COUNT.patient = key
+			log("a test script names who the ambulance is for")
+			return valid(key)
 		elseif cmd == "where" then
 			local ped = me()
 			local x, y, z = nil, nil, nil
