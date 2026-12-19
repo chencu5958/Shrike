@@ -1153,6 +1153,9 @@ type Unit = {
 	why: string?, -- why it went (finish)
 	kind: string?, -- city, town or rural (response time)
 	wait: number?, -- seconds it waited to set off
+	patient: string?, -- ems: who the call was about (named by a test script), looked at first
+	call_at: { number }?, -- where you called from
+	why_not: boolean?, -- ems: already logged why the named patient wasn't taken
 }
 
 local units: { [string]: Unit } = {}
@@ -1234,7 +1237,10 @@ local function send(svc: Service): boolean
 	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0,
-		ready_at = clock + wait, fallbacks = fallbacks, kind = kind, wait = wait }
+		ready_at = clock + wait, fallbacks = fallbacks, kind = kind, wait = wait,
+		patient = if svc.key == "ems" then COUNT.patient else nil,
+		call_at = if px ~= nil and py ~= nil and pz ~= nil then { px, py, pz } else nil }
+	if svc.key == "ems" then COUNT.patient = nil end -- one call's
 	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
 	for _, m in crew do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
@@ -1831,31 +1837,44 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		sc.patient, patient = nil, nil
 	end
 	if patient == nil and u.polls % 2 == 0 then
-		-- You first, then the nearest hurt or fallen person.
-		local h, m = health(ped)
-		if alive(ped) and h ~= nil and m ~= nil and h < m and not sc.done[ped] then
-			patient = ped
-		else
-			local best_d = math.huge
-			for _, p in people_near(px, py, pz, FIRE_M, ped) do
-				if not sc.done[p] then
-					local ph, pm = health(p)
-					local hurt = not alive(p) or (ph ~= nil and pm ~= nil and ph < pm * HURT_SHARE)
-					local x, y = position(p)
-					if hurt and x ~= nil and y ~= nil and dist(x, y, px, py) < best_d then
-						patient, best_d = p, dist(x, y, px, py)
-					end
-				end
+		-- Who the call was about first (named), then you, then the nearest hurt or
+		-- fallen person by you or by where you called from (the game's lists).
+		local function hurt(p: string): boolean
+			if not alive(p) then return valid(p) end
+			local ph, pm = health(p)
+			return ph ~= nil and pm ~= nil and ph < pm * HURT_SHARE
+		end
+		local named = u.patient
+		if named ~= nil and not sc.done[named] then
+			local ok_v, x, y = valid(named), position(named)
+			local ph, pm = health(named)
+			if ok_v and hurt(named) then
+				patient = named
+				log("ems unit: the person the call was about")
+			elseif not u.why_not then
+				u.why_not = true -- why not, once (live run 6 it was never taken)
+				log(string.format("ems unit: the person the call was about is not taken: valid %s, alive %s, health %s of %s, %s m from you",
+					tostring(ok_v), tostring(alive(named)), tostring(ph), tostring(pm),
+					if x ~= nil and y ~= nil then string.format("%.0f", dist(x, y, px, py)) else "?"))
 			end
-			-- Someone a test script named (by handle), if the game's list left them out.
-			local named = COUNT.patient
-			if patient == nil and named ~= nil and valid(named) and not sc.done[named] then
-				local ph, pm = health(named)
-				local x, y = position(named)
-				if (not alive(named) or (ph ~= nil and pm ~= nil and ph < pm * HURT_SHARE))
-					and x ~= nil and y ~= nil and dist(x, y, px, py) < FIRE_M then
-					patient = named
-					log("ems unit: the person the call was about (not in the game's list)")
+		end
+		local h, m = health(ped)
+		if patient == nil and alive(ped) and h ~= nil and m ~= nil and h < m and not sc.done[ped] then
+			patient = ped
+		end
+		if patient == nil then
+			local best_d = math.huge
+			local spots = { { px, py, pz } }
+			local at = u.call_at
+			if at ~= nil and dist(at[1], at[2], px, py) > 10 then table.insert(spots, at) end
+			for _, c in spots do
+				for _, p in people_near(c[1], c[2], c[3], FIRE_M, ped) do
+					if not sc.done[p] and hurt(p) then
+						local x, y = position(p)
+						if x ~= nil and y ~= nil and dist(x, y, px, py) < best_d then
+							patient, best_d = p, dist(x, y, px, py)
+						end
+					end
 				end
 			end
 		end
@@ -3277,7 +3296,7 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 			end
 			return out
 		elseif cmd == "patient" and type(key) == "string" then
-			COUNT.patient = key
+			COUNT.patient = key -- the next ambulance call is about them
 			log("a test script names who the ambulance is for")
 			return valid(key)
 		elseif cmd == "where" then
