@@ -41,6 +41,10 @@ local SETTINGS = {
 	-- Firefighters walk up to each fire and hose it down (false: the fires
 	-- near you just go out once they're there).
 	firefighters_hose = true,
+	-- The fire engine's driver stays in it and sprays each fire with the
+	-- truck's water cannon, as the game's own fire crews do (false: both
+	-- firefighters get out and hose on foot).
+	firetruck_cannon = true,
 
 	-- A "Tow Truck" contact in the phone's Contacts.
 	tow_truck = true,
@@ -83,6 +87,7 @@ local OPT = {
 	} :: { [string]: number },
 	kneel = flag("medics_kneel", true),
 	hose = flag("firefighters_hose", true),
+	cannon = flag("firetruck_cannon", true),
 	tow = flag("tow_truck", true),
 	tow_fixed = flag("tow_fixed_fallback", true),
 }
@@ -1619,6 +1624,8 @@ local HOSE = {
 	step_s = 3.0, -- a fire gets this long of water a step
 	steps = 3, -- steps to put one out (2, 4, then 6 m around it)
 	walk_s = 15.0, -- not there by then: they hose it from where they are
+	cannon_m = 40.0, -- the truck's water cannon reaches a fire this far from the truck
+	cannon_again_s = 4.0, -- the cannon's aim is given again this often
 	give_up_s = 100.0, -- still burning after this: the rest goes out at once
 }
 
@@ -1674,6 +1681,65 @@ local function burning(u: Unit, ped: string, px: number, py: number, pz: number)
 	return out
 end
 
+-- The water cannon: the driver, still in the fire engine, fires its weapon at
+-- the fire (TASK::TASK_VEHICLE_SHOOT_AT_COORD, the game's own task for a
+-- vehicle's weapon). The first time, the driver's vehicle weapon is read and
+-- logged; none, out of reach, or out of the truck: he gets out and hoses on foot.
+local function cannon_off(u: Unit, why: string)
+	local sc = u.scene
+	local g = sc.gunner
+	sc.gunner, sc.cannon_on = nil, false
+	if valid(g) then
+		call("TASK::CLEAR_PED_TASKS", "h,b->", g, false)
+		call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", g, 0, 0)
+	end
+	log("fire unit: water cannon off (" .. why .. "): the driver gets out to hose")
+end
+
+local function cannon_poll(u: Unit, tt: Blaze): boolean
+	local sc = u.scene
+	local g, truck = sc.gunner, u.car
+	if g == nil then return false end
+	if not alive(g) or not valid(truck) then
+		cannon_off(u, "no driver or truck")
+		return false
+	end
+	local ok_in, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", g, truck)
+	if not ok_in or seated ~= true then
+		cannon_off(u, "the driver isn't in the truck")
+		return false
+	end
+	if not sc.cannon_checked then
+		sc.cannon_checked = true
+		local wb = buffer.create(8)
+		local ok_w, has = call("WEAPON::GET_CURRENT_PED_VEHICLE_WEAPON", "h,buf->b", g, wb)
+		local w = buffer.readu32(wb, 0)
+		log(string.format("fire unit: the truck's weapon: %s (%08X)", tostring(ok_w and has), w))
+		if not ok_w or has ~= true then
+			cannon_off(u, "the truck has no weapon for him")
+			return false
+		end
+	end
+	local tx, ty = position(truck :: string)
+	if tx == nil or ty == nil or dist(tx, ty, tt.x, tt.y) > HOSE.cannon_m then
+		if sc.cannon_on then
+			sc.cannon_on = false
+			call("TASK::CLEAR_PED_TASKS", "h,b->", g, false)
+		end
+		return false
+	end
+	if sc.cannon_at == nil or clock - sc.cannon_at >= HOSE.cannon_again_s or sc.cannon_target ~= tt then
+		sc.cannon_at, sc.cannon_target = clock, tt
+		if not sc.cannon_said then
+			sc.cannon_said = true
+			log(string.format("fire unit: water cannon on a fire %.0f m from the truck", dist(tx, ty, tt.x, tt.y)))
+		end
+		call("TASK::TASK_VEHICLE_SHOOT_AT_COORD", "h,v3,f32->", g, tt.x, tt.y, tt.z + 0.5, 0.0)
+		sc.cannon_on = true
+	end
+	return true
+end
+
 -- The crew walks to a fire, faces it and hoses it (the game's hose
 -- scenario); every HOSE.step_s it goes out a ring wider, entities on fire last.
 local function hose_poll(u: Unit, ped: string, px: number, py: number, pz: number, n: number)
@@ -1706,7 +1772,7 @@ local function hose_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 		sc.target, sc.target_at, sc.steps, sc.step_at, sc.hosing = best, clock, 0, clock, {}
 		log(string.format("fire unit: going to %s %.0f m away", if best.e ~= nil then "something on fire" else "a fire", best_d))
 		for i, p in u.crew do
-			if alive(p) then
+			if alive(p) and p ~= sc.gunner then
 				local off = (i - 1) * 2.5 - 1.25
 				call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", p, best.x + off, best.y - 3.0, best.z,
 					2.0, EMPTY_HANDLE, false, 0, -1.0)
@@ -1715,9 +1781,9 @@ local function hose_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 	end
 	local tt = t :: Blaze
 	-- Close enough (or walked long enough): face it and hose it.
-	local hosing = 0
+	local hosing = if cannon_poll(u, tt) then 1 else 0
 	for _, p in u.crew do
-		if alive(p) then
+		if alive(p) and p ~= sc.gunner then
 			local x, y = position(p :: string)
 			local close = x ~= nil and y ~= nil and dist(x, y, tt.x, tt.y) <= HOSE.near_m
 			if (close or clock - sc.target_at >= HOSE.walk_s) and not sc.hosing[p] then
@@ -2475,8 +2541,10 @@ local function unit_poll(u: Unit, ped: string)
 		if cx == nil or cy == nil then return end
 		if dist(cx, cy, px, py) <= ARRIVE_M then
 			lights(car :: string, true, false) -- lights stay on, the siren stops
+			-- A fire engine's driver stays at the water cannon (OPT.cannon).
+			local gunner = if svc.key == "fire" and OPT.cannon and OPT.hose and #u.crew > 1 then u.crew[1] else nil
 			for i, p in u.crew do
-				if valid(p) then
+				if valid(p) and p ~= gunner then
 					show_crew(p :: string, svc.key, i) -- again as they get out
 					call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0)
 				end
@@ -2484,6 +2552,10 @@ local function unit_poll(u: Unit, ped: string)
 			log(string.format("%s unit: on scene after %d s", svc.key, math.floor(clock - u.since)))
 			u.phase, u.polls, u.since = "out", 0, clock
 			scene_start(u, ped, px, py, pz)
+			if gunner ~= nil then
+				u.scene.gunner = gunner
+				log("fire unit: the driver stays at the water cannon")
+			end
 		elseif u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
 			drive_to(u, px, py, pz) -- you moved: the new place
 		elseif u.polls > 360 then
