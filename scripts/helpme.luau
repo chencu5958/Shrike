@@ -1928,6 +1928,7 @@ local TOWK = {
 	hook_s = 4.0, -- the driver at the car's front this long
 	out_s = 60.0, -- you this long in the car: it leaves without it
 	gone_m = 250.0, -- the truck this far from you: the car is let go and it's done
+	tow_v = 11.0, -- m/s to the lot with a car on the hook (16 lost it after ~150 m, live 2026-12-19)
 	-- Its kit's presets (Kerosene's list), the impound lots' own first: the game's
 	-- tow trucks at the Vice City, Hamlet and Key Lento lots have Truck Bed 16
 	-- (FFBA5E01, 471963A4; help me census 2026-12-19); one made bare has Truck Bed
@@ -2213,8 +2214,9 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 				end
 				t.lot = best
 				call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, truck,
-					best[1], best[2], best[3], TOW_V, 0, 0, WANDER_FLAGS, 10.0, 0.0)
+					best[1], best[2], best[3], TOWK.tow_v, 0, 0, WANDER_FLAGS, 10.0, 0.0)
 				log(string.format("tow: off to the impound lot %.0f m away", best_d))
+				t.from = { tx, ty }
 			else
 				call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
 			end
@@ -2224,8 +2226,23 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	if t.stage == "away" then
 		if t.hooked and car ~= nil and valid(car) and not t.dropped and not tow_attached(truck :: string, car) then
+			-- Off the hook on the way (live 2026-12-19, ~150 m out): it goes on fixed behind
+			-- the truck instead, if it's still close; never left in the road by the truck.
 			t.dropped = true
-			log("tow: the car came off the hook")
+			local cx, cy = position(car)
+			local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", truck)
+			local gap = if cx ~= nil and cy ~= nil then dist(cx, cy, tx, ty) else math.huge
+			local from = t.from
+			log(string.format("tow: the car came off the hook (%.0f m out, the truck at %.0f m/s, the car %.0f m from it)",
+				if from ~= nil then dist(tx, ty, from[1], from[2]) else -1, if type(speed) == "number" then speed else -1, gap))
+			if OPT.tow_fixed and gap <= 30 then
+				local ok = call("ENTITY::ATTACH_ENTITY_TO_ENTITY", "h,h,i32,v3,v3,b,b,b,b,i32->", car, truck, -1,
+					0.0, -TOWK.ahead_m, 0.35, 0.0, 0.0, 0.0, false, false, false, false, 2)
+				if ok then
+					t.hooked, t.fixed, t.dropped = false, true, false
+					log("tow: the car is fixed behind the truck instead")
+				end
+			end
 		end
 		local lot = t.lot
 		if lot ~= nil and dist(tx, ty, lot[1], lot[2]) <= 25 then
