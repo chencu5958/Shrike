@@ -100,6 +100,9 @@ VISE reloads the script at once.
 - `medics_kneel`: medics kneel by the people they treat.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down
   (`false`: the fires near you just go out once they're there).
+- `firetruck_cannon`: the fire engine's driver stays in the truck and aims its
+  water cannon at the fire while his partner hoses it (`false`: both hose on
+  foot).
 - `tow_truck`: the Tow Truck contact.
 - `tow_fixed_fallback`: the car is carried fixed behind the truck for the
   drive, and when the hook won't take it (`false`: the hook only; if it won't

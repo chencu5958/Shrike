@@ -41,9 +41,9 @@ local SETTINGS = {
 	-- Firefighters walk up to each fire and hose it down (false: the fires
 	-- near you just go out once they're there).
 	firefighters_hose = true,
-	-- The fire engine's driver stays in it and sprays each fire with the
-	-- truck's water cannon, as the game's own fire crews do (false: both
-	-- firefighters get out and hose on foot).
+	-- The fire engine's driver stays in it and aims the truck's water cannon
+	-- at each fire while his partner hoses it (the game doesn't let a mod fire
+	-- the cannon yet). false: both firefighters get out and hose on foot.
 	firetruck_cannon = true,
 
 	-- A "Tow Truck" contact in the phone's Contacts.
