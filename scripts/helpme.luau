@@ -1927,7 +1927,7 @@ local TOWK = {
 	park_s = 25.0, -- within 40 m and not there by then: put on its place
 	hook_s = 4.0, -- the driver at the car's front this long
 	out_s = 60.0, -- you this long in the car: it leaves without it
-	gone_m = 250.0,
+	gone_m = 250.0, -- the truck this far from you: the car is let go and it's done
 	-- Its kit's presets (Kerosene's list), the impound lots' own first: the game's
 	-- tow trucks at the Vice City, Hamlet and Key Lento lots have Truck Bed 16
 	-- (FFBA5E01, 471963A4; help me census 2026-12-19); one made bare has Truck Bed
@@ -2021,10 +2021,25 @@ local function tow_attached(truck: string, car: string): boolean
 	return ok and on == true
 end
 
+-- Every tow ends here. The car comes off the hook (or off the truck's back)
+-- first: a truck that left the world with a car still on its hook crashed the
+-- game (live 2026-12-19, the hooked pair left 4 km behind).
 local function tow_finish(u: Unit, why: string)
 	local t = u.tow
 	if t ~= nil and t.stage == "hook" and valid(u.crew[1]) then stand_up(u.crew[1]) end
-	finish(u, why)
+	if t ~= nil and not t.released and not t.dropped and (t.hooked or t.fixed) then
+		t.released = true
+		local car, truck = t.car, u.car
+		if valid(car) then
+			if t.hooked and valid(truck) then
+				call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car)
+			else
+				call("ENTITY::DETACH_ENTITY", "h,b,b->", car, false, false)
+			end
+			log("tow: the car is let go")
+		end
+	end
+	if u.phase ~= "gone" then finish(u, why) end
 end
 
 -- The tow truck's job, from when its driver is in (phase "drive") until it's gone.
@@ -2034,6 +2049,10 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	if not valid(truck) or not alive(driver) then tow_finish(u, "lost on the way"); return end
 	local tx, ty, tz = position(truck :: string)
 	if tx == nil or ty == nil or tz == nil then return end
+	if (t.hooked or t.fixed) and dist(tx, ty, px, py) >= TOWK.gone_m then
+		tow_finish(u, if t.hooked then "towed it away" else "towed it away (fixed behind)") -- you went far (or it did)
+		return
+	end
 	if t.stage == "drive" and t.is_tow == nil then
 		-- Does the game call it a tow truck (its hook part)? Else the next preset.
 		local _, is_tow = call("VEHICLE::_VEHICLE_IS_TOW_TRUCK", "h->b", truck)
@@ -2210,13 +2229,6 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		end
 		local lot = t.lot
 		if lot ~= nil and dist(tx, ty, lot[1], lot[2]) <= 25 then
-			if car ~= nil and valid(car) then
-				if t.fixed then
-					call("ENTITY::DETACH_ENTITY", "h,b,b->", car, false, false)
-				else
-					call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car)
-				end
-			end
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
 			tow_finish(u, "the car is at the impound lot")
 		elseif dist(tx, ty, px, py) >= TOWK.gone_m then
@@ -3163,7 +3175,7 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 				local sc = u.scene or {}
 				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
 					wait = u.wait or 0, stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
-					hooked = u.tow ~= nil and u.tow.hooked == true, fixed = u.tow ~= nil and u.tow.fixed == true,
+					hooked = u.tow ~= nil and u.tow.hooked == true, released = u.tow ~= nil and u.tow.released == true, fixed = u.tow ~= nil and u.tow.fixed == true,
 					is_tow = if u.tow ~= nil then tostring(u.tow.is_tow) else "", treated = sc.treated or 0, kneeling = sc.kneeling == true,
 					hosing = sc.said_hose == true, fires_out = sc.fires_out or 0, swept = sc.swept == true,
 					age = math.floor(clock - u.sent_at) }
@@ -3185,6 +3197,8 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 end
 
 vise.on_unload(function()
+	local tu = units.tow
+	if tu ~= nil and tu.phase ~= "gone" and tu.tow ~= nil then tow_finish(tu, "the script stopped") end
 	local g = vise.gameui
 	if contact_id ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
 		pcall(g.phone_contact_remove, contact_id)
