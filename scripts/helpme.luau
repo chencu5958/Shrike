@@ -10,16 +10,77 @@
 -- With a VISE that has neither, a "911" contact in Contacts opens a call screen
 -- drawn over the phone instead (needs enable_overlay = true in vise.ini).
 --
+-- Each unit is the area's own: its police car and officers, and the area's
+-- firefighters in its fire engine. Out of town they take longer to come.
+-- On scene the medics kneel by the hurt and treat them, and the firefighters
+-- walk up to each fire and hose it down until it's out.
+--
+-- A "Tow Truck" contact in Contacts sends the game's hook tow truck: it pulls
+-- up in front of your car (or the nearest wreck), the driver hooks it up and
+-- tows it away.
+--
 -- Files: helpme.luau (this), helpme/icon911.png (the app's icon) and
 -- helpme/*.opus (the operator's voice, ring, pick-up and hang-up sounds;
 -- tools/make_voice.py makes them).
+--
+-- Change a setting and save the file: VISE reloads the script at once.
 
-local VERSION = "1.0.0"
+local SETTINGS = {
+	-- Units take longer to set off the further out you are. false: they all
+	-- set off at once.
+	response_by_area = true,
+	-- How long before they set off, in seconds: in Vice City, Vice Beach and
+	-- Vice-Dale; in the towns (Hamlet, Key Lento, Ambrosia, Port Gellhorn,
+	-- Capri and the county towns); and out in the countryside.
+	delay_city_s = 0,
+	delay_town_s = 15,
+	delay_rural_s = 40,
+
+	-- Medics kneel by the people they treat (false: they treat them standing).
+	medics_kneel = true,
+	-- Firefighters walk up to each fire and hose it down (false: the fires
+	-- near you just go out once they're there).
+	firefighters_hose = true,
+
+	-- A "Tow Truck" contact in the phone's Contacts.
+	tow_truck = true,
+}
+
+local VERSION = "1.1.0"
 local DIR = "helpme/"
 
 local function log(m: string)
 	vise.log("helpme: " .. m)
 end
+
+local function num(name: string, default: number, lo: number, hi: number): number
+	local v = (SETTINGS :: any)[name]
+	if type(v) == "number" and v == v then
+		return math.clamp(v, lo, hi)
+	end
+	log("setting " .. name .. " should be a number: using " .. default)
+	return default
+end
+local function flag(name: string, default: boolean): boolean
+	local v = (SETTINGS :: any)[name]
+	if type(v) == "boolean" then
+		return v
+	end
+	log("setting " .. name .. " should be true or false: using " .. tostring(default))
+	return default
+end
+
+local OPT = {
+	by_area = flag("response_by_area", true),
+	delay = {
+		city = num("delay_city_s", 0, 0, 600),
+		town = num("delay_town_s", 15, 0, 600),
+		rural = num("delay_rural_s", 40, 0, 600),
+	} :: { [string]: number },
+	kneel = flag("medics_kneel", true),
+	hose = flag("firefighters_hose", true),
+	tow = flag("tow_truck", true),
+}
 
 local warned: { [string]: boolean } = {}
 local function call(name: string, sig: string, ...: any): (boolean, any, any, any)
@@ -77,21 +138,34 @@ type Service = {
 	done: string,
 }
 
--- Models as viDuty uses them live (lib/viduty/units.luau): stanierg2 with its
--- police look, the Hamlet dispatch police; the Declasse ambulance and firetruk2
--- with the game's medical staff.
+-- Models (VISE's ped catalog and vise-menu's factory presets, from the game
+-- files): stanierg2 with its police look and the Hamlet dispatch police (the
+-- area's own replace them, below); the Declasse ambulance with the game's EMTs
+-- (s_m/f_x_aa_emt_00; the hospital's medical staff if they don't load);
+-- firetruk2 (the MTL Pumper) with the area's firefighters (FIRE_CREWS).
 local OFFICERS = { "0x14D45C85EF35F23E", "0xCD6DE0990EEE91C2" }
+local EMTS = { "0x903978ED51A7B94A", "0x6134999300302880" }
 local MEDICS = { "0x7462BBDCEB2B8C3B", "0x8EB4DCF5D5E5A2D4" }
--- s_m/f_x_vd_firefighteruniform_00 (medics instead if they don't load)
+-- s_m/f_x_vd_firefighteruniform_00 (Vice-Dale's: the fallback for every area)
 local FIREFIGHTERS = { "0x49CBEA11ECC603FC", "0x186203F95F2451F4" }
+-- Each kit's own presets (Kerosene's vehicle_parts.txt, K records): the
+-- ambulance's kit has six (Declasse Ambulance 1-6: 0x7F996E99 is the first),
+-- the Pumper's one (0xC924537C).
 local SERVICES: { Service } = {
 	{ key = "police", label = "Police", detail = "Law enforcement", car = "0xBF0A70C52349C98F", preset = 0x2CA274DE,
 		crew = OFFICERS, seats = { -1, 0 }, line = "police", done = "Police are on the way to your location. Stay where you are." },
-	{ key = "fire", label = "Fire", detail = "Fire department", car = "0x9F174535F0776A5B", preset = nil,
+	{ key = "fire", label = "Fire", detail = "Fire department", car = "0x9F174535F0776A5B", preset = 0xC924537C,
 		crew = FIREFIGHTERS, seats = { -1, 0 }, line = "fire", done = "The fire department is on the way. Get somewhere safe." },
-	{ key = "ems", label = "Ambulance", detail = "Medical", car = "0x3B0670BEA7102573", preset = nil,
-		crew = MEDICS, seats = { -1, 0 }, line = "ems", done = "An ambulance is on the way to you. Help is coming." },
+	{ key = "ems", label = "Ambulance", detail = "Medical", car = "0x3B0670BEA7102573", preset = 0x7F996E99,
+		crew = EMTS, seats = { -1, 0 }, line = "ems", done = "An ambulance is on the way to you. Help is coming." },
 }
+-- The tow truck ("Tow Truck" contact): the game's only hook tow truck, the
+-- '80 Interstate Yankee (towtruck), with its tow truck driver (s_m_x_aa_towtruckdriver_00;
+-- the mechanic s_m_x_aa_genmechanic_00 if he doesn't load).
+local TOWTRUCK = "0x3F0D910B190DB6FC"
+local MECHANIC = { "0x203B84A16BA6BC77" }
+local TOW_SVC: Service = { key = "tow", label = "Tow truck", detail = "Roadside recovery", car = TOWTRUCK, preset = nil,
+	crew = { "0x4A2710A23AF0756A" }, seats = { -1 }, line = "tow", done = "" }
 
 local VEHICLES = 2 -- ENTITY::_GET_ENTITIES_NEAR_POINT type for vehicles
 local FIND_M = 12.0 -- a new car or person is looked for this close to where it was asked
@@ -103,6 +177,7 @@ local AWAY_M = 140.0 -- you this far away: they leave early
 local KEEP_S = 600.0 -- the game does not clean the crew up for this long
 local DRIVE_FLAGS = 0xC0236 -- viDuty's Code 3 driving
 local DRIVE_V = 30.0
+local TOW_V = 16.0 -- the tow truck drives as traffic does
 local WANDER_FLAGS = 0x36
 
 local ped_type: number? = nil -- the _GET_ENTITIES_NEAR_POINT type that lists people (1 or 3)
@@ -929,22 +1004,66 @@ local AREAS: { [number]: { key: string } } = {
 	[0xFF5B0FFF] = { key = "mcso" },
 }
 
--- The agency whose area a point is in: the game's map, else the nearest centre.
-local function agency_at(x: number, y: number, z: number): (Agency, string)
+-- The agency key whose area a point is in: the game's map, else the nearest
+-- centre. Also the game's area id (nil when it gave none) and whether the map knew it.
+local function area_at(x: number, y: number, z: number): (string, number?, boolean)
 	local ok, id = call("LAW::_GET_JURISDICTION_AT_COORDS", "v3->u32", x, y, z)
-	local area = if ok and type(id) == "number" then AREAS[id] else nil
+	local got: number? = if ok and type(id) == "number" then id else nil
+	local area = if got ~= nil then AREAS[got] else nil
 	if area ~= nil and AGENCIES[area.key] ~= nil then
-		return AGENCIES[area.key], "its area"
+		return area.key, got, true
 	end
-	local best, best_d = AGENCIES.vcpd, math.huge
-	for _, a in AGENCIES do
+	local best, best_d = "vcpd", math.huge
+	for key, a in AGENCIES do
 		local d = (a.x - x) ^ 2 + (a.y - y) ^ 2
 		if d < best_d then
-			best, best_d = a, d
+			best, best_d = key, d
 		end
 	end
-	return best, string.format("nearest (area %s)", if ok then string.format("%08X", id or 0) else "?")
+	return best, got, false
 end
+
+local function agency_at(x: number, y: number, z: number): (Agency, string)
+	local key, id, known = area_at(x, y, z)
+	if known then
+		return AGENCIES[key], "its area"
+	end
+	return AGENCIES[key], string.format("nearest (area %s)", if id ~= nil then string.format("%08X", id) else "?")
+end
+
+-- What kind of place a point is, for how long units take to come: the three
+-- Vice City police areas are the city; the town police areas and the county
+-- areas with a town in them are towns; the rest of the counties is countryside.
+local PLACE = {
+	city = { vcpd = true, vbpd = true, vdpd = true } :: { [string]: boolean },
+	county = { kcso = true, lcso = true, lxso = true, mcso = true } :: { [string]: boolean },
+	towns = { [0x821D7253] = true, [0x85B035DD] = true, [0x1D77E76C] = true } :: { [number]: boolean },
+}
+local function place_kind(x: number, y: number, z: number): (string, string)
+	local key, id = area_at(x, y, z)
+	local kind = if PLACE.city[key] then "city"
+		elseif PLACE.county[key] and not (id ~= nil and PLACE.towns[id]) then "rural"
+		else "town"
+	return kind, key
+end
+
+-- The firefighters of each county (s_m/f_x_<county>_firefighteruniform_00,
+-- VISE's ped catalog); Vice-Dale's for Vice City. A town's are its county's
+-- (the nearest county's: which county each town is in is not in the game's map).
+local FIRE_CREWS: { [string]: { string } } = {
+	vd = FIREFIGHTERS,
+	kc = { "0xA2102BF0222CBD53", "0xEA63208E69650EA6" },
+	lc = { "0x77914D6049C65520", "0x76EF40ED37876C83" },
+	lx = { "0x843D186ECA62B2BD", "0x11EA70952F917798" },
+	mc = { "0x5005C24D8BA94635", "0x9D736B0EDABBE761" },
+}
+local FIRE_CREW_OF: { [string]: string } = {
+	vcpd = "vd", vbpd = "vd", vdpd = "vd",
+	hapd = "kc", klpd = "kc", kcso = "kc",
+	capd = "lc", pgpd = "lc", lcso = "lc",
+	abpd = "lx", lxso = "lx",
+	mcso = "mc",
+}
 
 -- A look's mod items go on FIT_PER_POLL a poll, then each is read back and the
 -- missing ones put on again (as viDuty's Util.fit_look).
@@ -1014,6 +1133,9 @@ type Unit = {
 	role: string?, -- nil: the unit you called; "backup" or "swat": one its officers asked for
 	doing: string?, -- what the crew is doing on scene (the status line)
 	scene: any, -- the on-scene brain's state
+	ready_at: number?, -- it sets off then (response time by area)
+	fallbacks: { { string } }?, -- crews to try in turn if one doesn't load
+	tow: any, -- the tow truck's job
 }
 
 local units: { [string]: Unit } = {}
@@ -1056,28 +1178,51 @@ local function send(svc: Service): boolean
 		log(svc.key .. ": called again, another unit comes")
 	end
 	local car_model, preset, look, crew, who = svc.car, svc.preset, nil :: { number }?, svc.crew, "the default"
+	local fallbacks: { { string } }? = nil
 	local ped = me()
 	local px, py, pz = nil, nil, nil
 	if ped ~= nil then px, py, pz = position(ped) end
-	if svc.key == "police" and px ~= nil and py ~= nil and pz ~= nil then
-		-- The police of the area you are in: its car, livery and officers.
-		local ag, how = agency_at(px, py, pz)
-		local ride: Ride = if ag.cars ~= nil then ag.cars[math.random(#ag.cars)] else { car = ag.car, preset = ag.preset, look = ag.look }
-		car_model, preset, look = ride.car, ride.preset, ride.look
-		if look ~= nil then
-			preset = CIVILIAN_PRESET[string.upper(car_model)] or preset
+	local kind, wait = "?", 0
+	if px ~= nil and py ~= nil and pz ~= nil then
+		local area
+		kind, area = place_kind(px, py, pz)
+		if OPT.by_area then
+			wait = OPT.delay[kind] or 0
+			if wait > 0 then wait = math.floor(wait * (0.8 + math.random() * 0.4) + 0.5) end
 		end
-		crew = { ag.officers[math.random(#ag.officers)], ag.officers[math.random(#ag.officers)] }
-		who = ag.name .. " police (" .. how .. ")"
+		if svc.key == "police" then
+			-- The police of the area you are in: its car, livery and officers.
+			local ag, how = agency_at(px, py, pz)
+			local ride: Ride = if ag.cars ~= nil then ag.cars[math.random(#ag.cars)] else { car = ag.car, preset = ag.preset, look = ag.look }
+			car_model, preset, look = ride.car, ride.preset, ride.look
+			if look ~= nil then
+				preset = CIVILIAN_PRESET[string.upper(car_model)] or preset
+			end
+			crew = { ag.officers[math.random(#ag.officers)], ag.officers[math.random(#ag.officers)] }
+			who = ag.name .. " police (" .. how .. ")"
+		elseif svc.key == "fire" then
+			-- The area's firefighters; Vice-Dale's, then the medics, if they don't load.
+			local county = FIRE_CREW_OF[area] or "vd"
+			crew = FIRE_CREWS[county] or FIREFIGHTERS
+			fallbacks = if crew == FIREFIGHTERS then { MEDICS } else { FIREFIGHTERS, MEDICS }
+			who = AGENCIES[area].name .. " fire (" .. county .. " firefighters)"
+		elseif svc.key == "ems" then
+			fallbacks = { MEDICS }
+			who = AGENCIES[area].name .. " EMS"
+		elseif svc.key == "tow" then
+			fallbacks = { MECHANIC }
+			who = AGENCIES[area].name .. " tow"
+		end
 	end
 	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
-		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0 }
+		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0,
+		ready_at = clock + wait, fallbacks = fallbacks }
 	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
 	for _, m in crew do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	log("sending " .. svc.key .. ": " .. who)
+	log(string.format("sending %s: %s (%s area, sets off in %d s)", svc.key, who, kind, wait))
 	return true
 end
 
@@ -1172,7 +1317,7 @@ local OFFICER_FIGHT = { 7, 17, 23, 141 }
 local ALWAYS_FLEE, NEVER_FLEE, USE_COVER = 8, 2, 102
 local FIRE_M = 40.0
 local HURT_SHARE = 0.75 -- people under this share of their health are patients
-local CARE_S = 6.0
+local CARE_S = 8.0
 local REACH_M = 2.5
 local NOTHING_S = 20.0 -- nothing to do: they leave after this long
 local QUIET_AFTER_S = 12.0 -- after dealing with it
@@ -1384,29 +1529,245 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	return true
 end
 
+-- The medics' kneel: viDuty's first-aid clip (the pick-up-a-bag kneel, seen
+-- live 2026-12-16 as viDuty's spikes kneel), played facing the patient and
+-- given again each time it ends. PLAY_ENTITY_SCRIPTED_ANIM's params as
+-- viDuty's clips.luau lays them out.
+local KNEEL = {
+	dict = vise.joaat("gameplay@interaction_prop@pickup@med_duffle@default@stand@rh@ground"),
+	clip = vise.joaat("base"),
+	once = 0x8010, -- clip flags: playing, removed when it ends
+	known = nil :: boolean?,
+}
+
+local function kneel_ready(): boolean
+	if KNEEL.known == false then return false end
+	if KNEEL.known == nil then
+		local ok, yes = call("STREAMING::DOES_ANIM_DICT_EXIST", "u32->b", KNEEL.dict)
+		KNEEL.known = ok and yes == true
+		if not KNEEL.known then
+			log("the medics' kneel clip isn't in the game: they treat standing")
+			return false
+		end
+	end
+	local ok, loaded = call("STREAMING::HAS_ANIM_DICT_LOADED", "u32->b", KNEEL.dict)
+	if ok and loaded == true then return true end
+	call("STREAMING::REQUEST_ANIM_DICT", "u32->", KNEEL.dict)
+	return false
+end
+
+-- p kneels where they are, facing (tx, ty). True while they kneel.
+local function kneel(p: string, tx: number, ty: number): boolean
+	if not kneel_ready() then return false end
+	local ok_on, on = call("ENTITY::IS_ENTITY_PLAYING_ANIM", "h,u32,u32,i32->b", p, KNEEL.dict, KNEEL.clip, 1)
+	if ok_on and on == true then return true end
+	local x, y, z = position(p)
+	if x == nil or y == nil or z == nil then return false end
+	local b = buffer.create(0x90)
+	buffer.writeu32(b, 0x08, KNEEL.dict)
+	buffer.writeu32(b, 0x0C, KNEEL.clip)
+	buffer.writef32(b, 0x14, 1.0)
+	buffer.writef32(b, 0x18, 1.0)
+	buffer.writef32(b, 0x20, 0.25) -- blend in, seconds
+	buffer.writef32(b, 0x24, 0.25) -- blend out
+	buffer.writei32(b, 0x28, -1) -- the whole clip
+	buffer.writef32(b, 0x50, -1.0)
+	buffer.writeu32(b, 0x40, KNEEL.once)
+	buffer.writef32(b, 0x58, x)
+	buffer.writef32(b, 0x5C, y)
+	buffer.writef32(b, 0x60, z)
+	local dx, dy = tx - x, ty - y
+	buffer.writef32(b, 0x70, if dx * dx + dy * dy > 0.01 then math.deg(math.atan2(-dx, dy)) % 360 else 0)
+	return (call("TASK::PLAY_ENTITY_SCRIPTED_ANIM", "h,buf->", p, b))
+end
+
+local function stand_up(p: string?)
+	if valid(p) then call("TASK::STOP_ANIM_TASK", "h,u32,u32,f32->", p, KNEEL.dict, KNEEL.clip, 8.0) end
+end
+
+-- Fire: what burns near you. People and cars on fire (IS_ENTITY_ON_FIRE),
+-- and fires on the ground, found by counting the fires in smaller and smaller
+-- circles (seven half-size circles cover a circle) around where you called
+-- from and around you, down to one HOSE.spot_m across.
+local HOSE = {
+	scenario = 0x15354050, -- stand_hose_driveway (the game's hose)
+	near_m = 6.0, -- they hose a fire from this close
+	spot_m = 5.0, -- a ground fire's circle
+	step_s = 3.0, -- a fire gets this long of water a step
+	steps = 3, -- steps to put one out (2, 4, then 6 m around it)
+	walk_s = 15.0, -- not there by then: they hose it from where they are
+	give_up_s = 100.0, -- still burning after this: the rest goes out at once
+}
+
+type Blaze = { x: number, y: number, z: number, e: string? }
+
+-- A fire within r of (x, y), the one nearest (fx, fy) at each step.
+local function find_fire(x: number, y: number, z: number, r: number, fx: number, fy: number): (number?, number?)
+	while r > HOSE.spot_m do
+		local half = r / 2
+		local bx, by, best_d = nil, nil, math.huge
+		for k = 0, 6 do
+			local sx, sy = x, y
+			if k > 0 then
+				local a = k * math.pi / 3
+				sx, sy = x + math.cos(a) * r * 0.866, y + math.sin(a) * r * 0.866
+			end
+			if fires_at(sx, sy, z, half + 0.05) > 0 then
+				local d = dist(sx, sy, fx, fy)
+				if d < best_d then bx, by, best_d = sx, sy, d end
+			end
+		end
+		if bx == nil or by == nil then return nil, nil end
+		x, y, r = bx, by, half
+	end
+	return x, y
+end
+
+local function burning(u: Unit, ped: string, px: number, py: number, pz: number): { Blaze }
+	local out: { Blaze } = {}
+	local site = u.scene.site
+	local seen: { [string]: boolean } = {}
+	local kinds = { VEHICLES }
+	if ped_type ~= nil then table.insert(kinds, ped_type :: number) end
+	for _, c in { { site.x, site.y, site.z }, { px, py, pz } } do
+		for _, kind in kinds do
+			for e in near(kind, c[1], c[2], c[3], FIRE_M) do
+				if not seen[e] and not crew_of_any(e) then
+					seen[e] = true
+					local _, on = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", e)
+					local x, y, z = position(e)
+					if on == true and x ~= nil and y ~= nil and z ~= nil then
+						table.insert(out, { x = x, y = y, z = z, e = e })
+					end
+				end
+			end
+		end
+		if fires_at(c[1], c[2], c[3], FIRE_M) > 0 then
+			local fx, fy = position(u.crew[1] or ped)
+			local x, y = find_fire(c[1], c[2], c[3], FIRE_M, fx or c[1], fy or c[2])
+			if x ~= nil and y ~= nil then table.insert(out, { x = x, y = y, z = c[3] }) end
+		end
+	end
+	return out
+end
+
+-- The crew walks to a fire, faces it and hoses it (the game's hose
+-- scenario); every HOSE.step_s it goes out a ring wider, entities on fire last.
+local function hose_poll(u: Unit, ped: string, px: number, py: number, pz: number, n: number)
+	local sc = u.scene
+	local t: Blaze? = sc.target
+	if t ~= nil and clock - sc.find_at >= 2.0 then
+		-- Still burning? (else the next one)
+		local still = if t.e ~= nil then (valid(t.e) and select(2, call("FIRE::IS_ENTITY_ON_FIRE", "h->b", t.e)) == true)
+			else fires_at(t.x, t.y, t.z, HOSE.spot_m + 1) > 0
+		if not still or sc.steps >= HOSE.steps + 2 then
+			log("fire unit: a fire is out")
+			sc.fires_out += 1
+			for _, p in u.crew do
+				if valid(p) then call("TASK::CLEAR_PED_TASKS", "h,b->", p, false) end
+			end
+			sc.target, t = nil, nil
+		end
+	end
+	if t == nil then
+		sc.find_at = clock
+		local best, best_d = nil, math.huge
+		local cx, cy = position(u.crew[1] or ped)
+		cx, cy = cx or px, cy or py
+		for _, b in burning(u, ped, px, py, pz) do
+			local d = dist(b.x, b.y, cx :: number, cy :: number)
+			if d < best_d then best, best_d = b, d end
+		end
+		if best == nil then return end
+		t = best
+		sc.target, sc.target_at, sc.steps, sc.step_at, sc.hosing = best, clock, 0, clock, {}
+		log(string.format("fire unit: going to %s %.0f m away", if best.e ~= nil then "something on fire" else "a fire", best_d))
+		for i, p in u.crew do
+			if alive(p) then
+				local off = (i - 1) * 2.5 - 1.25
+				call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", p, best.x + off, best.y - 3.0, best.z,
+					2.0, EMPTY_HANDLE, false, 0, -1.0)
+			end
+		end
+	end
+	local tt = t :: Blaze
+	-- Close enough (or walked long enough): face it and hose it.
+	local hosing = 0
+	for _, p in u.crew do
+		if alive(p) then
+			local x, y = position(p :: string)
+			local close = x ~= nil and y ~= nil and dist(x, y, tt.x, tt.y) <= HOSE.near_m
+			if (close or clock - sc.target_at >= HOSE.walk_s) and not sc.hosing[p] then
+				sc.hosing[p] = true
+				call("TASK::TASK_TURN_PED_TO_FACE_COORD", "h,v3,i32->", p, tt.x, tt.y, tt.z, 1000)
+				if x ~= nil and y ~= nil then
+					local face = math.atan2(-(tt.x - x), tt.y - y) -- headings are radians in this game
+					call("TASK::TASK_START_SCENARIO_IN_PLACE_HASH", "h,u32,i32,b,u32,f32,b->", p, HOSE.scenario, -1, true, 0, face, false)
+				end
+				if not sc.said_hose then
+					sc.said_hose = true
+					log("fire unit: hosing it down")
+				end
+			end
+			if sc.hosing[p] then hosing += 1 end
+		end
+	end
+	if hosing > 0 and clock - sc.step_at >= HOSE.step_s then
+		sc.step_at, sc.steps = clock, sc.steps + 1
+		call("FIRE::STOP_FIRE_IN_RANGE", "v3,f32->", tt.x, tt.y, tt.z, math.min(sc.steps, HOSE.steps) * 2.0)
+		if tt.e ~= nil and sc.steps >= 2 and valid(tt.e) then
+			call("FIRE::STOP_ENTITY_FIRE", "h,b,b->", tt.e, false, false)
+		end
+	end
+end
+
 local function fire_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	if u.polls % 2 ~= 0 then return sc.burning == true end
 	local site = sc.site
 	local n = math.max(fires_at(site.x, site.y, site.z, FIRE_M), fires_at(px, py, pz, FIRE_M))
-	if n == 0 then
-		if sc.burning then log("fire unit: the fire is out") end
-		sc.burning = false
+	local _, you_burn = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", ped)
+	local others_burn = false
+	if n == 0 and you_burn ~= true and (sc.target == nil or sc.target.e == nil) and OPT.hose
+		and clock - (sc.scan_at or -99) >= 4.0 then
+		sc.scan_at = clock -- a car or someone on fire with no fire on the ground
+		others_burn = #burning(u, ped, px, py, pz) > 0
+	end
+	if n == 0 and you_burn ~= true and not others_burn and (sc.target == nil or sc.target.e == nil) then
+		if sc.burning then
+			log("fire unit: the fire is out")
+			for _, p in u.crew do
+				if valid(p) then call("TASK::CLEAR_PED_TASKS", "h,b->", p, false) end
+			end
+		end
+		sc.burning, sc.target = false, nil
 		if sc.acted then u.doing = "fire's out" end
 		return false
 	end
 	if not sc.burning then
 		log(string.format("fire unit: %d fires near you", n))
-		sc.burning, sc.step, sc.step_at = true, 0, clock
-		for i, p in u.crew do
-			if alive(p) then
-				call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 3.0 + i, 2.0)
+		sc.burning, sc.step, sc.step_at, sc.burn_from, sc.fires_out, sc.find_at = true, 0, clock, clock, 0, clock
+		if not OPT.hose then
+			for i, p in u.crew do
+				if alive(p) then
+					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 3.0 + i, 2.0)
+				end
 			end
 		end
 	end
 	sc.acted, sc.quiet_since = true, clock
 	u.doing = "on the fire"
-	-- The crew works it from the near side out, a ring every few seconds.
+	if OPT.hose then
+		hose_poll(u, ped, px, py, pz, n)
+		if clock - sc.burn_from >= HOSE.give_up_s and not sc.swept then
+			sc.swept = true
+			log("fire unit: put out what was left")
+			call("FIRE::STOP_FIRE_IN_RANGE", "v3,f32->", site.x, site.y, site.z, FIRE_M)
+			call("FIRE::STOP_FIRE_IN_RANGE", "v3,f32->", px, py, pz, FIRE_M)
+		end
+		return true
+	end
+	-- Without the hose: the crew works it from the near side out, a ring every few seconds.
 	if clock - sc.step_at >= 4.0 then
 		sc.step, sc.step_at = sc.step + 1, clock
 		local r = math.min(8.0 + sc.step * 8.0, FIRE_M)
@@ -1422,10 +1783,17 @@ local function fire_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 	return true
 end
 
+local function ems_done(u: Unit)
+	for _, m in u.crew do stand_up(m) end
+end
+
 local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	local patient = sc.patient
-	if patient ~= nil and not valid(patient) then sc.patient, patient = nil, nil end
+	if patient ~= nil and not valid(patient) then
+		ems_done(u)
+		sc.patient, patient = nil, nil
+	end
 	if patient == nil and u.polls % 2 == 0 then
 		-- You first, then the nearest hurt or fallen person.
 		local h, m = health(ped)
@@ -1445,7 +1813,8 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			end
 		end
 		if patient ~= nil then
-			sc.patient, sc.care_from, sc.step_at, sc.since_patient = patient, nil, clock - 99, clock
+			sc.patient, sc.care_from, sc.step_at, sc.since_patient, sc.hold = patient, nil, clock - 99, clock, nil
+			sc.kneeling = false
 			log("ems unit: " .. (if patient == ped then "seeing to you" else if alive(patient) then "a hurt person" else "someone down"))
 		end
 	end
@@ -1461,6 +1830,7 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		if m ~= nil and mx ~= nil and my ~= nil and x ~= nil and y ~= nil and dist(mx, my, x, y) <= REACH_M then reached = true end
 	end
 	if not reached then
+		if sc.kneeling then ems_done(u); sc.kneeling = false end -- the patient moved off
 		u.doing = if patient == ped then "coming to you" else "to a patient"
 		if clock - sc.step_at >= 3.0 then
 			sc.step_at = clock
@@ -1476,6 +1846,28 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	sc.care_from = sc.care_from or clock
 	u.doing = if patient == ped then "treating you" else "treating"
+	-- Each medic by them kneels, facing them; their health is held while they're seen to.
+	if OPT.kneel and x ~= nil and y ~= nil then
+		for _, m in u.crew do
+			local mx, my = position(m or "")
+			if alive(m) and mx ~= nil and my ~= nil and dist(mx, my, x, y) <= REACH_M + 1.0 then
+				if kneel(m :: string, x, y) and not sc.kneeling then
+					sc.kneeling = true
+					log("ems unit: kneeling by the patient")
+				end
+			end
+		end
+	end
+	if alive(patient) then
+		local h = health(patient)
+		if h ~= nil then
+			if sc.hold == nil or h > sc.hold then
+				sc.hold = h
+			elseif h < sc.hold then
+				call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", patient, sc.hold, EMPTY_HANDLE, false, false)
+			end
+		end
+	end
 	if clock - sc.care_from >= CARE_S then
 		if alive(patient) then
 			if patient ~= ped then call("PED::REVIVE_INJURED_PED", "h->", patient) end
@@ -1485,7 +1877,8 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		else
 			log("ems unit: pronounced dead")
 		end
-		sc.done[patient], sc.patient, sc.care_from, sc.since_patient = true, nil, nil, nil
+		ems_done(u)
+		sc.done[patient], sc.patient, sc.care_from, sc.since_patient, sc.kneeling = true, nil, nil, nil, false
 	end
 	return true
 end
@@ -1502,10 +1895,312 @@ end
 local function drive_to(u: Unit, x: number, y: number, z: number)
 	local driver, car = u.crew[1], u.car
 	if valid(driver) and valid(car) then
+		local tow = u.svc.key == "tow" -- no lights: it drives as traffic does
 		call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, x, y, z,
-			DRIVE_V, 0, 0, DRIVE_FLAGS, 8.0, 0.0)
+			if tow then TOW_V else DRIVE_V, 0, 0, if tow then WANDER_FLAGS else DRIVE_FLAGS, 8.0, 0.0)
 		u.aim_x, u.aim_y = x, y
 	end
+end
+
+----------------------------------------------------------------------------
+-- The tow truck: it pulls up in front of the car, the driver hooks it up
+-- (the game's own tow truck hook) and tows it away to the area's impound lot.
+----------------------------------------------------------------------------
+
+local your_car: string? = nil -- the last car you were in
+local TOWK = {
+	find_m = 60.0, -- your car within this of you (where you called from)
+	wreck_m = 30.0, -- else the nearest wreck within this
+	ahead_m = 6.8, -- the truck's middle this far in front of the car's
+	snap_m = 14.0, -- the truck stopped within this of its place: put on it
+	park_s = 25.0, -- within 40 m and not there by then: put on its place
+	hook_s = 4.0, -- the driver at the car's front this long
+	out_s = 60.0, -- you this long in the car: it leaves without it
+	gone_m = 250.0,
+	contact = nil :: number?, -- the Tow Truck contact
+	next_try = 0.0,
+}
+-- The police impound lots (the game's map points), the nearest one it goes to.
+local IMPOUND = {
+	{ -2546.4, 7919.4, 26.1 }, { -2888.3, 4299.7, 24.3 }, { -7095.4, 248.7, 7.4 }, { -2678.0, -3583.6, 8.0 },
+	{ -2779.9, -6201.7, 3.4 }, { -6246.4, 3168.4, 6.7 }, { 1417.5, 2569.4, 2.6 }, { 1464.0, 381.6, 2.8 },
+	{ -1253.7, -1382.9, 3.0 }, { -743.0, 719.2, 6.2 }, { 146.1, 4096.9, 4.8 },
+}
+
+local function unit_car(v: string): boolean
+	for _, u in units do
+		if u.car == v then return true end
+	end
+	return false
+end
+
+local function in_car(ped: string, car: string): boolean
+	local ok, inside = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
+	if not (ok and inside == true) then return false end
+	local ok_c, c = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
+	return ok_c and c == car
+end
+
+local function watch_your_car(ped: string)
+	local ok, inside = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
+	if ok and inside == true then
+		local ok_c, c = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
+		if ok_c and valid(c) and not unit_car(c) then your_car = c end
+	end
+end
+
+-- A car the truck can take: no one driving it, not one of the units', standing still.
+local function towable(v: string): boolean
+	if not valid(v) or unit_car(v) then return false end
+	local _, mission = call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", v)
+	if mission == true and v ~= your_car then return false end
+	local ok_d, driver = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", v, -1)
+	if ok_d and valid(driver) and alive(driver) then
+		local p = me()
+		if driver ~= p then return false end -- you in your own car: it waits for you to get out
+	end
+	local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", v)
+	return not (type(speed) == "number" and speed > 1.0)
+end
+
+local function wrecked(v: string): boolean
+	local _, drivable = call("VEHICLE::IS_VEHICLE_DRIVEABLE", "h,b,b->b", v, false, false)
+	if drivable == false then return true end
+	local _, engine = call("VEHICLE::GET_VEHICLE_ENGINE_HEALTH", "h->f32", v)
+	return type(engine) == "number" and engine < 400
+end
+
+-- Your car (if it's near), else the nearest wreck near you.
+local function tow_target(px: number, py: number, pz: number): (string?, string)
+	local car = your_car
+	if car ~= nil and valid(car) then
+		local x, y = position(car)
+		if x ~= nil and y ~= nil and dist(x, y, px, py) <= TOWK.find_m and towable(car) then
+			return car, "your car"
+		end
+	end
+	local best, best_d = nil, math.huge
+	for v, model in near(VEHICLES, px, py, pz, TOWK.wreck_m) do
+		if model ~= string.upper(TOWTRUCK) and towable(v) and wrecked(v) then
+			local x, y = position(v)
+			if x ~= nil and y ~= nil and dist(x, y, px, py) < best_d then best, best_d = v, dist(x, y, px, py) end
+		end
+	end
+	if best ~= nil then return best, "a wreck" end
+	return nil, "nothing"
+end
+
+-- Where the truck stands to take the car: in front of it, facing its way.
+local function tow_place(car: string): (number?, number?, number?, number?)
+	local x, y, z = position(car)
+	local ok, h = call("ENTITY::GET_ENTITY_HEADING", "h->f32", car)
+	if x == nil or y == nil or z == nil or not ok or type(h) ~= "number" then return nil, nil, nil, nil end
+	return x - math.sin(h) * TOWK.ahead_m, y + math.cos(h) * TOWK.ahead_m, z, h
+end
+
+local function tow_attached(truck: string, car: string): boolean
+	local ok, on = call("VEHICLE::IS_VEHICLE_ATTACHED_TO_TOW_TRUCK", "h,h->b", truck, car)
+	return ok and on == true
+end
+
+local function tow_finish(u: Unit, why: string)
+	local t = u.tow
+	if t ~= nil and t.stage == "hook" and valid(u.crew[1]) then stand_up(u.crew[1]) end
+	finish(u, why)
+end
+
+-- The tow truck's job, from when its driver is in (phase "drive") until it's gone.
+local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number)
+	local t = u.tow
+	local truck, driver = u.car, u.crew[1]
+	if not valid(truck) or not alive(driver) then tow_finish(u, "lost on the way"); return end
+	local tx, ty, tz = position(truck :: string)
+	if tx == nil or ty == nil or tz == nil then return end
+	if t.stage == "drive" then
+		if t.car == nil or not valid(t.car) then
+			-- No car yet: to you, and look again there.
+			if dist(tx, ty, px, py) <= ARRIVE_M then
+				local car, what = tow_target(px, py, pz)
+				if car == nil then
+					log("tow: nothing to tow near you")
+					u.doing = "nothing to tow"
+					call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
+					tow_finish(u, "driving off")
+					return
+				end
+				t.car = car
+				log("tow: taking " .. what)
+			elseif u.polls % 6 == 0 then
+				drive_to(u, px, py, pz)
+			end
+			return
+		end
+		local sx, sy, sz, sh = tow_place(t.car)
+		if sx == nil or sy == nil or sz == nil or sh == nil then return end
+		local d = dist(tx, ty, sx, sy)
+		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", truck)
+		local stopped = type(speed) == "number" and speed < 1.5
+		if d <= 40 then t.close_at = t.close_at or clock end
+		if (d <= TOWK.snap_m and stopped) or d <= 3.0 or (t.close_at ~= nil and d <= 40 and clock - t.close_at >= TOWK.park_s) then
+			-- Into its place in front of the car, facing the car's way, stopped (at the
+			-- truck's own height: it's on the same road).
+			call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", truck, sx, sy, math.max(tz, sz) + 0.3, false, false, false, 0.0)
+			call("ENTITY::SET_ENTITY_HEADING", "h,f32->", truck, sh)
+			call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", driver, 0, 0)
+			log(string.format("tow: in front of the car (it stopped %.0f m off its place)", d))
+			t.stage, t.at = "out", clock
+			u.doing = "hooking up"
+		elseif u.polls % 6 == 0 or dist(u.aim_x, u.aim_y, sx, sy) > 4 then
+			if d > 40 then
+				drive_to(u, sx, sy, sz)
+			else
+				call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, truck, sx, sy, sz,
+					6.0, 0, 0, WANDER_FLAGS, 1.0, 0.0)
+				u.aim_x, u.aim_y = sx, sy
+			end
+		end
+		return
+	end
+	local car = t.car
+	if not valid(car) then
+		log("tow: the car is gone")
+		t.car = nil
+		t.stage = "leave"
+	end
+	if t.stage == "out" or t.stage == "hook" then
+		if in_car(ped, car) then
+			if not t.told then
+				t.told = true
+				log("tow: waiting for you to get out of the car")
+			end
+			u.doing = "get out of the car"
+			if clock - t.at >= TOWK.out_s then
+				log("tow: you stayed in the car")
+				t.stage = "leave"
+			end
+			return
+		end
+		local cx, cy, cz = position(car)
+		local dx, dy = position(driver :: string)
+		if cx == nil or cy == nil or cz == nil or dx == nil or dy == nil then return end
+		local _, ch = call("ENTITY::GET_ENTITY_HEADING", "h->f32", car)
+		local fx, fy = cx, cy
+		if type(ch) == "number" then fx, fy = cx - math.sin(ch) * 2.6, cy + math.cos(ch) * 2.6 end -- the car's front
+		if t.stage == "out" then
+			if dist(dx, dy, fx, fy) <= 2.2 or clock - t.at >= 20 then
+				t.stage, t.at = "hook", clock
+				log("tow: hooking it up")
+			elseif u.polls % 4 == 0 then
+				call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", driver, fx, fy, cz, 1.0, EMPTY_HANDLE, false, 0, -1.0)
+			end
+			return
+		end
+		kneel(driver :: string, cx, cy)
+		if clock - t.at < TOWK.hook_s then return end
+		stand_up(driver)
+		-- The game's tow truck hook, as its own scripts tow cars: the arm lowered,
+		-- then 0x0E6ECF1C245613A7 (named ATTACH_VEHICLE_TO_CARGOBOB in the lists;
+		-- (tow truck, car): it hooks the car on each of the truck's hooks). That one
+		-- reads the truck's tow part without a check, so only on a truck the game
+		-- says is a tow truck; else the hook's own attach (which checks).
+		call("VEHICLE::SET_VEHICLE_DISABLE_TOWING", "h,b->", car, false)
+		call("VEHICLE::SET_VEHICLE_TOW_TRUCK_ARM_POSITION", "h,f32->", truck, 0.0)
+		local _, is_tow = call("VEHICLE::_VEHICLE_IS_TOW_TRUCK", "h->b", truck)
+		if is_tow == true then
+			call("VEHICLE::ATTACH_VEHICLE_TO_CARGOBOB", "h,h,i32,v3->", truck, car, 0, 0.0, 0.0, 0.0)
+			t.tries = 1
+		else
+			log("tow: the game doesn't call it a tow truck: the hook's own attach")
+			call("VEHICLE::_ATTACH_ENTITY_TO_TOW_TRUCK", "h,h,b,i32,i32->", truck, car, true, 0, 0)
+			t.tries = 2
+		end
+		t.stage, t.at = "check", clock
+		return
+	end
+	if t.stage == "check" then
+		if clock - t.at < 1.0 then return end
+		if tow_attached(truck :: string, car) then
+			call("VEHICLE::_ALLOW_TOW_TRUCK_ENTITY_DETACH", "h,b->", truck, false)
+			log("tow: the car is on the hook")
+			t.hooked = true
+			t.stage = "leave"
+		elseif t.tries == 1 then
+			-- The other way in: the hook's own attach.
+			call("VEHICLE::_ATTACH_ENTITY_TO_TOW_TRUCK", "h,h,b,i32,i32->", truck, car, true, 0, 0)
+			t.tries, t.at = 2, clock
+		else
+			log("tow: the hook did not take: the truck leaves without the car")
+			t.stage = "leave"
+		end
+		return
+	end
+	if t.stage == "leave" then
+		call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", driver, truck, 20000, -1, 1.0, 0)
+		t.stage, t.at = "board", clock
+		u.doing = if t.hooked then "towing it away" else "leaving"
+		return
+	end
+	if t.stage == "board" then
+		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, truck)
+		if (ok and seated == true) or clock - t.at >= 25 then
+			if t.hooked then
+				local best, best_d = IMPOUND[1], math.huge
+				for _, l in IMPOUND do
+					local d = dist(l[1], l[2], tx, ty)
+					if d < best_d then best, best_d = l, d end
+				end
+				t.lot = best
+				call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, truck,
+					best[1], best[2], best[3], TOW_V, 0, 0, WANDER_FLAGS, 10.0, 0.0)
+				log(string.format("tow: off to the impound lot %.0f m away", best_d))
+			else
+				call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
+			end
+			t.stage, t.at = "away", clock
+		end
+		return
+	end
+	if t.stage == "away" then
+		if t.hooked and car ~= nil and valid(car) and not t.dropped and not tow_attached(truck :: string, car) then
+			t.dropped = true
+			log("tow: the car came off the hook")
+		end
+		local lot = t.lot
+		if lot ~= nil and dist(tx, ty, lot[1], lot[2]) <= 25 then
+			if car ~= nil and valid(car) then call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car) end
+			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
+			tow_finish(u, "the car is at the impound lot")
+		elseif dist(tx, ty, px, py) >= TOWK.gone_m then
+			tow_finish(u, if t.hooked then "towed it away" else "driving off")
+		elseif clock - t.at >= 600 then
+			tow_finish(u, "time is up")
+		end
+	end
+end
+
+-- The Tow Truck contact was pressed.
+local function call_tow(): boolean
+	local cur = units.tow
+	if cur ~= nil and cur.phase ~= "gone" then
+		log("tow: one is already on its way")
+		return false
+	end
+	local ped = me()
+	if ped == nil then return false end
+	local px, py, pz = position(ped)
+	if px == nil or py == nil or pz == nil then return false end
+	local car, what = tow_target(px, py, pz)
+	local mission = false
+	if car ~= nil then
+		local _, m = call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", car)
+		mission = m == true
+	end
+	log("tow truck called: " .. (if car ~= nil then "for " .. what .. (if mission then " (the game keeps it: a mission car)" else "")
+		else "no car near you yet"))
+	send(TOW_SVC)
+	local u = units.tow
+	if u ~= nil then u.tow = { stage = "drive", car = car, at = clock } end
+	return true
 end
 
 local function unit_poll(u: Unit, ped: string)
@@ -1522,12 +2217,19 @@ local function unit_poll(u: Unit, ped: string)
 			all = all and ok and loaded == true
 		end
 		if not all then
-			if u.polls == 10 and u.crew_models ~= MEDICS and svc.key == "fire" then
-				log("fire unit: firefighters did not load, medics come instead")
-				u.crew_models = MEDICS
-				for _, m in MEDICS do call("STREAMING::REQUEST_MODEL", "u64->", m) end
+			local fb = u.fallbacks
+			if u.polls % 10 == 0 and fb ~= nil and #fb > 0 then
+				u.crew_models = table.remove(fb, 1)
+				log(string.format("%s unit: its crew did not load, %s come instead", svc.key,
+					if u.crew_models == MEDICS then "medical staff" elseif u.crew_models == MECHANIC then "a mechanic"
+					else "Vice-Dale's firefighters"))
+				for _, m in u.crew_models do call("STREAMING::REQUEST_MODEL", "u64->", m) end
 			end
-			if u.polls > 20 then finish(u, "the models did not load") end
+			if u.polls > 40 then finish(u, "the models did not load") end
+			return
+		end
+		if u.ready_at ~= nil and clock < u.ready_at then
+			u.polls = 0 -- still at the station (response time by area)
 			return
 		end
 		if not spawn_point(u, px, py, pz) then
@@ -1597,7 +2299,7 @@ local function unit_poll(u: Unit, ped: string)
 			call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
 			call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
 			call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
-			lights(car :: string, true, true)
+			if svc.key ~= "tow" then lights(car :: string, true, true) end
 			drive_to(u, px, py, pz)
 			u.phase, u.polls = "drive", 0
 			log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
@@ -1605,6 +2307,10 @@ local function unit_poll(u: Unit, ped: string)
 			finish(u, "no driver appeared")
 		end
 	elseif u.phase == "drive" then
+		if svc.key == "tow" then
+			tow_poll(u, ped, px, py, pz)
+			return
+		end
 		local car = u.car
 		if not valid(car) or not valid(u.crew[1]) then finish(u, "lost on the way"); return end
 		local cx, cy = position(car :: string)
@@ -1644,7 +2350,9 @@ local function unit_poll(u: Unit, ped: string)
 				(if sc.acted then "all clear" else "nothing going on") else "time is up"))
 			u.doing = if done and not sc.acted then "all quiet" else "all clear"
 			scene_end(u, ped)
+			if svc.key == "ems" then ems_done(u) end
 			for i, p in u.crew do
+				if svc.key == "fire" and valid(p) then call("TASK::CLEAR_PED_TASKS", "h,b->", p, false) end -- the hose down
 				if valid(p) and valid(u.car) then
 					call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", p, u.car, 20000, svc.seats[i], 1.0, 0)
 				end
@@ -2113,7 +2821,9 @@ local function tile_tick()
 			elseif tile_busy then
 				words = name .. ": already sent"
 			elseif u ~= nil then
-				if u.phase == "load" or u.phase == "car" or u.phase == "crew" then
+				if u.phase == "load" and u.ready_at ~= nil and u.ready_at > clock then
+					words = string.format("%s: out in %d s", name, math.ceil((u.ready_at :: number) - clock))
+				elseif u.phase == "load" or u.phase == "car" or u.phase == "crew" then
 					words = name .. ": dispatching"
 				elseif u.phase == "drive" and u.car ~= nil then
 					local ped = me()
@@ -2142,6 +2852,30 @@ local function tile_tick()
 	arm(screen_up or (open and focused))
 end
 
+-- The "Tow Truck" contact (both ways of calling 911 have Contacts).
+local function tow_contact_tick()
+	if not OPT.tow then return end
+	local g = vise.gameui
+	if type(g) ~= "table" or type(g.phone_contact_add) ~= "function" or type(g.phone_contact_poll) ~= "function" then return end
+	if TOWK.contact == nil then
+		if clock < TOWK.next_try then return end
+		TOWK.next_try = clock + 5
+		local id, err = g.phone_contact_add("Tow Truck", "Roadside recovery")
+		if type(id) == "number" and id ~= 0 then
+			TOWK.contact = id
+			log(string.format("Tow Truck contact added (id 0x%08X)", id))
+		elseif not warned["towadd"] then
+			warned["towadd"] = true
+			log("Tow Truck contact not added yet: " .. tostring(err))
+		end
+		return
+	end
+	local hit = g.phone_contact_poll(TOWK.contact :: number)
+	if type(hit) == "number" and hit ~= 0 then
+		play(if call_tow() then "tow" else "busy")
+	end
+end
+
 local use_tile: boolean? = nil
 local poll_left = 0.0
 vise.on_tick(function(dt: number)
@@ -2157,12 +2891,14 @@ vise.on_tick(function(dt: number)
 		contact_tick()
 	end
 	call_tick()
+	tow_contact_tick()
 	poll_left -= dt
 	if poll_left <= 0 then
 		poll_left = 0.5
 		local ped = me()
 		if ped ~= nil then
 			if ped_type == nil then find_ped_type(ped) end
+			if OPT.tow then watch_your_car(ped) end
 			for key, u in units do
 				if u.phase ~= "gone" then
 					unit_poll(u, ped)
@@ -2358,6 +3094,9 @@ vise.on_unload(function()
 	local g = vise.gameui
 	if contact_id ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
 		pcall(g.phone_contact_remove, contact_id)
+	end
+	if TOWK.contact ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
+		pcall(g.phone_contact_remove, TOWK.contact)
 	end
 end)
 

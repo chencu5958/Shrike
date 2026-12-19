@@ -22,6 +22,9 @@ A unit drives to you with its lights and siren on, its crew gets out, and they
 deal with whatever is going on around you. When there's nothing left to do,
 they leave.
 
+A **Tow Truck** contact in Contacts sends a tow truck for your car, or for
+the nearest wreck.
+
 It's a single Luau script for [VISE](https://github.com/letilav0/VISE), with
 the operator's voice and the phone sounds in a folder next to it.
 
@@ -31,7 +34,7 @@ You need GTA VI **1.0.2.1** on PC and
 [VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer.
 
 1. Install VISE into your game folder by following its README.
-2. Download `HelpMe-1.0.0.zip` from the
+2. Download the latest `HelpMe-*.zip` from the
    [latest release](https://github.com/keiranross/HelpMe/releases/latest)
    and unzip it into the `scripts` folder VISE loads Luau scripts from, so
    that `helpme.luau` and the `helpme` folder sit side by side.
@@ -48,9 +51,12 @@ To take it out again, delete `helpme.luau` and the `helpme` folder.
 3. The line under **911** keeps you posted: on the way, on scene, what the crew
    is doing, and when they leave.
 
-The unit starts on a road out of sight and drives to you Code 3. You can call
-the same service again 60 seconds after your last call, even if the first unit
-is still out: a second unit comes, and the first one finishes its job.
+The unit starts on a road out of sight and drives to you Code 3. Out of town
+it takes longer to set off: at once in Vice City, Vice Beach and Vice-Dale,
+about 15 seconds in the towns, and about 40 seconds out in the countryside
+(the line under **911** counts it down). You can call the same service again
+60 seconds after your last call, even if the first unit is still out: a
+second unit comes, and the first one finishes its job.
 
 ## Who comes
 
@@ -61,19 +67,45 @@ is still out: a second unit comes, and the first one finishes its job.
   (several shooters, an officer down, or a fight that drags on) they radio for
   **backup**, and if it gets worse, for **SWAT**: an armoured van with four
   officers.
-- **Fire**: a fire engine and firefighters, who put out the fires around you.
-- **Ambulance**: paramedics, who treat you first if you're hurt, then anyone
-  hurt nearby. People who are down are revived; the dead are pronounced dead.
+- **Fire**: the area's firefighters in their fire engine. They walk up to each
+  fire around you (burning cars and people too) and hose it down until it's
+  out.
+- **Ambulance**: EMTs, who treat you first if you're hurt, then anyone hurt
+  nearby. They kneel by each patient and keep them from getting worse while
+  they work; people who are down are revived, the dead are pronounced dead.
 
 If there's nothing to deal with, they look around and leave after a short
 while. They also leave once it's quiet, if you go far away, or after four
 minutes.
 
+## Calling a tow truck
+
+Open **Contacts** and call **Tow Truck**. A tow truck comes for your car (the
+last one you drove, if it's near) or, if it isn't, for the nearest wreck. It
+pulls up in front of the car, the driver hooks it up, and the car is towed
+away to the impound lot. Get out of the car first: the truck waits a minute
+for you.
+
+## Settings
+
+The settings are at the top of `helpme.luau`. Change one and save the file:
+VISE reloads the script at once.
+
+- `response_by_area`: units take longer to come out of town (`false`: they
+  all set off at once).
+- `delay_city_s`, `delay_town_s`, `delay_rural_s`: how long, in seconds
+  (0, 15 and 40).
+- `medics_kneel`: medics kneel by the people they treat.
+- `firefighters_hose`: firefighters walk up to each fire and hose it down
+  (`false`: the fires near you just go out once they're there).
+- `tow_truck`: the Tow Truck contact.
+
 ## In `vise.log`
 
 Lines start with `helpme: `: each call, the unit that was sent and where it
-came from, when it arrived, what the crew did (threats, backup, SWAT, fires,
-patients), and when and why it left.
+came from, what kind of place you called from and how long it took to set
+off, when it arrived, what the crew did (threats, backup, SWAT, fires,
+patients, the tow), and when and why it left.
 
 ## Credits
 
