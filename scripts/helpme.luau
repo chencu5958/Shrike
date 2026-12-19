@@ -1136,6 +1136,9 @@ type Unit = {
 	ready_at: number?, -- it sets off then (response time by area)
 	fallbacks: { { string } }?, -- crews to try in turn if one doesn't load
 	tow: any, -- the tow truck's job
+	why: string?, -- why it went (finish)
+	kind: string?, -- city, town or rural (response time)
+	wait: number?, -- seconds it waited to set off
 }
 
 local units: { [string]: Unit } = {}
@@ -1156,6 +1159,7 @@ local scene_end: (u: Unit, ped: string?) -> ()
 
 local function finish(u: Unit, why: string)
 	log(string.format("%s unit: %s", u.svc.key, why))
+	u.why = why
 	if u.scene ~= nil and not u.scene.ended then scene_end(u, me()) end
 	u.phase = "gone"
 	if u.car ~= nil then
@@ -1217,7 +1221,7 @@ local function send(svc: Service): boolean
 	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0,
-		ready_at = clock + wait, fallbacks = fallbacks }
+		ready_at = clock + wait, fallbacks = fallbacks, kind = kind, wait = wait }
 	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
 	for _, m in crew do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
@@ -1874,6 +1878,7 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			local _, m = health(patient)
 			if m ~= nil then call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", patient, m, EMPTY_HANDLE, false, false) end
 			log("ems unit: patient treated")
+			sc.treated = (sc.treated or 0) + 1
 		else
 			log("ems unit: pronounced dead")
 		end
@@ -3088,6 +3093,46 @@ if type(vise.ui) == "table" and type(vise.ui.on_hud) == "function" then
 	if type(vise.ui.available) == "function" and not vise.ui.available() then
 		log("the overlay is off (enable_overlay = false in vise.ini): no call screen; calls still work by sound")
 	end
+end
+
+-- A test hook for AFK test scripts (not used in play): nothing happens until
+-- another script calls vise.exports "helpme.test". ("call", key) does what
+-- picking that service on the phone does; ("units") tells how the units are
+-- doing; ("where") what kind of place you are in.
+if type(vise.exports) == "table" and type(vise.exports.provide) == "function" then
+	pcall(vise.exports.provide, "helpme.test", function(cmd: any, key: any): any
+		if cmd == "call" and type(key) == "string" then
+			log("a test script calls " .. key)
+			if key == "tow" then
+				local ok = call_tow()
+				play(if ok then "tow" else "busy")
+				return ok
+			end
+			local svc = service(key)
+			if svc == nil then return false end
+			local ok = send(svc)
+			play(if ok then svc.line else "busy")
+			return ok
+		elseif cmd == "units" then
+			local out = {}
+			for k, u in units do
+				local sc = u.scene or {}
+				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
+					wait = u.wait or 0, stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
+					hooked = u.tow ~= nil and u.tow.hooked == true, treated = sc.treated or 0, kneeling = sc.kneeling == true,
+					hosing = sc.said_hose == true, fires_out = sc.fires_out or 0, swept = sc.swept == true,
+					age = math.floor(clock - u.sent_at) }
+			end
+			return out
+		elseif cmd == "where" then
+			local ped = me()
+			local x, y, z = nil, nil, nil
+			if ped ~= nil then x, y, z = position(ped) end
+			if x == nil or y == nil or z == nil then return nil end
+			return place_kind(x, y, z)
+		end
+		return nil
+	end)
 end
 
 vise.on_unload(function()
