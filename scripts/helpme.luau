@@ -44,6 +44,10 @@ local SETTINGS = {
 
 	-- A "Tow Truck" contact in the phone's Contacts.
 	tow_truck = true,
+	-- If the game's tow hook won't take the car, the truck carries it fixed
+	-- behind it (looks like a tow, without the hook's swing). false: it
+	-- leaves without the car.
+	tow_fixed_fallback = true,
 }
 
 local VERSION = "1.1.0"
@@ -80,6 +84,7 @@ local OPT = {
 	kneel = flag("medics_kneel", true),
 	hose = flag("firefighters_hose", true),
 	tow = flag("tow_truck", true),
+	tow_fixed = flag("tow_fixed_fallback", true),
 }
 
 local warned: { [string]: boolean } = {}
@@ -164,7 +169,8 @@ local SERVICES: { Service } = {
 -- the mechanic s_m_x_aa_genmechanic_00 if he doesn't load).
 local TOWTRUCK = "0x3F0D910B190DB6FC"
 local MECHANIC = { "0x203B84A16BA6BC77" }
-local TOW_SVC: Service = { key = "tow", label = "Tow truck", detail = "Roadside recovery", car = TOWTRUCK, preset = nil,
+-- Its preset: the first of TOWK.presets (the tow truck's job, below).
+local TOW_SVC: Service = { key = "tow", label = "Tow truck", detail = "Roadside recovery", car = TOWTRUCK, preset = 0xFFBA5E01,
 	crew = { "0x4A2710A23AF0756A" }, seats = { -1 }, line = "tow", done = "" }
 
 local VEHICLES = 2 -- ENTITY::_GET_ENTITIES_NEAR_POINT type for vehicles
@@ -1922,6 +1928,13 @@ local TOWK = {
 	hook_s = 4.0, -- the driver at the car's front this long
 	out_s = 60.0, -- you this long in the car: it leaves without it
 	gone_m = 250.0,
+	-- Its kit's presets (Kerosene's list), the impound lots' own first: the game's
+	-- tow trucks at the Vice City, Hamlet and Key Lento lots have Truck Bed 16
+	-- (FFBA5E01, 471963A4; help me census 2026-12-19); one made bare has Truck Bed
+	-- 2 and the game did not call it a tow truck (live 2026-12-19). Until the game
+	-- does, the next preset is put on.
+	presets = { 0xFFBA5E01, 0x471963A4, 0xC9BD063C, 0xA2B88B4D, 0x0BC580F5, 0x61F6022A, 0xACB622E5,
+		0x938581E5, 0x13391A09, 0x41E1775D, 0xA2D2ECC9, 0x7CA87402, 0x689467FE },
 	contact = nil :: number?, -- the Tow Truck contact
 	next_try = 0.0,
 }
@@ -2021,6 +2034,21 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	if not valid(truck) or not alive(driver) then tow_finish(u, "lost on the way"); return end
 	local tx, ty, tz = position(truck :: string)
 	if tx == nil or ty == nil or tz == nil then return end
+	if t.stage == "drive" and t.is_tow == nil then
+		-- Does the game call it a tow truck (its hook part)? Else the next preset.
+		local _, is_tow = call("VEHICLE::_VEHICLE_IS_TOW_TRUCK", "h->b", truck)
+		t.pi = t.pi or 1
+		if is_tow == true then
+			t.is_tow = true
+			log(string.format("tow: the game calls the truck a tow truck (preset %08X)", TOWK.presets[t.pi]))
+		elseif t.pi < #TOWK.presets then
+			t.pi += 1
+			call("VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH", "h,u32->", truck, TOWK.presets[t.pi])
+		else
+			t.is_tow = false
+			log("tow: the game calls the truck a tow truck with none of its presets")
+		end
+	end
 	if t.stage == "drive" then
 		if t.car == nil or not valid(t.car) then
 			-- No car yet: to you, and look again there.
@@ -2052,7 +2080,8 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", truck, sx, sy, math.max(tz, sz) + 0.3, false, false, false, 0.0)
 			call("ENTITY::SET_ENTITY_HEADING", "h,f32->", truck, sh)
 			call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", driver, 0, 0)
-			log(string.format("tow: in front of the car (it stopped %.0f m off its place)", d))
+			log(if d <= TOWK.snap_m then string.format("tow: in front of the car (it stopped %.0f m off its place)", d)
+				else string.format("tow: put in front of the car (it could not drive closer than %.0f m)", d))
 			t.stage, t.at = "out", clock
 			u.doing = "hooking up"
 		elseif u.polls % 6 == 0 or dist(u.aim_x, u.aim_y, sx, sy) > 4 then
@@ -2111,6 +2140,7 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		call("VEHICLE::SET_VEHICLE_DISABLE_TOWING", "h,b->", car, false)
 		call("VEHICLE::SET_VEHICLE_TOW_TRUCK_ARM_POSITION", "h,f32->", truck, 0.0)
 		local _, is_tow = call("VEHICLE::_VEHICLE_IS_TOW_TRUCK", "h->b", truck)
+		t.is_tow = is_tow == true
 		if is_tow == true then
 			call("VEHICLE::ATTACH_VEHICLE_TO_CARGOBOB", "h,h,i32,v3->", truck, car, 0, 0.0, 0.0, 0.0)
 			t.tries = 1
@@ -2133,6 +2163,14 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			-- The other way in: the hook's own attach.
 			call("VEHICLE::_ATTACH_ENTITY_TO_TOW_TRUCK", "h,h,b,i32,i32->", truck, car, true, 0, 0)
 			t.tries, t.at = 2, clock
+		elseif OPT.tow_fixed then
+			-- The hook won't take it: the car is carried fixed behind the truck instead
+			-- (ATTACH_ENTITY_TO_ENTITY, as viDuty attaches its dog to a car).
+			local ok = call("ENTITY::ATTACH_ENTITY_TO_ENTITY", "h,h,i32,v3,v3,b,b,b,b,i32->", car, truck, -1,
+				0.0, -TOWK.ahead_m, 0.35, 0.0, 0.0, 0.0, false, false, false, false, 2)
+			log("tow: the hook did not take: the car is fixed behind the truck instead" .. (if ok then "" else " (failed)"))
+			t.fixed = ok
+			t.stage = "leave"
 		else
 			log("tow: the hook did not take: the truck leaves without the car")
 			t.stage = "leave"
@@ -2142,13 +2180,13 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	if t.stage == "leave" then
 		call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", driver, truck, 20000, -1, 1.0, 0)
 		t.stage, t.at = "board", clock
-		u.doing = if t.hooked then "towing it away" else "leaving"
+		u.doing = if t.hooked or t.fixed then "towing it away" else "leaving"
 		return
 	end
 	if t.stage == "board" then
 		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, truck)
 		if (ok and seated == true) or clock - t.at >= 25 then
-			if t.hooked then
+			if t.hooked or t.fixed then
 				local best, best_d = IMPOUND[1], math.huge
 				for _, l in IMPOUND do
 					local d = dist(l[1], l[2], tx, ty)
@@ -2172,11 +2210,17 @@ local function tow_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		end
 		local lot = t.lot
 		if lot ~= nil and dist(tx, ty, lot[1], lot[2]) <= 25 then
-			if car ~= nil and valid(car) then call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car) end
+			if car ~= nil and valid(car) then
+				if t.fixed then
+					call("ENTITY::DETACH_ENTITY", "h,b,b->", car, false, false)
+				else
+					call("VEHICLE::DETACH_VEHICLE_FROM_TOW_TRUCK", "h,h->", truck, car)
+				end
+			end
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, truck, 14.0, WANDER_FLAGS, false)
 			tow_finish(u, "the car is at the impound lot")
 		elseif dist(tx, ty, px, py) >= TOWK.gone_m then
-			tow_finish(u, if t.hooked then "towed it away" else "driving off")
+			tow_finish(u, if t.hooked then "towed it away" elseif t.fixed then "towed it away (fixed behind)" else "driving off")
 		elseif clock - t.at >= 600 then
 			tow_finish(u, "time is up")
 		end
@@ -3119,9 +3163,14 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 				local sc = u.scene or {}
 				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
 					wait = u.wait or 0, stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
-					hooked = u.tow ~= nil and u.tow.hooked == true, treated = sc.treated or 0, kneeling = sc.kneeling == true,
+					hooked = u.tow ~= nil and u.tow.hooked == true, fixed = u.tow ~= nil and u.tow.fixed == true,
+					is_tow = if u.tow ~= nil then tostring(u.tow.is_tow) else "", treated = sc.treated or 0, kneeling = sc.kneeling == true,
 					hosing = sc.said_hose == true, fires_out = sc.fires_out or 0, swept = sc.swept == true,
 					age = math.floor(clock - u.sent_at) }
+				if valid(u.car) then
+					local cx, cy, cz = position(u.car :: string)
+					out[k].x, out[k].y, out[k].z = cx, cy, cz
+				end
 			end
 			return out
 		elseif cmd == "where" then
