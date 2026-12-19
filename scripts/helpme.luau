@@ -1155,6 +1155,7 @@ type Unit = {
 	ready_at: number?, -- it sets off then (response time by area)
 	fallbacks: { { string } }?, -- crews to try in turn if one doesn't load
 	tow: any, -- the tow truck's job
+	refused: number?, -- the poll the game last refused its car
 	why: string?, -- why it went (finish)
 	kind: string?, -- city, town or rural (response time)
 	wait: number?, -- seconds it waited to set off
@@ -2456,6 +2457,9 @@ local function unit_poll(u: Unit, ped: string)
 			u.polls = 0 -- still at the station (response time by area)
 			return
 		end
+		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
+		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
+		if u.refused ~= nil and u.polls - u.refused < 4 then return end
 		if not spawn_point(u, px, py, pz) then
 			if u.polls > 20 then finish(u, "no road found near you") end
 			return
@@ -2463,10 +2467,15 @@ local function unit_poll(u: Unit, ped: string)
 		u.before = near(VEHICLES, u.x, u.y, u.z, FIND_M)
 		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, u.z, u.heading)
 		if ok and r == 1 then
-			u.phase, u.polls = "car", 0
+			u.phase, u.polls, u.refused = "car", 0, nil
 			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, px, py)))
-		elseif not ok or u.polls > 20 then
+		elseif not ok or u.polls > 90 then
 			finish(u, "the game didn't take the car (" .. tostring(r) .. ")")
+		elseif r ~= 0 then
+			if u.refused == nil then
+				log(string.format("%s unit: the game refused the car (%s): asking again at other roads", svc.key, tostring(r)))
+			end
+			u.refused = u.polls
 		end
 	elseif u.phase == "car" then
 		local want = string.upper(u.car_model)
