@@ -84,8 +84,9 @@ Open **Contacts** and call **Tow Truck**. A tow truck comes for your car (the
 last one you drove, if it's near) or, if it isn't, for the nearest wreck. It
 pulls up in front of the car, the driver hooks it up, and the car is towed
 away to the impound lot. Get out of the car first: the truck waits a minute
-for you. If the game's tow hook won't take the car, the truck carries it
-fixed behind it instead.
+for you. The game's tow hook picks the car up; for the drive the car is
+carried fixed behind the truck, so it can't drop off on the way. If the hook
+won't take the car at all, it goes straight on behind the truck.
 
 ## Settings
 
@@ -100,8 +101,9 @@ VISE reloads the script at once.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down
   (`false`: the fires near you just go out once they're there).
 - `tow_truck`: the Tow Truck contact.
-- `tow_fixed_fallback`: if the hook won't take the car, it's carried fixed
-  behind the truck (`false`: the truck leaves without it).
+- `tow_fixed_fallback`: the car is carried fixed behind the truck for the
+  drive, and when the hook won't take it (`false`: the hook only; if it won't
+  take the car, the truck leaves without it).
 
 ## In `vise.log`
 
