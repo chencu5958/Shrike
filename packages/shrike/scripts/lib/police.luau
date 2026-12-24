@@ -754,6 +754,35 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			return true
 		end
 	end
+	-- K9 attached to SWAT/NOOSE: charge the nearest live threat; once the
+	-- shooting is over, go back to the handler so the dog stays on its leash.
+	if u.k9 ~= nil and valid(u.k9) and alive(u.k9) then
+		local dog = u.k9 :: string
+		local handler = nil
+		for _, o in u.crew do
+			if alive(o) then handler = o :: string; break end
+		end
+		if #list > 0 then
+			local dx, dy = position(dog)
+			local best, best_d = nil, math.huge
+			if dx ~= nil and dy ~= nil then
+				for _, p in list do
+					local x, y = position(p)
+					if x ~= nil and y ~= nil then
+						local d = dist(dx, dy, x, y)
+						if d < best_d then best, best_d = p, d end
+					end
+				end
+			end
+			if best ~= nil and C.time.now - (sc.k9_at or -99.0) >= 2.0 then
+				sc.k9_at = C.time.now
+				call("TASK::TASK_COMBAT_ANIMAL_CHARGE_PED", "h,h,i32,i32->", dog, best, 0, 0)
+			end
+		elseif handler ~= nil and C.time.now - (sc.k9_at or -99.0) >= 3.0 then
+			sc.k9_at = C.time.now
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", dog, handler, -1, 2.0, 2.0)
+		end
+	end
 	if #list == 0 then
 		local dt = math.clamp(C.time.now - (sc.heat_at or C.time.now), 0.0, 2.0)
 		sc.heat_at = C.time.now
@@ -1104,13 +1133,104 @@ end
 P.police_poll = police_poll
 local bystander_seen: { [string]: number } = {}
 local bystander_called: { [string]: number } = {}
+local melee_fight: any = nil
+
+-- A passer-by (or the player's neighbours) sees an unarmed NPC beating the
+-- player. Only VISE-verified natives are used: last-damage attribution,
+-- IS_PED_IN_COMBAT / IS_PED_ARMED and GET/SET_PLAYER_WANTED_LEVEL.
+local GUN_FLAG = 4
+
+local function melee_tick(ped: string, px: number, py: number, pz: number, wanted_now: number): any
+	local now = C.time.now
+	local _, in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
+	local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, 7)
+	local player_armed = armed == true
+	-- Drawing a weapon or getting into a car ends the unarmed self-defence
+	-- exemption immediately; the game's wanted system takes over from there.
+	if player_armed or in_veh == true then
+		melee_fight = nil
+		return nil
+	end
+	if melee_fight ~= nil then
+		local p = melee_fight.p
+		local x, y = position(p)
+		local d = if x ~= nil and y ~= nil then dist(x, y, px, py) else 999.0
+		local _, fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+		if not alive(p) or d > 25.0 or (now - melee_fight.last_hit > 4.0 and fighting ~= true) then
+			melee_fight = nil
+		else
+			local _, hurt_you = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
+			if hurt_you == true then melee_fight.last_hit = now end
+		end
+	end
+	if melee_fight == nil and not player_armed and in_veh ~= true then
+		for p in people_near(px, py, pz, 15.0, ped) do
+			if alive(p) and p ~= ped then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop ~= true then
+					local _, gun = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, GUN_FLAG)
+					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+					local _, hurt_you = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
+					local _, you_hurt = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
+					if gun ~= true and shooting ~= true and hurt_you == true and you_hurt ~= true then
+						melee_fight = { p = p, start = now, last_hit = now, baseline = wanted_now,
+							called = false, enlisted = {}, cleared_at = nil }
+						log("police unit: an unarmed passer-by is beating you up; watching for 2.5 s")
+						break
+					end
+				end
+			end
+		end
+	end
+	if melee_fight == nil then return nil end
+	-- Pure unarmed self-defence only: the fight must have started at 0 stars
+	-- and the player must still be unarmed on foot. 2+ stars, guns and cars
+	-- are left entirely to the game's wanted system.
+	if melee_fight.baseline == 0 and not player_armed and in_veh ~= true
+		and wanted_now == 1 and now - (melee_fight.cleared_at or -99.0) >= 1.0 then
+		melee_fight.cleared_at = now
+		call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, 0)
+		log("police unit: the 1-star fight was unarmed self-defence; warning cleared")
+	end
+	return melee_fight
+end
 
 -- A passer-by near an armed stranger on the street calls 911 after a moment.
 function P.bystander_tick(ped: string, px: number, py: number, pz: number)
+	local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+	local wanted_now = if type(w) == "number" then w else 0
+	local mf = melee_tick(ped, px, py, pz, wanted_now)
 	for _, v in units do
 		if v.svc.key == "police" and v.phase ~= "gone" then return end
 	end
 	local now = C.time.now
+	-- 0-star unarmed brawl: after 2.5 s call our own 911 dispatch and send a
+	-- nearby idle game officer to arrest the attacker once.
+	if mf ~= nil and mf.called ~= true and mf.baseline == 0 and now - mf.start >= 2.5
+		and (wanted_now == 0 or mf.cleared_at ~= nil) then
+		local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, 7)
+		local _, in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
+		if armed ~= true and in_veh ~= true then
+			mf.called = true
+			log("police unit: a passer-by called 911: someone is beating you up")
+			for q in people_near(px, py, pz, 40.0, ped) do
+				if alive(q) and not mf.enlisted[q] then
+					local _, qcop = call("PED::_IS_PED_A_COP", "h->b", q)
+					if qcop == true then
+						local _, in_fight = call("PED::IS_PED_IN_COMBAT", "h,h->b", q, mf.p)
+						if in_fight ~= true then
+							mf.enlisted[q] = true
+							log("police unit: a nearby idle officer was sent to arrest the attacker")
+							call("AUDIO::STOP_PED_SPEAKING", "h,b->", q, true)
+							call("TASK::TASK_ARREST_PED", "h,h->", q, mf.p)
+						end
+					end
+				end
+			end
+			M.call_police()
+			return
+		end
+	end
 	for p, at in bystander_seen do
 		if not alive(p) or now - at > 8.0 then bystander_seen[p] = nil end
 	end

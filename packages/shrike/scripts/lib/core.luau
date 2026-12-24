@@ -34,6 +34,8 @@ local SETTINGS = {
 	-- The tank is only an optional last resort; ordinary street fights top out
 	-- at the heavy units and air support. false: never call the tank.
 	tank_support = false,
+	-- Send the scripted K9 dog out with SWAT/NOOSE.
+	k9_support = true,
 }
 
 local VERSION = "2.0.0"
@@ -62,6 +64,7 @@ local OPT = {
 	auto_fire = flag("auto_fire_department", true),
 	wanted_punish = flag("wanted_punishment", true),
 	tank = flag("tank_support", false),
+	k9 = flag("k9_support", true),
 }
 
 local DEFAULT_OPT = table.clone(OPT)

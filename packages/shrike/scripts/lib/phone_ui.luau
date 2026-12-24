@@ -108,15 +108,16 @@ local settings_sel = 1
 local panel_page = 1 -- 1 = status, 2 = settings
 local unit_page = 1
 local SETTINGS_ROWS = {
-	{ key = "kneel", label = "Medics kneel", detail = "Kneel while treating patients" },
-	{ key = "hose", label = "Firefighter hoses", detail = "Walk to fires and hose them down" },
-	{ key = "cannon", label = "Engine water cannon", detail = "Driver uses the truck's water cannon" },
-	{ key = "tow", label = "Tow Truck contact", detail = "Show the Tow Truck phone contact" },
-	{ key = "tow_fixed", label = "Fixed tow fallback", detail = "Carry the car if the hook refuses" },
-	{ key = "auto_ems", label = "Auto ambulance", detail = "Send an ambulance when officers are hurt or down" },
-	{ key = "auto_fire", label = "Auto fire dept", detail = "Send fire when something is burning" },
-	{ key = "wanted_punish", label = "Wanted penalty", detail = "Stars when you attack responding officers" },
-	{ key = "tank", label = "Tank support", detail = "Allow the tank as a last resort" },
+	{ key = "kneel", label = "Medic kneel", detail = "Medics kneel by patients they treat" },
+	{ key = "hose", label = "Fire hose", detail = "Firefighters walk to fires and hose them" },
+	{ key = "cannon", label = "Water cannon", detail = "Engine driver aims the truck water cannon" },
+	{ key = "tow", label = "Tow contact", detail = "Show the Tow Truck phone contact" },
+	{ key = "tow_fixed", label = "Fixed tow", detail = "Tow truck carries the car if the hook fails" },
+	{ key = "auto_ems", label = "Auto EMS", detail = "Ambulance when officers are hurt or down" },
+	{ key = "auto_fire", label = "Auto fire", detail = "Fire dept when something is burning" },
+	{ key = "wanted_punish", label = "Wanted stars", detail = "Stars when you attack responding officers" },
+	{ key = "k9", label = "K9 unit", detail = "Police dog joins SWAT/NOOSE on scene" },
+	{ key = "tank", label = "Tank", detail = "Allow the tank as a last resort" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
 
@@ -595,26 +596,26 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.text("UP/DOWN pages   LEFT/RIGHT tab", w * 0.5, h - 126,
 			{ size = 20, color = rgb(0.62, 0.65, 0.72, 0.9), align = "center" })
 	else
-		local y = 190
+		-- Compact 10-row layout: short labels plus the selected row's detail keep
+		-- the whole screen inside the game's per-frame sprite budget.
+		local y = 184
 		for i, row in SETTINGS_ROWS do
 			local sel = i == settings_sel
 			local on = (OPT :: any)[row.key] == true
-			Draw.round_rect(w * 0.07, y, w * 0.86, 68, 14, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
+			Draw.round_rect(w * 0.07, y, w * 0.86, 58, 12, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
 			local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
-			Draw.text(row.label, w * 0.11, y + 18, { size = 23, color = col })
-			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 18,
-				{ size = 22, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
-			y += 76
+			Draw.text(row.label, w * 0.11, y + 14, { size = 22, color = col })
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 14,
+				{ size = 21, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
+			y += 62
 		end
-		-- Show only the selected row's description: the game allows a limited
-		-- number of sprites per frame and every letter is one sprite.
 		local detail = "Restore every saved setting to default"
 		local sel_row = SETTINGS_ROWS[settings_sel]
 		if sel_row ~= nil then detail = sel_row.detail end
-		Draw.text(detail, w * 0.5, y + 8, { size = 19, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
+		Draw.text(detail, w * 0.5, y + 4, { size = 18, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
 		local sel = settings_sel == SETTINGS_RESET
-		Draw.round_rect(w * 0.07, y + 44, w * 0.86, 58, 14, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
-		Draw.text("Reset to defaults", w * 0.5, y + 60, { size = 24, face = "bold",
+		Draw.round_rect(w * 0.07, y + 36, w * 0.86, 52, 12, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
+		Draw.text("Reset to defaults", w * 0.5, y + 50, { size = 23, face = "bold",
 			color = if sel then rgb(0.12, 0.12, 0.14, 1) else rgb(0.98, 0.72, 0.72, 1), align = "center" })
 	end
 	local pad = vise.input.pad_connected()

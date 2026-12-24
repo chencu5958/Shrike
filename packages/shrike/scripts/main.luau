@@ -420,6 +420,7 @@ local function unit_poll(u: Unit, ped: string)
 			end
 		end
 	elseif u.phase == "out" then
+		k9_tick(u)
 		local busy = scene_poll(u, ped, px, py, pz)
 		if not busy and u.role ~= "air" and u.role ~= "tank" and (u.polls == 4 or u.polls % 10 == 0) then
 			for i, p in u.crew do
@@ -480,6 +481,64 @@ local function unit_poll(u: Unit, ped: string)
 	end
 end
 
+local K9_MODEL = "0x9358E3A84ADD3C63" -- Belgian Malinois (VISE ped catalog)
+
+-- Bring out one scripted police dog when SWAT/NOOSE dismounts. The dog spawns
+-- beside the handler (animals do not ride in our Lua cars), then P.police_poll
+-- sends it at live threats or keeps it with the handler.
+local function k9_tick(u: Unit)
+	if OPT.k9 ~= true or (u.role ~= "swat" and u.role ~= "noose") then return end
+	if u.k9_done == true then return end
+	if u.k9 ~= nil then
+		if not valid(u.k9) or not alive(u.k9) then
+			if valid(u.k9) then M.free_script_entity(u.k9) end
+			u.k9 = nil
+			u.k9_done = true
+			log("k9 unit: the police dog is down")
+		end
+		return
+	end
+	local handler = nil
+	for _, o in u.crew do
+		if alive(o) then handler = o :: string; break end
+	end
+	if handler == nil then return end
+	local hx, hy, hz = position(handler)
+	if hx == nil or hy == nil or hz == nil then return end
+	local kind = C.ped_type
+	if kind == nil then return end
+	if u.k9_at == nil then
+		u.k9_hx, u.k9_hy, u.k9_hz = hx, hy, hz
+		u.k9_before = near(kind, hx, hy, hz, FIND_M)
+		u.k9_at = u.polls
+		u.k9_model = K9_MODEL
+		call("STREAMING::REQUEST_MODEL", "u64->", K9_MODEL)
+		call("VISE::_CREATE_PED", "u64,v3,f32->i32", K9_MODEL, hx + 1.4, hy, hz, u.heading)
+		log(string.format("%s unit: a police dog is being brought out", u.role == "noose" and "NOOSE" or "SWAT"))
+		return
+	end
+	for p, model in near(kind, u.k9_hx, u.k9_hy, u.k9_hz, FIND_M) do
+		if u.k9_before[p] == nil and string.upper(model) == string.upper(K9_MODEL) then
+			u.k9 = p
+			u.k9_before = nil
+			M.show_crew(p, "k9", 1)
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
+			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
+			log(string.format("%s unit: K9 police dog on scene with the handler", u.role == "noose" and "NOOSE" or "SWAT"))
+			return
+		end
+	end
+	if u.polls - (u.k9_at or 0) > 20 then
+		u.k9_done = true
+		u.k9_before = nil
+		if u.k9_model ~= nil then
+			call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.k9_model)
+			u.k9_model = nil
+		end
+		log("k9 unit: the police dog did not appear")
+	end
+end
+
 local poll_left = 0.0
 local start_cleared, last_assault_at = false, -99.0
 -- Per-officer stray-bullet tolerance: a single light hit is only recorded;
@@ -519,6 +578,25 @@ vise.on_tick(function(dt: number)
 			end
 			for _, key in drop do units[key] = nil end
 			for _, u in active do unit_poll(u, ped) end
+			-- Drop assault tracking for officers whose unit has finished so the
+			-- per-handle tables do not grow over a long session.
+			local live_officers: { [string]: boolean } = {}
+			for _, u in active do
+				if u.svc.key == "police" and u.phase ~= "gone" then
+					for _, o in u.crew do
+						if o ~= nil and valid(o) then live_officers[o :: string] = true end
+					end
+				end
+			end
+			for h in pairs(officer_hp_seen) do
+				if not live_officers[h] then officer_hp_seen[h] = nil end
+			end
+			for h in pairs(officer_hits_at) do
+				if not live_officers[h] then officer_hits_at[h] = nil end
+			end
+			for h in pairs(officer_hits) do
+				if not live_officers[h] then officer_hits[h] = nil end
+			end
 			P.lead_tick()
 			D.fit_looks()
 			if not U.is_calling() then

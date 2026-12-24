@@ -160,6 +160,10 @@ local function finish(u: Unit, why: string)
 	if u.scene ~= nil and not u.scene.ended then scene_end(u, me()) end
 	u.phase = "gone"
 	if valid(u.car) then lights(u.car :: string, false, false) end
+	if u.k9 ~= nil and valid(u.k9) then free_script_entity(u.k9) end
+	if u.k9_model ~= nil then
+		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.k9_model)
+	end
 	if valid(u.car) then
 		for _, p in u.crew do
 			if valid(p) then free_script_entity(p) end
@@ -440,6 +444,7 @@ M.send_extra = send_extra
 M.send_key = send_key
 M.call_police = function(): boolean return send(SERVICES[1]) end
 M.show_crew = show_crew
+M.free_script_entity = free_script_entity
 M.spawn_point = spawn_point
 M.lights = lights
 M.finish = finish
