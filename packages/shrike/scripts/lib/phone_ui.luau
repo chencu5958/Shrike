@@ -113,9 +113,10 @@ local SETTINGS_ROWS = {
 	{ key = "cannon", label = "Engine water cannon", detail = "Driver uses the truck's water cannon" },
 	{ key = "tow", label = "Tow Truck contact", detail = "Show the Tow Truck phone contact" },
 	{ key = "tow_fixed", label = "Fixed tow fallback", detail = "Carry the car if the hook refuses" },
-	{ key = "native", label = "Native LAW backup", detail = "Game dispatch first, Lua units fallback" },
 	{ key = "auto_ems", label = "Auto ambulance", detail = "Send an ambulance when officers are hurt or down" },
-	{ key = "auto_fire", label = "Auto fire dept", detail = "Send the fire department when something is burning" },
+	{ key = "auto_fire", label = "Auto fire dept", detail = "Send fire when something is burning" },
+	{ key = "wanted_punish", label = "Wanted penalty", detail = "Stars when you attack responding officers" },
+	{ key = "tank", label = "Tank support", detail = "Allow the tank as a last resort" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
 

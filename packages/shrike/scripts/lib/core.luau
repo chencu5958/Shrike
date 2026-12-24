@@ -23,14 +23,17 @@ local SETTINGS = {
 	-- behind it (looks like a tow, without the hook's swing). false: it
 	-- leaves without the car.
 	tow_fixed_fallback = true,
-	-- Let the game's LAW dispatch spawn backup, SWAT, NOOSE and air support
-	-- (LAW::_REQUEST_POLICE_SPAWN_AT_COORDS) when it accepts the request; the
-	-- Lua units are the fallback. false: always use the Lua units.
-	native_dispatch = true,
 	-- Automatically send an ambulance when an officer on a police call is hurt
 	-- or down, and the fire department when something near the call is on fire.
 	auto_ambulance = true,
 	auto_fire_department = true,
+	-- Give wanted stars when the player rams, punches or shoots officers called
+	-- through 911 (1 star for a vehicle hit, 2 for an attack). false: leave it
+	-- entirely to the game's own wanted rules.
+	wanted_punishment = true,
+	-- The tank is only an optional last resort; ordinary street fights top out
+	-- at the heavy units and air support. false: never call the tank.
+	tank_support = false,
 }
 
 local VERSION = "2.0.0"
@@ -55,9 +58,10 @@ local OPT = {
 	cannon = flag("firetruck_cannon", true),
 	tow = flag("tow_truck", true),
 	tow_fixed = flag("tow_fixed_fallback", true),
-	native = flag("native_dispatch", true),
 	auto_ems = flag("auto_ambulance", true),
 	auto_fire = flag("auto_fire_department", true),
+	wanted_punish = flag("wanted_punishment", true),
+	tank = flag("tank_support", false),
 }
 
 local DEFAULT_OPT = table.clone(OPT)
@@ -229,7 +233,7 @@ local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a thr
 local SEARCH_M = 30.0 -- search spots this far around the anchor
 local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
 local BACKUP_EVERY_S = 30.0 -- while the heat is still up, another backup is radioed this often
-local BACKUPS_MAX = 5
+local BACKUPS_MAX = 3
 -- The heat of a police scene: what dispatch would weigh. It rises while armed
 -- people are fighting you or the officers (more for heavier weapons, more of
 -- them, officers hurt or down, officers outnumbered, pinned down, civilians
@@ -257,7 +261,7 @@ local STALL_S = 6.0 -- an officer who hasn't fired this long is sent in again
 local DRAW_M = 45.0 -- attackers turn on officers this close to them
 local DRAW_AGAIN_S = 8.0
 local JOIN_M = 60.0 -- the game's own police this close to the fight join in
-local JOIN_AGAIN_S = 8.0
+local JOIN_AGAIN_S = 4.0 -- nearby game-spawned police are pointed at the armed threats again this often
 -- As viDuty's backup officers (backup.luau fight_ready): AlwaysFight,
 -- CanChaseTargetOnFoot, CanFightArmedPedsWhenNotArmed, DisableFlee...; no
 -- AlwaysFlee, never flee, use cover, best ability, accuracy 55.

@@ -94,21 +94,25 @@ first one finishes its job.
   goes (called heat): heavier weapons carried by the attackers, more of them,
   officers hurt or down, officers outnumbered, being pinned under fire and
   civilians close by raise it; a quiet scene cools it. The higher it climbs,
-  the more it sends: more **backup** every 30 seconds or so, then **SWAT** (an
-  armoured van with four officers, advancing by bounds), then a **NOOSE** heavy
-  unit in a military Patriot with heavy tactical models, and at the top a
-  **tank** and an armed **helicopter** overhead. The game's own police passing
-  by join the fight too. If the lead unit is wiped out, the next police unit
-  on scene takes over the incident's heat, escalation and support calls. When
-  officers on a police call are hurt or down, an ambulance is called
-  automatically; when officers, their cars or something nearby is on fire, the
-  fire department comes automatically (both can be switched off in Settings).
+  the more it sends, within a strict unit pool: at most two patrol cars and
+  one **SWAT/NOOSE** heavy van (a replacement patrol car only when one is
+  lost), plus one armed **helicopter**. At the top the optional **tank**
+  (Settings: Tank support, off by default) may join. Patrol cars stop 45-60 m
+  out and the crew walks in; rescue crews stage outside before moving in. Game-
+  spawned police stay entirely under the game's own AI. If the lead unit is
+  wiped out, the next police unit on scene takes over. When officers on a
+  police call are hurt or down, an ambulance is called automatically; when
+  officers, their cars or something nearby is on fire, the fire department
+  comes automatically (both can be switched off in Settings).
 - **Fire**: the area's firefighters in their fire engine. They walk up to each
   fire around you (burning cars and people too) and hose it down until it's
   out.
-- **Ambulance**: EMTs, who treat you first if you're hurt, then anyone hurt
-  nearby. They kneel by each patient and keep them from getting worse while
-  they work; people who are down are revived, the dead are pronounced dead.
+- **Ambulance**: EMTs, who treat you first if you're hurt, then officers and
+  civilians nearby (armed suspects are skipped). While shots are still being
+  fired or police are fighting within 50 m, the ambulance/car stages outside
+  (up to about 105 m out) and moves in once the scene is safe or after a
+  120-second timeout. They kneel by each patient while they work; people who
+  are down are revived, the dead are pronounced dead.
 
 Fire and ambulance crews leave after a short while if there's nothing to deal
 with; police search for about a minute first. They also leave once it's quiet,
@@ -141,33 +145,39 @@ them (`vise.storage`); a saved value wins over the file default until reset.
 - `tow_fixed_fallback`: the car is carried fixed behind the truck for the
   drive, and when the hook won't take it (`false`: the hook only; if it won't
   take the car, the truck leaves without it).
-- `native_dispatch`: heavy backup (backup, SWAT, NOOSE, air) asks the game's
-  own LAW dispatch (`LAW::_REQUEST_POLICE_SPAWN_AT_COORDS`) first and falls
-  back to the Lua units when it refuses or sends nothing. The tank has no
-  dispatch type and always uses the Lua unit. In pure 911 calls the game
-  usually refuses (no wanted incident), so the Lua units answer.
+- `native_dispatch` was removed: pure 911 calls always made the game's LAW
+  spawn call refuse, so all Shrike units are Lua units now.
 - `auto_ambulance`: automatically send an ambulance when an officer on a
   police call is hurt or down (once, and again if the ambulance leaves while
   someone is still hurt).
 - `auto_fire_department`: automatically send the fire department when an
   officer, a police car, you, or something within 35 m burns during a police
   call.
+- `wanted_punishment`: give the player wanted stars when they ram, punch or
+  shoot officers called through 911 (1 star for a vehicle hit, 2 for an
+  attack). The game's own wanted escalation is never suppressed; nearby Lua
+  officers return fire only when the player is within 25 m with line of
+  sight, and stop once the player is beyond 40 m. This option only controls
+  the stars; the game handles the wanted response itself.
+- `tank_support`: allow the tank as an optional last resort at the highest
+  threat level. Off by default.
 
 The Settings page in the Shrike app shows these as: Medics kneel, Firefighter
-hoses, Engine water cannon, Tow Truck contact, Fixed tow fallback, Native LAW
-backup, Auto ambulance and Auto fire dept.
+hoses, Engine water cannon, Tow Truck contact, Fixed tow fallback, Auto
+ambulance, Auto fire dept, Wanted penalty and Tank support.
 
 ## Notes and limits
 
-- Jamming traffic: the game's `VEHICLE::DELETE_VEHICLE` crashes on ambient
-  world vehicles (documented by VISE), so Shrike does not delete jammed cars.
-  A unit that cannot move gets out and walks the rest of the way instead.
+- Jamming traffic: Shrike never deletes ambient world vehicles (their
+  `DELETE_VEHICLE` crashes the game). Only the script-created Shrike car and
+  crew are removed when a unit finishes, after clearing the occupants. A unit
+  that cannot move gets out and walks the rest of the way instead.
 - SWAT/NOOSE advance by bounds (half the team moves while aiming, the other
   half engages); there are no standard CQB nodes to script from.
 - Tank and helicopter are script-driven with the game's own `TASK_*` natives;
   they cannot be enrolled in the LAW AI without a C++ hook into the game's
-  dispatch internals. No VISE API exposes that enrollment, so the Lua logic is
-  the fallback and remains the default for the tank.
+  dispatch internals. The tank is off by default and controlled by the Tank
+  support setting.
 
 ## In `vise.log`
 

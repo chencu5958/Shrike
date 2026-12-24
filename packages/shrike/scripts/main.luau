@@ -94,6 +94,45 @@ local MEDICS = D.MEDICS
 local MECHANIC = D.MECHANIC
 local place_kind = D.place_kind
 
+-- Police stop short of the fight and walk in; EMS and fire stage farther out
+-- while shots are still being fired, then move in once the scene is safe.
+local POLICE_STOP_M = 50.0
+local SWAT_STOP_M = 55.0
+local EMS_STAGE_M = 105.0
+local EMS_SAFE_R = 50.0
+local EMS_STAGE_TIMEOUT = 120.0
+
+-- True when someone hostile is still shooting or fighting near the scene.
+local function shots_near(x: number, y: number, z: number, exclude: string): boolean
+	for p in people_near(x, y, z, EMS_SAFE_R, exclude) do
+		if alive(p) then
+			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+			if cop ~= true then
+				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+				if shooting == true then return true end
+				local hot = false
+				local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, exclude)
+				if on_you == true then hot = true end
+				if not hot then
+					for _, v in units do
+						if v.svc.key == "police" and (v.phase == "out" or v.phase == "drive") then
+							for _, o in v.crew do
+								if alive(o) then
+									local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o :: string)
+									if c == true then hot = true; break end
+								end
+							end
+						end
+						if hot then break end
+					end
+				end
+				if hot then return true end
+			end
+		end
+	end
+	return false
+end
+
 -- True while the crew has something to do.
 local function scene_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	if u.scene == nil then M.scene_start(u, ped, px, py, pz) end
@@ -252,6 +291,21 @@ local function unit_poll(u: Unit, ped: string)
 		elseif u.polls > 20 then
 			M.finish(u, "no driver appeared")
 		end
+	elseif u.phase == "stage" then
+		local car = u.car
+		if not valid(car) then M.finish(u, "lost while staging"); return end
+		if u.polls % 4 == 0 then u.zone_unsafe = shots_near(px, py, pz, ped) end
+		local waited = C.time.now - (u.stage_at or C.time.now)
+		if u.zone_unsafe ~= true or waited >= EMS_STAGE_TIMEOUT then
+			log(string.format("%s unit: %s, moving in", svc.key,
+				if u.zone_unsafe == true then "staging timed out" else "the scene is safe"))
+			u.phase, u.polls = "drive", 0
+			u.stuck_n, u.prog_at = 0, nil
+			if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
+			M.drive_to(u, px, py, pz)
+		else
+			u.doing = "waiting for the scene to be safe"
+		end
 	elseif u.phase == "drive" then
 		if svc.key == "tow" then
 			T.tow_poll(u, ped, px, py, pz)
@@ -264,13 +318,28 @@ local function unit_poll(u: Unit, ped: string)
 		local flat = dist(cx, cy, px, py)
 		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
 		local stopped = type(speed) ~= "number" or speed <= STOP_V
+		-- Fire / EMS stage outside the gunfire until the scene is safe.
+		if svc.key == "ems" or svc.key == "fire" then
+			if u.polls % 4 == 0 then u.zone_unsafe = shots_near(px, py, pz, ped) end
+			if u.zone_unsafe == true and flat <= EMS_STAGE_M then
+				call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true)
+				if valid(u.crew[1]) then call("TASK::CLEAR_PED_TASKS", "h,b->", u.crew[1] :: string, false) end
+				M.lights(car :: string, true, false)
+				u.stage_at = C.time.now
+				u.phase = "stage"
+				u.doing = "waiting for the scene to be safe"
+				log(string.format("%s unit: staging %.0f m out while shots are still being fired", svc.key, flat))
+				return
+			end
+		end
 		-- Close and slowed down before they get out (the handbrake and cleared
 		-- drive task stop the car); a tank only needs to be near enough to fire.
-		-- SWAT/NOOSE vans are tall and get stuck in a fight's traffic: once they
-		-- stop within 70 m, deploy there instead of circling or bailing out.
+		-- Police and heavy vans stop 50-55 m out so the fight's traffic does not
+		-- trap them; the crew walks in from there.
 		local tactical = u.role == "swat" or u.role == "noose"
-		if (flat <= ARRIVE_M and (stopped or flat <= 14.0)) or (u.role == "tank" and flat <= 65.0)
-			or (tactical and flat <= 70.0 and stopped) then
+		local stop_m = if svc.key == "police" then (if tactical then SWAT_STOP_M else POLICE_STOP_M) else ARRIVE_M
+		local police_go = svc.key == "police" and u.role ~= "air" and u.role ~= "tank" and flat <= stop_m
+		if (flat <= stop_m and (stopped or flat <= 14.0 or police_go)) or (u.role == "tank" and flat <= 65.0) then
 			M.lights(car :: string, true, false) -- lights stay on, the siren stops
 			call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true) -- the car stays put
 			-- A fire engine's driver stays at the water cannon (OPT.cannon); a tank's driver stays in it.
@@ -387,7 +456,7 @@ local function unit_poll(u: Unit, ped: string)
 end
 
 local poll_left = 0.0
-local police_lock, wanted_base, start_cleared = false, 0, false
+local start_cleared, last_assault_at = false, -99.0
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
 	U.app_tick()
@@ -405,7 +474,6 @@ vise.on_tick(function(dt: number)
 				-- start clean so the game's own wanted system is not blocked.
 				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
 				call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
-				police_lock = false
 			end
 			if C.ped_type == nil then find_ped_type(ped) end
 			if OPT.tow then T.watch_your_car(ped) end
@@ -422,41 +490,59 @@ vise.on_tick(function(dt: number)
 			for _, key in drop do units[key] = nil end
 			for _, u in active do unit_poll(u, ped) end
 			P.lead_tick()
-			M.native_tick()
 			D.fit_looks()
 			if not U.is_calling() then
 				local bx, by, bz = position(ped)
 				if bx ~= nil and by ~= nil and bz ~= nil then P.bystander_tick(ped, bx, by, bz) end
 			end
-			-- Only a live Shrike firefight holds the wanted level: the player is
-			-- not the suspect in that fight. Quiet search, units driving out and
-			-- normal crimes all use the game's own wanted system again.
-			local any_police = false
+			-- Never suppress the game's wanted system: if the player keeps
+			-- causing trouble, the game's own stars and police response apply.
+			-- Still punish assaulting the officers called through 911: a
+			-- vehicle bump is 1 star (warning), a punch or gunfire is 2.
+			local _, in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
+			local my_veh = nil
+			if in_veh == true then
+				local okv, v = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
+				if okv and valid(v) then my_veh = v end
+			end
+			local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", ped)
 			for _, u in active do
 				if u.svc.key == "police" and u.scene ~= nil then
 					local sc = u.scene
-					if sc.had_threat or next(sc.threats) ~= nil then any_police = true end
+					for _, o in u.crew do
+						if o ~= nil and valid(o) then
+							local ok, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, ped, false, false)
+							local by_car = false
+							if not (ok and hit == true) and my_veh ~= nil then
+								local okc, vh = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, my_veh, false, false)
+								by_car = okc and vh == true
+							end
+							if (ok and hit == true) or by_car then
+								call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", o)
+								for _, v in active do
+									if v.svc.key == "police" and v.scene ~= nil then
+										v.scene.player_assault = true
+										v.scene.player_attacked_at = C.time.now
+									end
+								end
+								if OPT.wanted_punish and C.time.now - last_assault_at >= 2.0 then
+									last_assault_at = C.time.now
+									local stars = if by_car or (in_veh == true and shooting ~= true) then 1 else 2
+									local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+									local cur = if type(w) == "number" then w else 0
+									local lvl = math.max(cur, stars)
+									if lvl > cur then
+										call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl)
+									end
+									log(string.format("player %s the responding officers: wanted level %d%s",
+										if stars == 1 then "hit" else "attacked", lvl, if stars == 1 then " (warning)" else ""))
+								end
+							end
+						end
+					end
 				end
 			end
-			if any_police then
-				if not police_lock then
-					police_lock = true
-					local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-					wanted_base = if type(w) == "number" then w else 0
-				end
-				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
-				call("LAW::_SET_WANTED_SUPPRESSED", "b->", true)
-				local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-				if type(w) == "number" and w > wanted_base then
-					call("PLAYER::CLEAR_PLAYER_WANTED_LEVEL", "h->", ped)
-					if wanted_base > 0 then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, wanted_base) end
-				end
-			elseif police_lock then
-				police_lock = false
-				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
-				call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 			end
-		end
 		U.update_game_time()
 	end
 end)

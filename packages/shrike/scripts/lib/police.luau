@@ -629,6 +629,37 @@ local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number
 	end
 end
 
+-- Player self-defence stays outside the gang threat list and heat: only
+-- officers within 25 m with line of sight return fire for a few seconds after
+-- the player hurts them, and they stop once the player is more than 40 m away.
+local function self_target(sc: any, o: string, ped: string, px: number, py: number): boolean
+	if sc.player_assault ~= true then return false end
+	if C.time.now - (sc.player_attacked_at or -99) > 4.0 then return false end
+	local ox, oy = position(o)
+	if ox == nil or oy == nil then return false end
+	local d = dist(ox, oy, px, py)
+	sc.self_task = sc.self_task or {}
+	if d > 40.0 then
+		if sc.self_task[o] ~= nil then
+			sc.self_task[o] = nil
+			sc.tasked[o] = nil
+			call("TASK::CLEAR_PED_TASKS", "h,b->", o, false)
+		end
+		return false
+	end
+	if d > 25.0 then return false end
+	local ok, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", o, ped, true, true)
+	return ok and los == true
+end
+
+local function task_self_def(sc: any, o: string, ped: string)
+	sc.self_task = sc.self_task or {}
+	if C.time.now - (sc.self_task[o] or -99) < 1.5 then return end
+	sc.self_task[o] = C.time.now
+	call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
+	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, 0, 0, 0, 0)
+end
+
 local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	-- Ready from the start, so they react to being shot at at once (the tank's
@@ -703,6 +734,20 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if is_lead(u) then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
 		else
 			table.insert(list, p)
+		end
+	end
+	if sc.player_assault == true and #list == 0 then
+		local self_busy = false
+		for _, o in u.crew do
+			if alive(o) and self_target(sc, o :: string, ped, px, py) then
+				task_self_def(sc, o :: string, ped)
+				self_busy = true
+			end
+		end
+		if self_busy then
+			sc.acted, sc.quiet_since = true, C.time.now
+			u.doing = "returning fire"
+			return true
 		end
 	end
 	if #list == 0 then
@@ -780,32 +825,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	sc.had_threat = true
 	sc.acted, sc.quiet_since = true, C.time.now
 	u.doing = if #list == 1 then "engaging" else string.format("engaging %d", #list)
-	-- The game's own police passing by join the fight (not part of this unit).
-	if u.polls % 4 == 0 then
-		for p in people_near(px, py, pz, JOIN_M, ped) do
-			if alive(p) and (sc.joined[p] == nil or C.time.now - sc.joined[p] >= JOIN_AGAIN_S) then
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop == true then
-					local x, y = position(p)
-					local best, best_d = nil, math.huge
-					for _, t in list do
-						local tx, ty = position(t)
-						if x ~= nil and y ~= nil and tx ~= nil and ty ~= nil then
-							local d = dist(x, y, tx, ty)
-							if d < best_d then best, best_d = t, d end
-						end
-					end
-					if best ~= nil then
-						if sc.joined[p] == nil then log("police unit: a passing cop joined the fight") end
-						sc.joined[p] = C.time.now
-						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false)
-						call("AUDIO::STOP_PED_SPEAKING", "h,b->", p, true)
-						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, 0, 0, 0, 0)
-					end
-				end
-			end
-		end
-	end
+	-- Game-spawned police are left entirely to the game's own AI: Shrike only
+	-- controls its own Lua units and never rewrites native police tasks.
 	-- The attackers turn on the officers near them (they kept on at you).
 	for _, p in list do
 		local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
@@ -862,6 +883,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
+		local ground, air, alive_cops = 0, 0, 0
+		for _, v in units do
+			if v.svc.key == "police" and v.phase ~= "gone" and v.phase ~= "leave" then
+				if v.role == "air" then air += 1 else ground += 1 end
+				for _, o in v.crew do if alive(o) then alive_cops += 1 end end
+			end
+		end
 		local hit_now = C.time.now - (sc.hurt_at or -99) <= 8.0 -- hurt this recently counts as pinned
 		local arms = 0.0
 		for _, p in list do arms += sc.threat_heat[p] or 0.8 end
@@ -873,11 +901,27 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 		if (hit_now and hurt > 0) or down > 0 then sc.pressed_s = (sc.pressed_s or 0.0) + dt end
-		local gain = 1.0 + 0.6 * #list + arms + (if hit_now then 0.3 * hurt else 0.0) + 2.0 * down
-			+ (if #list > math.max(cops - down, 1) then 1.5 else 0.0)
-			+ (if crowd >= 3 then 0.5 else 0.0)
-			+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
-		sc.heat = math.min(HEAT_ALL, (sc.heat or 0.0) + gain * dt)
+		-- If the only trouble is the player himself (assaulting the officers,
+		-- wanted stars, no armed suspects around), this is a normal wanted
+		-- matter: the game's own police handle the player, and Shrike does not
+		-- call SWAT, NOOSE, a tank or a helicopter after a 2-star player.
+		local _, wl = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+		local wanted_now = if type(wl) == "number" then wl else 0
+		local player_only = (#list == 0 and (sc.player_assault == true or wanted_now > 0))
+		local gain = 0.0
+		if player_only then
+			if not sc.player_only_logged then
+				sc.player_only_logged = true
+				log(string.format("police unit: the player attacked the officers (wanted %d): the game handles it, no heavy support", wanted_now))
+			end
+			sc.heat = math.max(0.0, (sc.heat or 0.0) - HEAT_COOL * dt)
+		else
+			gain = 1.0 + 0.6 * #list + arms + (if hit_now then 0.3 * hurt else 0.0) + 2.0 * down
+				+ (if #list > math.max(cops - down, 1) then 1.5 else 0.0)
+				+ (if crowd >= 3 then 0.5 else 0.0)
+				+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
+			sc.heat = math.min(HEAT_ALL, (sc.heat or 0.0) + gain * dt)
+		end
 		local heat = sc.heat :: number
 		-- The suspect closest to you is the target handed to the game's LAW dispatch.
 		local tgt, tgt_d = nil, math.huge
@@ -888,30 +932,41 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if d < tgt_d then tgt, tgt_d = p, d end
 			end
 		end
-		if heat >= HEAT_BACKUP and (sc.backup_at == nil
-			or (C.time.now - sc.backup_at >= BACKUP_EVERY_S and sc.backups < BACKUPS_MAX)) then
-			sc.backups += 1
-			sc.backup_at = C.time.now
-			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d hurt, %d down): backup %d requested",
-				heat, #list, arms, hurt, down, sc.backups))
-			M.send_extra("backup", tgt)
-		elseif sc.backup_at ~= nil and sc.swat_at == nil and heat >= HEAT_SWAT then
-			sc.swat_at = C.time.now
-			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): SWAT requested", heat, #list, arms, down))
-			M.send_extra("swat", tgt)
-		elseif sc.swat_at ~= nil and sc.noose_at == nil and heat >= HEAT_NOOSE then
-			sc.noose_at = C.time.now
-			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): NOOSE heavy unit requested", heat, #list, arms, down))
-			M.send_extra("noose", tgt)
-		elseif sc.noose_at ~= nil and sc.air_at == nil and heat >= HEAT_ALL
-			and (#list >= 3 or arms >= 3.5 or down >= 2) then
-			sc.air_at, sc.tank_at = C.time.now, C.time.now
-			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank and air support requested", heat, #list, arms, down))
-			M.send_extra("tank", tgt)
-			M.send_extra("air", tgt)
+		-- Strict unit pool: at most three ground police vehicles for the scene
+		-- (two patrol cars + one SWAT/NOOSE heavy van) and one helicopter. A new
+		-- unit is called only while fewer than the tier's officers/cars are up.
+		if not player_only then
+			local wanted_heavy = (heat >= HEAT_SWAT or down >= 2 or #list >= 5)
+			local heavy_role = if (#list >= 5 or arms >= 3.5) then "noose" else "swat"
+			if ground < 2 and alive_cops < 4
+				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
+				sc.backup_at = C.time.now
+				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): a replacement patrol car requested (ground %d/3, cops %d)",
+					heat, #list, arms, down, ground, alive_cops))
+				M.send_extra("backup", tgt)
+			elseif sc.swat_at == nil and wanted_heavy and ground < 3 and alive_cops < 8 then
+				sc.swat_at = C.time.now
+				sc.heavy_role = heavy_role
+				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): %s requested (ground %d/3, cops %d)",
+					heat, #list, arms, down, if heavy_role == "noose" then "NOOSE heavy unit" else "SWAT", ground, alive_cops))
+				M.send_extra(heavy_role, tgt)
+				if sc.air_at == nil then
+					sc.air_at = C.time.now
+					log("police unit: air support requested with the heavy unit")
+					M.send_extra("air", tgt)
+				end
+			elseif sc.swat_at ~= nil and OPT.tank and sc.tank_at == nil and heat >= HEAT_ALL
+				and (#list >= 3 or arms >= 3.5 or down >= 2) then
+				sc.tank_at = C.time.now
+				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank requested (Tank support is on)",
+					heat, #list, arms, down))
+				M.send_extra("tank", tgt)
+			end
 		end
-		if sc.swat_at ~= nil and C.time.now - sc.swat_at < 6 then
-			u.doing = "SWAT called"
+		if sc.tank_at ~= nil and C.time.now - sc.tank_at < 6 then
+			u.doing = "tank called"
+		elseif sc.swat_at ~= nil and C.time.now - sc.swat_at < 6 then
+			u.doing = if sc.heavy_role == "noose" then "NOOSE called" else "SWAT called"
 		elseif sc.backup_at ~= nil and C.time.now - sc.backup_at < 6 then
 			u.doing = "backup called"
 		end
@@ -933,7 +988,10 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", ok, p)
 				if c == true then in_fight = true; break end
 			end
-			if i > engage_slots and not in_fight then
+			local self_now = self_target(sc, ok, ped, px, py)
+			if self_now then
+				task_self_def(sc, ok, ped)
+			elseif i > engage_slots and not in_fight then
 				searchers[ok] = true
 				searchers_n += 1
 				if not sc.searcher[ok] then
@@ -972,8 +1030,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						sc.tasked[o] = C.time.now
 						call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 						local tactical = u.role == "swat" or u.role == "noose"
-						-- Bounding overwatch: half the tactical team advances while aiming, the other half covers.
-						if tactical and best_d > 26.0 and (i % 2 == 1) and fighting ~= true then
+						-- Far from the target after dismounting: advance while aiming
+						-- until in effective range. Tactical pairs bound in turn.
+						local advance = best_d > 28.0 and fighting ~= true
+							and (not tactical or (i % 2 == 1))
+						if advance then
 							call("TASK::TASK_GO_TO_ENTITY_WHILE_AIMING_AT_ENTITY", "h,h,h,f32,f32,i32,i32,u32->", o, best, best, 2.2, 2.0, 0, 0, 0)
 						else
 							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
@@ -990,6 +1051,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 		search_poll(u, px, py, pz, searchers)
 		u.doing = if #list == 1 then "engaging + searching" else string.format("engaging %d + searching", #list)
+	end
+	if sc.player_assault == true then
+		for _, o in u.crew do
+			if alive(o) and self_target(sc, o :: string, ped, px, py) then
+				task_self_def(sc, o :: string, ped)
+			end
+		end
 	end
 	return true
 end

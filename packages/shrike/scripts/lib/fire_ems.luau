@@ -433,11 +433,20 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			local ph, pm = health(p)
 			return ph ~= nil and pm ~= nil and ph < pm * HURT_SHARE
 		end
+		-- Treat the player, officers and unarmed civilians, not armed suspects
+		-- in an ongoing fight: medics should not kneel on enemies.
+		local function treatable(p: string): boolean
+			if p == ped then return true end
+			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+			if cop == true then return true end
+			local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
+			return armed ~= true
+		end
 		local named = u.patient
 		if named ~= nil and not sc.done[named] then
 			local ok_v, x, y = valid(named), position(named)
 			local ph, pm = health(named)
-			if ok_v and hurt(named) then
+			if ok_v and hurt(named) and treatable(named) then
 				patient = named
 				log("ems unit: the person the call was about")
 			elseif not u.why_not then
@@ -458,7 +467,7 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			if at ~= nil and dist(at[1], at[2], px, py) > 10 then table.insert(spots, at) end
 			for _, c in spots do
 				for _, p in people_near(c[1], c[2], c[3], FIRE_M, ped) do
-					if not sc.done[p] and hurt(p) then
+					if not sc.done[p] and hurt(p) and treatable(p) then
 						local x, y = position(p)
 						if x ~= nil and y ~= nil and dist(x, y, px, py) < best_d then
 							patient, best_d = p, dist(x, y, px, py)

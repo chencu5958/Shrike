@@ -142,12 +142,30 @@ end
 
 local scene_end: (u: Unit, ped: string?) -> ()
 
+-- Delete only entities this script made (a Shrike car and its crew): claim it
+-- as a mission entity, empty the car first, then delete. Ambient world traffic
+-- is never touched (DELETE_VEHICLE on those crashes the game).
+local function free_script_entity(h: any)
+	if not valid(h) then return end
+	local hs = h :: string
+	call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", hs, true, true)
+	local b = buffer.create(16)
+	buffer.writestring(b, 0, hs, 16)
+	call("ENTITY::DELETE_ENTITY", "buf->", b)
+end
+
 local function finish(u: Unit, why: string)
 	log(string.format("%s unit: %s", u.svc.key, why))
 	u.why = why
 	if u.scene ~= nil and not u.scene.ended then scene_end(u, me()) end
 	u.phase = "gone"
 	if valid(u.car) then lights(u.car :: string, false, false) end
+	if valid(u.car) then
+		for _, p in u.crew do
+			if valid(p) then free_script_entity(p) end
+		end
+		free_script_entity(u.car)
+	end
 	for _, m in u.requested or u.crew_models do
 		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", m)
 	end
@@ -163,6 +181,8 @@ local function pair_of(list: { string }): { string }
 	if j >= i then j += 1 end
 	return { list[i], list[j] }
 end
+
+local lua_send_extra: (string) -> ()
 
 local function send(svc: Service): boolean
 	local cur = units[svc.key]
@@ -224,6 +244,10 @@ local function send(svc: Service): boolean
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
 	log(string.format("sending %s: %s (%s area)", svc.key, who, kind))
+	if svc.key == "police" then
+		-- Tier 1: two patrol cars (four officers) answer a police call together.
+		lua_send_extra("backup")
+	end
 	return true
 end
 
@@ -249,10 +273,8 @@ local AIR_SVC: Service = { key = "police", label = "Air support", detail = "heli
 	crew = { "0x6CDD53B4F85A54FC", HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0, 1 }, line = "police", done = "" }
 
 local spawn_point: (Unit, number, number, number) -> boolean
-local native_pending: { any } = {}
-local native_until = 0.0
 
-local function lua_send_extra(role: string)
+lua_send_extra = function(role: string)
 	local svc = if role == "swat" then SWAT_SVC elseif role == "noose" then NOOSE_SVC
 		elseif role == "tank" then TANK_SVC elseif role == "air" then AIR_SVC else SERVICES[1]
 	local who = if role == "swat" then "SWAT" elseif role == "noose" then "NOOSE"
@@ -290,36 +312,9 @@ end
 
 M.clear_wanted_guard = clear_wanted_guard
 
--- Ask the game's own LAW dispatch first (LAW::_REQUEST_POLICE_SPAWN_AT_COORDS,
--- DispatchType 1 police car / 4 SWAT / 8 SWAT helicopter) with the suspect as
--- the target. If the game refuses, or nothing turns up after 6 s, the Lua
--- unit above comes instead. The tank has no dispatch type: Lua only.
-local function try_native(role: string, target: string?): boolean
-	if not OPT.native or role == "tank" or not valid(target) then return false end
-	local ped = me()
-	if ped == nil then return false end
-	local px, py, pz = position(ped)
-	local tx, ty, tz = position(target :: string)
-	if px == nil or py == nil or pz == nil or tx == nil or ty == nil or tz == nil then return false end
-	local kind = place_kind(px, py, pz)
-	local tmp: any = { kind = kind }
-	if not spawn_point(tmp, px, py, pz) then return false end
-	local dtype = if role == "air" then 8 elseif role == "swat" or role == "noose" then 4 else 1
-	local ok, accepted = call("LAW::_REQUEST_POLICE_SPAWN_AT_COORDS", "v3,v3,u32,h,i32,b->b",
-		tmp.x, tmp.y, tmp.z, tx, ty, tz, dtype, target, 0, true)
-	if not ok or accepted ~= true then
-		log(string.format("sending %s: the game's LAW dispatch refused it (%s), Lua units come instead", role, tostring(accepted)))
-		return false
-	end
-	log(string.format("sending %s: the game's LAW dispatch accepted it (type %d, spawn %.0f m away)", role, dtype, dist(tmp.x, tmp.y, px, py)))
-	native_until = C.time.now + 60.0
-	table.insert(native_pending, { role = role, target = target, sx = tmp.x, sy = tmp.y, sz = tmp.z,
-		at = C.time.now, before = near(VEHICLES, tmp.x, tmp.y, tmp.z, 70.0) })
-	return true
-end
-
-local function send_extra(role: string, target: string?)
-	if try_native(role, target) then return end
+-- Support units are always Lua units: the game's own LAW spawn call refused
+-- every pure-911 request, so asking it only wasted native calls and log lines.
+local function send_extra(role: string, _target: string?)
 	lua_send_extra(role)
 end
 
@@ -328,36 +323,6 @@ local function send_key(key: string): boolean
 		if svc.key == key then return send(svc) end
 	end
 	return false
-end
-
--- Six seconds after the game accepted a native dispatch, check that it
--- actually put a unit on the road; otherwise send the Lua unit.
-local function native_tick()
-	if #native_pending == 0 then return end
-	local now = C.time.now
-	for i = #native_pending, 1, -1 do
-		local n = native_pending[i]
-		if now - n.at >= 6.0 then
-			table.remove(native_pending, i)
-			local ok_h, nearby = call("LAW::_HAS_PED_RECENT_LAW_DISPATCH_NEARBY", "h->b", n.target)
-			local appeared = ok_h and nearby == true
-			if not appeared then
-				for car in near(VEHICLES, n.sx, n.sy, n.sz, 70.0) do
-					if n.before[car] == nil then appeared = true; break end
-				end
-			end
-			if appeared then
-				log(string.format("%s: the game's LAW dispatch sent its unit", n.role))
-			else
-				log(string.format("%s: the game's LAW dispatch sent nothing in 6 s, Lua units come instead", n.role))
-				lua_send_extra(n.role)
-			end
-		end
-	end
-end
-
-local function native_active(): boolean
-	return #native_pending > 0 or C.time.now < native_until
 end
 
 -- A start point on a road SPAWN_M[kind] from you (further in the country),
@@ -464,8 +429,6 @@ end
 M.send = send
 M.send_extra = send_extra
 M.send_key = send_key
-M.native_tick = native_tick
-M.native_active = native_active
 M.call_police = function(): boolean return send(SERVICES[1]) end
 M.show_crew = show_crew
 M.spawn_point = spawn_point
