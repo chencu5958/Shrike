@@ -174,6 +174,7 @@ local function send(svc: Service): boolean
 		-- The earlier unit doesn't radio for backup on its own: only the one you called does.
 		COUNT.older += 1
 		cur.role = cur.role or "earlier"
+		cur.lead = false -- the newly called unit becomes the one lead
 		units[svc.key .. "#" .. COUNT.older] = cur
 		log(svc.key .. ": called again, another unit comes")
 	end
@@ -323,6 +324,13 @@ local function send_extra(role: string, target: string?)
 	lua_send_extra(role)
 end
 
+local function send_key(key: string): boolean
+	for _, svc in SERVICES do
+		if svc.key == key then return send(svc) end
+	end
+	return false
+end
+
 -- Six seconds after the game accepted a native dispatch, check that it
 -- actually put a unit on the road; otherwise send the Lua unit.
 local function native_tick()
@@ -456,6 +464,7 @@ end
 
 M.send = send
 M.send_extra = send_extra
+M.send_key = send_key
 M.native_tick = native_tick
 M.native_active = native_active
 M.call_police = function(): boolean return send(SERVICES[1]) end

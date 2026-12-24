@@ -114,6 +114,8 @@ local SETTINGS_ROWS = {
 	{ key = "tow", label = "Tow Truck contact", detail = "Show the Tow Truck phone contact" },
 	{ key = "tow_fixed", label = "Fixed tow fallback", detail = "Carry the car if the hook refuses" },
 	{ key = "native", label = "Native LAW backup", detail = "Game dispatch first, Lua units fallback" },
+	{ key = "auto_ems", label = "Auto ambulance", detail = "Send an ambulance when officers are hurt or down" },
+	{ key = "auto_fire", label = "Auto fire dept", detail = "Send the fire department when something is burning" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
 
@@ -556,7 +558,7 @@ local function draw_settings_screen(w: number, h: number)
 		for _, u in units do
 			if u.phase ~= "gone" and u.phase ~= "leave" then
 				active_u += 1
-				if u.svc.key == "police" and u.role == nil and u.scene ~= nil then
+				if u.svc.key == "police" and (u.role == nil or u.lead == true) and u.scene ~= nil then
 					heat = math.max(heat, u.scene.heat or 0.0)
 					for p, at in u.scene.threats do
 						if alive(p) and C.time.now - at <= 20.0 then threats += 1 end
@@ -592,26 +594,26 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.text("UP/DOWN pages   LEFT/RIGHT tab", w * 0.5, h - 126,
 			{ size = 20, color = rgb(0.62, 0.65, 0.72, 0.9), align = "center" })
 	else
-		local y = 204
+		local y = 190
 		for i, row in SETTINGS_ROWS do
 			local sel = i == settings_sel
 			local on = (OPT :: any)[row.key] == true
-			Draw.round_rect(w * 0.07, y, w * 0.86, 84, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
+			Draw.round_rect(w * 0.07, y, w * 0.86, 68, 14, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
 			local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
-			Draw.text(row.label, w * 0.11, y + 26, { size = 26, color = col })
-			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 26,
-				{ size = 25, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
-			y += 92
+			Draw.text(row.label, w * 0.11, y + 18, { size = 23, color = col })
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 18,
+				{ size = 22, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
+			y += 76
 		end
 		-- Show only the selected row's description: the game allows a limited
 		-- number of sprites per frame and every letter is one sprite.
 		local detail = "Restore every saved setting to default"
 		local sel_row = SETTINGS_ROWS[settings_sel]
 		if sel_row ~= nil then detail = sel_row.detail end
-		Draw.text(detail, w * 0.5, y + 6, { size = 20, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
+		Draw.text(detail, w * 0.5, y + 8, { size = 19, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
 		local sel = settings_sel == SETTINGS_RESET
-		Draw.round_rect(w * 0.07, y + 48, w * 0.86, 64, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
-		Draw.text("Reset to defaults", w * 0.5, y + 66, { size = 25, face = "bold",
+		Draw.round_rect(w * 0.07, y + 44, w * 0.86, 58, 14, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
+		Draw.text("Reset to defaults", w * 0.5, y + 60, { size = 24, face = "bold",
 			color = if sel then rgb(0.12, 0.12, 0.14, 1) else rgb(0.98, 0.72, 0.72, 1), align = "center" })
 	end
 	local pad = vise.input.pad_connected()

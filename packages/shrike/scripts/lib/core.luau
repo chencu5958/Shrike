@@ -27,6 +27,10 @@ local SETTINGS = {
 	-- (LAW::_REQUEST_POLICE_SPAWN_AT_COORDS) when it accepts the request; the
 	-- Lua units are the fallback. false: always use the Lua units.
 	native_dispatch = true,
+	-- Automatically send an ambulance when an officer on a police call is hurt
+	-- or down, and the fire department when something near the call is on fire.
+	auto_ambulance = true,
+	auto_fire_department = true,
 }
 
 local VERSION = "2.0.0"
@@ -52,6 +56,8 @@ local OPT = {
 	tow = flag("tow_truck", true),
 	tow_fixed = flag("tow_fixed_fallback", true),
 	native = flag("native_dispatch", true),
+	auto_ems = flag("auto_ambulance", true),
+	auto_fire = flag("auto_fire_department", true),
 }
 
 local DEFAULT_OPT = table.clone(OPT)

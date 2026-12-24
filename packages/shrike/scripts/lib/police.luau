@@ -29,6 +29,12 @@ local units = C.units
 local COUNT = C.COUNT
 local time = C.time
 local ped_type = C.ped_type
+-- The unit that runs the incident (heat, escalation, support calls, main logs)
+-- is the one you called; if every officer in it is down, lead_tick hands that
+-- role to the next police unit on scene.
+local function is_lead(u: Unit): boolean
+	return u.role == nil or u.lead == true
+end
 local VEHICLES = C.VEHICLES
 local FIND_M = C.FIND_M
 local SPAWN_M = C.SPAWN_M
@@ -243,7 +249,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					sc.spot[o] = { x = tx or ax, y = ty or ay, at = now }
 					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, lead_ped, 15000, 2.0, 2.0)
 				elseif inside then
-					if u.role == nil and not sc.inside_logged then
+					if is_lead(u) and not sc.inside_logged then
 						sc.inside_logged = true
 						log("police unit: searching inside a building")
 					end
@@ -277,7 +283,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 						end
 					end
 					if door ~= nil then
-						if u.role == nil and not sc.building_logged then
+						if is_lead(u) and not sc.building_logged then
 							sc.building_logged = true
 							log("police unit: checking an enterable building nearby")
 						end
@@ -519,6 +525,61 @@ local function scan_shared_threats(ped: string, px: number, py: number, pz: numb
 	end
 end
 
+-- Off-scene support from the fight: hurt or down officers get an ambulance;
+-- officers, police cars, you or the ground nearby on fire get the fire
+-- department. Each is called once, and again only after the earlier unit left.
+local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number)
+	if not is_lead(u) then return end
+	local now = C.time.now
+	local down_ped, hurt_ped, down, hurt, burning = nil, nil, 0, 0, false
+	local function on_fire(e: string?): boolean
+		if not valid(e) then return false end
+		local _, on = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", e :: string)
+		return on == true
+	end
+	if on_fire(me()) then burning = true end
+	for _, v in units do
+		if v.svc.key == "police" and v.phase ~= "gone" then
+			if on_fire(v.car) then burning = true end
+			for _, o in v.crew do
+				if o ~= nil then
+					local ok = o :: string
+					if not alive(ok) then
+						down += 1
+						down_ped = down_ped or ok
+					else
+						if on_fire(ok) then burning = true end
+						local h, m = health(ok)
+						if h ~= nil and m ~= nil and m > 0 and h / m < 0.8 then
+							hurt += 1
+							hurt_ped = hurt_ped or ok
+						end
+					end
+				end
+			end
+		end
+	end
+	if not burning and fires_at(px, py, pz, 35.0) > 0 then burning = true end
+	if OPT.auto_fire and burning and (sc.fire_at == nil or (now - sc.fire_at >= 60.0 and (units.fire == nil or units.fire.phase == "gone")))
+		and (units.fire == nil or units.fire.phase == "gone") then
+		if M.send_key("fire") then
+			sc.fire_at = now
+			log("police unit: something is on fire, calling the fire department")
+		end
+	end
+	if OPT.auto_ems and (hurt > 0 or (down > 0 and sc.ems_at == nil))
+		and (sc.ems_at == nil or (now - sc.ems_at >= 60.0 and (units.ems == nil or units.ems.phase == "gone")))
+		and (units.ems == nil or units.ems.phase == "gone") then
+		COUNT.patient = down_ped or hurt_ped
+		if M.send_key("ems") then
+			sc.ems_at = now
+			log("police unit: an officer is hurt or down, calling an ambulance")
+		else
+			COUNT.patient = nil
+		end
+	end
+end
+
 local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	-- Ready from the start, so they react to being shot at at once (the tank's
@@ -547,9 +608,10 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	end
 	if u.role == "tank" then return tank_poll(u, ped, px, py, pz) end
 	if u.role == "air" then return air_poll(u, ped, px, py, pz) end
+	auto_support(u, sc, px, py, pz)
 	scan_shared_threats(ped, px, py, pz)
 	for p, at in shared_hot do
-		if sc.threats[p] == nil and u.role == nil
+		if sc.threats[p] == nil and is_lead(u)
 			and C.time.now - (sc.threat_log_at or -99) >= 2.5 then
 			sc.threat_log_at = C.time.now
 			local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
@@ -589,7 +651,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if #sc.anchors > 8 then table.remove(sc.anchors, 1) end
 				push_lead(x, y, z or pz, "suspect last seen", p)
 			end
-			if u.role == nil then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
+			if is_lead(u) then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
 		else
 			table.insert(list, p)
 		end
@@ -602,7 +664,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		if sc.had_threat then
 			sc.had_threat = false
 			sc.search_from = C.time.now -- lost them: search again from where they were last seen
-			if u.role == nil then log("police unit: searching for the ones that got away") end
+			if is_lead(u) then log("police unit: searching for the ones that got away") end
 		end
 		-- Armed suspects around the caller: move in and clear them instead of
 		-- waiting for them to shoot first.
@@ -616,7 +678,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 		if #suspects > 0 then
-			if u.role == nil and (sc.suspect_at == nil or C.time.now - sc.suspect_at >= 10.0) then
+			if is_lead(u) and (sc.suspect_at == nil or C.time.now - sc.suspect_at >= 10.0) then
 				sc.suspect_at = C.time.now
 				log(string.format("police unit: %d armed suspect(s) near the caller, moving in", #suspects))
 			end
@@ -642,7 +704,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							w = C.time.now
 							-- Give the suspect a chance to put hands up; firing flips them to combat.
 							call("TASK::TASK_HANDS_UP", "h,i32,h,i32,i32->", best, 12000, o :: string, -1, 0)
-							if u.role == nil then
+							if is_lead(u) then
 								log("police unit: warning an armed suspect to put the weapon down")
 							end
 						end
@@ -713,7 +775,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 			if best ~= nil then
 					if x ~= nil and y ~= nil then push_lead(x, y, pz, "suspect firing at officers", p) end
-				if sc.drawn[p] == nil and u.role == nil
+				if sc.drawn[p] == nil and is_lead(u)
 					and C.time.now - (sc.turned_log_at or -99) >= 3.0 then
 					sc.turned_log_at = C.time.now
 					log("police unit: an attacker turned on the officers")
@@ -726,7 +788,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 	end
 	-- Dispatch heat: what the fight weighs right now, and the tiers it calls.
-	if u.role == nil then
+	if is_lead(u) then
 		local dt = math.clamp(C.time.now - (sc.heat_at or C.time.now), 0.0, 2.0)
 		sc.heat_at = C.time.now
 		local down, hurt, cops = 0, 0, 0
@@ -873,7 +935,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 	end
 	if searchers_n > 0 then
-		if u.role == nil and not sc.split_logged then
+		if is_lead(u) and not sc.split_logged then
 			sc.split_logged = true
 			log("police unit: some officers search while the others keep fighting")
 		end
@@ -945,6 +1007,84 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 			end
 		end
 	end
+end
+
+local orphan_scene: any = nil
+
+local function lead_alive(u: Unit): boolean
+	for _, o in u.crew do
+		if o ~= nil and alive(o :: string) then return true end
+	end
+	return false
+end
+
+local function merge_scene(a: any, b: any)
+	if a == nil or b == nil then return end
+	b.heat = math.max(b.heat or 0.0, a.heat or 0.0)
+	b.heat_at = a.heat_at or b.heat_at
+	b.pressed_s = math.max(b.pressed_s or 0.0, a.pressed_s or 0.0)
+	b.backups = math.max(b.backups or 0, a.backups or 0)
+	b.backup_at = a.backup_at or b.backup_at
+	b.swat_at = a.swat_at or b.swat_at
+	b.noose_at = a.noose_at or b.noose_at
+	b.tank_at = a.tank_at or b.tank_at
+	b.air_at = a.air_at or b.air_at
+	b.acted = b.acted or a.acted
+	b.quiet_since = math.min(b.quiet_since or C.time.now, a.quiet_since or C.time.now)
+	b.ems_at = a.ems_at or b.ems_at
+	b.fire_at = a.fire_at or b.fire_at
+	for p, at in a.threats do b.threats[p] = at end
+	for p, h in a.threat_heat do b.threat_heat[p] = h end
+	b.search_from = math.min(b.search_from or C.time.now, a.search_from or C.time.now)
+	for _, anc in a.anchors do table.insert(b.anchors, anc) end
+	b.had_threat = b.had_threat or a.had_threat
+end
+
+-- If every officer of the lead unit is down, the next police unit on scene
+-- (regular backup first, then SWAT/NOOSE) takes over heat, escalation and
+-- support calls. If none is there yet, the incident waits for one to arrive.
+function P.lead_tick()
+	local old: Unit? = nil
+	for _, u in units do
+		if u.svc.key == "police" and u.phase ~= "leave" and is_lead(u) then
+			if lead_alive(u) then
+				orphan_scene = nil -- a living lead is running the incident again
+				return
+			end
+			-- The crew is still being made or seated: the unit is not down.
+			if u.phase == "load" or u.phase == "car" or u.phase == "crew" then return end
+			-- A finished scene ended normally; only an unfinished one is a loss.
+			if u.scene ~= nil and not u.scene.ended then old = u end
+		end
+	end
+	if old ~= nil then
+		old.lead = false
+		if old.role == nil then old.role = "spent" end
+		if old.scene ~= nil then
+			if orphan_scene == nil then
+				orphan_scene = old.scene
+			else
+				merge_scene(orphan_scene, old.scene)
+				orphan_scene = old.scene
+			end
+		end
+		log("police unit: the lead unit is down, waiting for another unit to take over")
+	end
+	if orphan_scene == nil then return end
+	local pick, pick_score = nil, 99
+	for _, u in units do
+		if u.svc.key == "police" and u ~= old and u.phase == "out" and u.role ~= "tank" and u.role ~= "air" and lead_alive(u) then
+			local score = 3
+			if u.role == "backup" or u.role == "earlier" then score = 1
+			elseif u.role == "swat" or u.role == "noose" then score = 2 end
+			if score < pick_score then pick, pick_score = u, score end
+		end
+	end
+	if pick == nil or pick.scene == nil then return end
+	merge_scene(orphan_scene, pick.scene)
+	orphan_scene = nil
+	pick.lead = true
+	log(string.format("police unit: %s takes over the response", pick.who or "backup"))
 end
 
 P.police_ready = police_ready

@@ -408,6 +408,7 @@ vise.on_tick(function(dt: number)
 			end
 			for _, key in drop do units[key] = nil end
 			for _, u in active do unit_poll(u, ped) end
+			P.lead_tick()
 			M.native_tick()
 			D.fit_looks()
 			if not U.is_calling() then
