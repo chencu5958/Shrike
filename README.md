@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/helpme-title.svg" alt="Help Me!" width="100%">
+  <img src=".github/shrike-title.svg" alt="Shrike" width="100%">
 </p>
 
 <p align="center">
@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keiranross/HelpMe/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/keiranross/HelpMe?style=flat-square&color=2b3240&label=release"></a>
+  <img alt="Fork of Help Me!" src="https://img.shields.io/badge/fork%20of-Help%20Me!-555?style=flat-square">
   <img alt="GTA VI 1.0.2.1" src="https://img.shields.io/badge/GTA%20VI-1.0.2.1-E81B2C?style=flat-square">
   <img alt="Built for VISE" src="https://img.shields.io/badge/built%20for-VISE-2160F0?style=flat-square">
   <img alt="One Luau script" src="https://img.shields.io/badge/Luau-one%20script-2b3240?style=flat-square">
@@ -16,8 +16,16 @@
 
 ---
 
+> **Fork note:** Shrike is a fork of
+> [Help Me! by keiranross](https://github.com/keiranross/HelpMe) (GPL-3.0),
+> heavily reworked for faster dispatch, area-based spawn distance, weighted
+> police escalation (backup, SWAT, NOOSE, tank and helicopter), active
+> searching, and a self-drawn phone call UI. It is an independent branch and
+> does not track the upstream project.
+
 A **911** app sits on your phone's home screen. Open it and an operator
-answers: pick **Police**, **Fire** or **Ambulance** on the phone's own screen.
+answers: pick **Police**, **Fire** or **Ambulance** on the call screen.
+(The **911** contact in Contacts opens the same call screen.)
 A unit drives to you with its lights and siren on, its crew gets out, and they
 deal with whatever is going on around you. When there's nothing left to do,
 they leave.
@@ -34,39 +42,45 @@ You need GTA VI **1.0.2.1** on PC and
 [VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer.
 
 1. Install VISE into your game folder by following its README.
-2. Download the latest `HelpMe-*.zip` from the
-   [latest release](https://github.com/keiranross/HelpMe/releases/latest)
-   and unzip it into the `scripts` folder VISE loads Luau scripts from, so
-   that `helpme.luau` and the `helpme` folder sit side by side.
+2. Download the latest `Shrike-*.zip` from this repository's releases and
+   unzip it into the `scripts` folder VISE loads Luau scripts from, so that
+   `shrike.luau` and the `shrike` folder sit side by side.
 3. Start the game, or carry on playing: VISE loads the script at once.
 
-To take it out again, delete `helpme.luau` and the `helpme` folder.
+To take it out again, delete `shrike.luau` and the `shrike` folder.
 
 ## Making a call
 
-1. Open the **911** app on your phone's home screen. You hear it ring and the
+1. Open the **911** app (or call the **911** contact). You hear it ring and the
    operator picks up.
-2. Choose **Police**, **Fire** or **Ambulance**. The operator tells you help is
-   on the way.
+2. Choose **Police**, **Fire** or **Ambulance** on the call screen. The
+   operator tells you help is on the way.
 3. The line under **911** keeps you posted: on the way, on scene, what the crew
    is doing, and when they leave.
 
-The unit starts on a road out of sight and drives to you Code 3. Out of town
-it takes longer to set off: at once in Vice City, Vice Beach and Vice-Dale,
-about 15 seconds in the towns, and about 40 seconds out in the countryside
-(the line under **911** counts it down). You can call the same service again
-60 seconds after your last call, even if the first unit is still out: a
-second unit comes, and the first one finishes its job.
+The unit sets off at once from a road out of sight and drives to you Code 3.
+It starts further out the further you are from the city: about 80 m in Vice
+City, Vice Beach and Vice-Dale, about 110 m in the towns, and about 140 m out
+in the countryside. You can call the same service again 60 seconds after your
+last call, even if the first unit is still out: a second unit comes, and the
+first one finishes its job.
 
 ## Who comes
 
 - **Police**: the police of the area you're in, in their own cars and
   uniforms: Vice City, Vice Beach, Key Lento, Ambrosia, the sheriffs and so on.
   They go after anyone attacking or shooting at you or at them, and the
-  attackers turn on the officers. They never come after you. Under heavy fire
-  (several shooters, an officer down, or a fight that drags on) they radio for
-  **backup**, and if it gets worse, for **SWAT**: an armoured van with four
-  officers.
+  attackers turn on the officers. They never come after you. With no one to
+  fight they fan out and search the area around you; after a fight they search
+  around where the attackers were last seen, and only leave when a minute of
+  searching turns up nothing. Dispatch weighs the fight as it goes (called
+  heat): heavier weapons carried by the attackers, more of them, officers hurt
+  or down, officers outnumbered, being pinned under fire and civilians close by
+  raise it; a quiet scene cools it. The higher it climbs, the more it sends:
+  more **backup** every 30 seconds or so, then **SWAT** (an armoured van with
+  four officers), then a **NOOSE** heavy unit in a military Patriot with heavy
+  tactical models, and at the top a **tank** and an armed **helicopter**
+  overhead. The game's own police passing by join the fight too.
 - **Fire**: the area's firefighters in their fire engine. They walk up to each
   fire around you (burning cars and people too) and hose it down until it's
   out.
@@ -74,9 +88,9 @@ second unit comes, and the first one finishes its job.
   nearby. They kneel by each patient and keep them from getting worse while
   they work; people who are down are revived, the dead are pronounced dead.
 
-If there's nothing to deal with, they look around and leave after a short
-while. They also leave once it's quiet, if you go far away, or after four
-minutes.
+Fire and ambulance crews leave after a short while if there's nothing to deal
+with; police search for about a minute first. They also leave once it's quiet,
+if you go far away, or after four minutes.
 
 ## Calling a tow truck
 
@@ -90,13 +104,9 @@ won't take the car at all, it goes straight on behind the truck.
 
 ## Settings
 
-The settings are at the top of `helpme.luau`. Change one and save the file:
+The settings are at the top of `shrike.luau`. Change one and save the file:
 VISE reloads the script at once.
 
-- `response_by_area`: units take longer to come out of town (`false`: they
-  all set off at once).
-- `delay_city_s`, `delay_town_s`, `delay_rural_s`: how long, in seconds
-  (0, 15 and 40).
 - `medics_kneel`: medics kneel by the people they treat.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down
   (`false`: the fires near you just go out once they're there).
@@ -110,16 +120,21 @@ VISE reloads the script at once.
 
 ## In `vise.log`
 
-Lines start with `helpme: `: each call, the unit that was sent and where it
-came from, what kind of place you called from and how long it took to set
-off, when it arrived, what the crew did (threats, backup, SWAT, fires,
-patients, the tow), and when and why it left.
+Lines start with `shrike: `: each call, the unit that was sent and where it
+came from, what kind of place you called from and how far out it started,
+when it arrived, what the crew did (threats, backup, SWAT, fires, patients,
+the tow), and when and why it left.
 
 ## Credits
+
+Shrike is based on [Help Me!](https://github.com/keiranross/HelpMe) by
+keiranross (GPL-3.0), with dispatch, response, escalation and call-screen
+changes by the Shrike fork.
 
 The operator's voice is [Piper](https://github.com/rhasspy/piper)'s *kristin*
 voice, trained on public-domain recordings from [LibriVox](https://librivox.org).
 
 ## License
 
-Help Me! is free software under the [GNU General Public License v3.0](LICENSE).
+Shrike is free software under the [GNU General Public License v3.0](LICENSE),
+inherited from Help Me!.

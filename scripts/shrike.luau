@@ -1,5 +1,5 @@
 --!strict
--- Help Me! for GTA VI (VISE): a "911" app on the phone's home screen. Open it and an
+-- Shrike for GTA VI (VISE): a "911" app on the phone's home screen. Open it and an
 -- operator answers and asks which service you need, on the phone's own screen:
 -- Police, Fire or Ambulance. That unit drives to you with its lights and siren
 -- on, its crew gets out and comes over, and after a while they leave again.
@@ -11,7 +11,8 @@
 -- drawn over the phone instead (needs enable_overlay = true in vise.ini).
 --
 -- Each unit is the area's own: its police car and officers, and the area's
--- firefighters in its fire engine. Out of town they take longer to come.
+-- firefighters in its fire engine. They set off at once, further out the
+-- further you are from the city, and drive to you.
 -- On scene the medics kneel by the hurt and treat them, and the firefighters
 -- walk up to each fire and hose it down until it's out.
 --
@@ -19,23 +20,13 @@
 -- up in front of your car (or the nearest wreck), the driver hooks it up and
 -- tows it away.
 --
--- Files: helpme.luau (this), helpme/icon911.png (the app's icon) and
--- helpme/*.opus (the operator's voice, ring, pick-up and hang-up sounds;
+-- Files: shrike.luau (this), shrike/icon911.png (the app's icon) and
+-- shrike/*.opus (the operator's voice, ring, pick-up and hang-up sounds;
 -- tools/make_voice.py makes them).
 --
 -- Change a setting and save the file: VISE reloads the script at once.
 
 local SETTINGS = {
-	-- Units take longer to set off the further out you are. false: they all
-	-- set off at once.
-	response_by_area = true,
-	-- How long before they set off, in seconds: in Vice City, Vice Beach and
-	-- Vice-Dale; in the towns (Hamlet, Key Lento, Ambrosia, Port Gellhorn,
-	-- Capri and the county towns); and out in the countryside.
-	delay_city_s = 0,
-	delay_town_s = 15,
-	delay_rural_s = 40,
-
 	-- Medics kneel by the people they treat (false: they treat them standing).
 	medics_kneel = true,
 	-- Firefighters walk up to each fire and hose it down (false: the fires
@@ -54,21 +45,13 @@ local SETTINGS = {
 	tow_fixed_fallback = true,
 }
 
-local VERSION = "1.1.0"
-local DIR = "helpme/"
+local VERSION = "2.0.0"
+local DIR = "shrike/"
 
 local function log(m: string)
-	vise.log("helpme: " .. m)
+	vise.log("shrike: " .. m)
 end
 
-local function num(name: string, default: number, lo: number, hi: number): number
-	local v = (SETTINGS :: any)[name]
-	if type(v) == "number" and v == v then
-		return math.clamp(v, lo, hi)
-	end
-	log("setting " .. name .. " should be a number: using " .. default)
-	return default
-end
 local function flag(name: string, default: boolean): boolean
 	local v = (SETTINGS :: any)[name]
 	if type(v) == "boolean" then
@@ -79,12 +62,6 @@ local function flag(name: string, default: boolean): boolean
 end
 
 local OPT = {
-	by_area = flag("response_by_area", true),
-	delay = {
-		city = num("delay_city_s", 0, 0, 600),
-		town = num("delay_town_s", 15, 0, 600),
-		rural = num("delay_rural_s", 40, 0, 600),
-	} :: { [string]: number },
 	kneel = flag("medics_kneel", true),
 	hose = flag("firefighters_hose", true),
 	cannon = flag("firetruck_cannon", true),
@@ -180,14 +157,19 @@ local TOW_SVC: Service = { key = "tow", label = "Tow truck", detail = "Roadside 
 
 local VEHICLES = 2 -- ENTITY::_GET_ENTITIES_NEAR_POINT type for vehicles
 local FIND_M = 12.0 -- a new car or person is looked for this close to where it was asked
-local SPAWN_M = 170.0 -- units start about this far away, on a road
-local MIN_SPAWN_M = 90.0
+local SPAWN_M = { city = 80.0, town = 110.0, rural = 140.0 } -- units start this far away, on a road, by where you are
+local MIN_SPAWN_M = 50.0
+local SPAWN_RINGS = { 1.0, 0.88, 0.76, 0.65 } -- shares of SPAWN_M tried in turn: the first with a road on it
+local SNAP_M = 45.0 -- a road node further than this from the point asked for is another road
 local ARRIVE_M = 22.0 -- the crew get out this close to you
 local STAY_S = 75.0 -- on scene this long
 local AWAY_M = 140.0 -- you this far away: they leave early
 local KEEP_S = 600.0 -- the game does not clean the crew up for this long
 local DRIVE_FLAGS = 0xC0236 -- viDuty's Code 3 driving
 local DRIVE_V = 30.0
+local STOP_V = 3.0 -- the car has slowed to this before the crew get out
+local STUCK_S = 6.0 -- moved less than STUCK_M in this long: the driver is sent on again
+local STUCK_M = 3.0
 local TOW_V = 16.0 -- the tow truck drives as traffic does
 -- near_max: the longest list the game's near-point lookup gave this session
 -- (logged when a unit finds nothing); older: units from earlier calls.
@@ -250,7 +232,7 @@ local function finite(v: number): boolean
 end
 
 -- A road node by a point, heading turned to face (to_x, to_y).
-local function road(x: number, y: number, z: number, to_x: number, to_y: number): (number?, number?, number?, number?)
+local function road(x: number, y: number, z: number, to_x: number, to_y: number): (number?, number?, number?, number?, boolean)
 	local pos, dir = buffer.create(16), buffer.create(4)
 	local ok, found = call("PATH::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING", "v3,buf,buf,u32->b", x, y, z, pos, dir, 1)
 	if not ok or found ~= true then
@@ -260,10 +242,12 @@ local function road(x: number, y: number, z: number, to_x: number, to_y: number)
 	if not (finite(nx) and finite(ny) and finite(nz) and finite(h)) then
 		return nil, nil, nil, nil
 	end
+	local turned = false
 	if (-math.sin(h)) * (to_x - nx) + math.cos(h) * (to_y - ny) < 0 then
 		h += math.pi
+		turned = true -- its traffic heads away: the driver would have to U-turn
 	end
-	return nx, ny, nz, h
+	return nx, ny, nz, h, turned
 end
 
 ----------------------------------------------------------------------------
@@ -1050,7 +1034,7 @@ local function agency_at(x: number, y: number, z: number): (Agency, string)
 	return AGENCIES[key], string.format("nearest (area %s)", if id ~= nil then string.format("%08X", id) else "?")
 end
 
--- What kind of place a point is, for how long units take to come: the three
+-- What kind of place a point is, for how far out the unit starts: the three
 -- Vice City police areas are the city; the town police areas and the county
 -- areas with a town in them are towns; the rest of the counties is countryside.
 local PLACE = {
@@ -1152,13 +1136,15 @@ type Unit = {
 	role: string?, -- nil: the unit you called; "backup" or "swat": one its officers asked for
 	doing: string?, -- what the crew is doing on scene (the status line)
 	scene: any, -- the on-scene brain's state
-	ready_at: number?, -- it sets off then (response time by area)
+	requested: { string }?, -- models asked for (released in finish)
+	prog_x: number?, -- where the car was last seen moving
+	prog_y: number?,
+	prog_at: number?,
 	fallbacks: { { string } }?, -- crews to try in turn if one doesn't load
 	tow: any, -- the tow truck's job
 	refused: number?, -- the poll the game last refused its car
 	why: string?, -- why it went (finish)
-	kind: string?, -- city, town or rural (response time)
-	wait: number?, -- seconds it waited to set off
+	kind: string?, -- city, town or rural (how far out it starts)
 	patient: string?, -- ems: who the call was about (named by a test script), looked at first
 	call_at: { number }?, -- where you called from
 	why_not: boolean?, -- ems: already logged why the named patient wasn't taken
@@ -1185,12 +1171,22 @@ local function finish(u: Unit, why: string)
 	u.why = why
 	if u.scene ~= nil and not u.scene.ended then scene_end(u, me()) end
 	u.phase = "gone"
-	if u.car ~= nil then
-		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.car_model)
+	if valid(u.car) then lights(u.car :: string, false, false) end
+	for _, m in u.requested or u.crew_models do
+		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", m)
 	end
 end
 
 local AGAIN_S = 60.0 -- the same service can be called again this long after
+
+-- Two different officers from the area's list when it has more than one.
+local function pair_of(list: { string }): { string }
+	if #list <= 1 then return { list[1], list[1] } end
+	local i = math.random(#list)
+	local j = math.random(#list - 1)
+	if j >= i then j += 1 end
+	return { list[i], list[j] }
+end
 
 local function send(svc: Service): boolean
 	local cur = units[svc.key]
@@ -1199,7 +1195,9 @@ local function send(svc: Service): boolean
 			return false
 		end
 		-- A second call: the first unit carries on under another key, a new one comes.
+		-- The earlier unit doesn't radio for backup on its own: only the one you called does.
 		COUNT.older += 1
+		cur.role = cur.role or "earlier"
 		units[svc.key .. "#" .. COUNT.older] = cur
 		log(svc.key .. ": called again, another unit comes")
 	end
@@ -1208,14 +1206,10 @@ local function send(svc: Service): boolean
 	local ped = me()
 	local px, py, pz = nil, nil, nil
 	if ped ~= nil then px, py, pz = position(ped) end
-	local kind, wait = "?", 0
+	local kind = "?"
 	if px ~= nil and py ~= nil and pz ~= nil then
 		local area
 		kind, area = place_kind(px, py, pz)
-		if OPT.by_area then
-			wait = OPT.delay[kind] or 0
-			if wait > 0 then wait = math.floor(wait * (0.8 + math.random() * 0.4) + 0.5) end
-		end
 		if svc.key == "police" then
 			-- The police of the area you are in: its car, livery and officers.
 			local ag, how = agency_at(px, py, pz)
@@ -1224,7 +1218,7 @@ local function send(svc: Service): boolean
 			if look ~= nil then
 				preset = CIVILIAN_PRESET[string.upper(car_model)] or preset
 			end
-			crew = { ag.officers[math.random(#ag.officers)], ag.officers[math.random(#ag.officers)] }
+			crew = pair_of(ag.officers)
 			who = ag.name .. " police (" .. how .. ")"
 		elseif svc.key == "fire" then
 			-- The area's firefighters; Vice-Dale's, then the medics, if they don't load.
@@ -1240,18 +1234,19 @@ local function send(svc: Service): boolean
 			who = AGENCIES[area].name .. " tow"
 		end
 	end
+	local requested = { car_model }
+	for _, m in crew do table.insert(requested, m) end
 	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0,
-		ready_at = clock + wait, fallbacks = fallbacks, kind = kind, wait = wait,
+		requested = requested, fallbacks = fallbacks, kind = kind,
 		patient = if svc.key == "ems" then COUNT.patient else nil,
 		call_at = if px ~= nil and py ~= nil and pz ~= nil then { px, py, pz } else nil }
 	if svc.key == "ems" then COUNT.patient = nil end -- one call's
-	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
-	for _, m in crew do
+	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	log(string.format("sending %s: %s (%s area, sets off in %d s)", svc.key, who, kind, wait))
+	log(string.format("sending %s: %s (%s area)", svc.key, who, kind))
 	return true
 end
 
@@ -1263,35 +1258,52 @@ local SWAT_SVC: Service = { key = "police", label = "SWAT", detail = "SWAT", car
 	crew = { SWAT_MODELS[1], SWAT_MODELS[2], SWAT_MODELS[1], SWAT_MODELS[2] }, seats = { -1, 0, 1, 2 },
 	line = "police", done = "" }
 local TACTICAL_SET, LOADOUT = 0x762C7A39, 0x066532DD
+-- Higher tiers, from the game's own asset list (docs/re-deep): NOOSE in a
+-- military Patriot with heavy tactical models, a tank, and an armed Buzzard.
+local PATRIOT = "0x4F973E5E23201EB3"
+local HEAVY_MODELS = { "0xAC206F21E169C079", "0xE3DC50294544F3DB" } -- tacticalheavy_00 (lx, mc)
+local NOOSE_SVC: Service = { key = "police", label = "NOOSE", detail = "NOOSE", car = PATRIOT, preset = nil,
+	crew = { HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0 }, line = "police", done = "" }
+local RHINO = "0x833F7939ECB6A4E3"
+local TANK_SVC: Service = { key = "police", label = "Tank", detail = "Tank", car = RHINO, preset = nil,
+	crew = { SWAT_MODELS[1] }, seats = { -1 }, line = "police", done = "" }
+local BUZZARD = "0x964E35F77D2E6F77"
+local AIR_SVC: Service = { key = "police", label = "Air support", detail = "helicopter", car = BUZZARD, preset = nil,
+	crew = { "0x6CDD53B4F85A54FC", HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0, 1 }, line = "police", done = "" }
 
 local function send_extra(role: string)
-	local svc = if role == "swat" then SWAT_SVC else SERVICES[1]
-	local car_model, preset, look, crew, who = svc.car, svc.preset, nil :: { number }?, svc.crew, "SWAT"
+	local svc = if role == "swat" then SWAT_SVC elseif role == "noose" then NOOSE_SVC
+		elseif role == "tank" then TANK_SVC elseif role == "air" then AIR_SVC else SERVICES[1]
+	local who = if role == "swat" then "SWAT" elseif role == "noose" then "NOOSE"
+		elseif role == "tank" then "the tank" elseif role == "air" then "air support" else "SWAT"
+	local car_model, preset, look, crew = svc.car, svc.preset, nil :: { number }?, svc.crew
 	local ped = me()
 	local px, py, pz = nil, nil, nil
 	if ped ~= nil then px, py, pz = position(ped) end
-	if role ~= "swat" and px ~= nil and py ~= nil and pz ~= nil then
+	if role ~= "swat" and role ~= "noose" and role ~= "tank" and role ~= "air" and px ~= nil and py ~= nil and pz ~= nil then
 		local ag = agency_at(px, py, pz)
 		local ride: Ride = if ag.cars ~= nil then ag.cars[math.random(#ag.cars)] else { car = ag.car, preset = ag.preset, look = ag.look }
 		car_model, preset, look = ride.car, ride.preset, ride.look
 		if look ~= nil then
 			preset = CIVILIAN_PRESET[string.upper(car_model)] or preset
 		end
-		crew = { ag.officers[math.random(#ag.officers)], ag.officers[math.random(#ag.officers)] }
+		crew = pair_of(ag.officers)
 		who = ag.name .. " police backup"
 	end
 	COUNT.older += 1
+	local requested = { car_model }
+	for _, m in crew do table.insert(requested, m) end
 	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
-		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0, role = role }
-	call("STREAMING::REQUEST_MODEL", "u64->", car_model)
-	for _, m in crew do
+		car = nil, crew = {}, since = clock, sent_at = clock, aim_x = 0, aim_y = 0, role = role, requested = requested }
+	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
 	log("sending " .. role .. ": " .. who)
 end
 
--- A start point on a road SPAWN_M from you, tried in a few directions.
+-- A start point on a road SPAWN_M[kind] from you (further in the country),
+-- tried at closer rings and in a few directions.
 -- A new crew member made visible as viDuty and vise-menu do for the people
 -- they make (VISE::_CREATE_PED people can come out see-through), and what the
 -- game says about them, to the log.
@@ -1309,14 +1321,24 @@ local function show_crew(ped: string, key: string, i: number)
 end
 
 local function spawn_point(u: Unit, px: number, py: number, pz: number): boolean
-	local base = math.random() * math.pi * 2
-	for i = 0, 7 do
-		local a = base + i * math.pi / 4
-		local tx, ty = px + math.cos(a) * SPAWN_M, py + math.sin(a) * SPAWN_M
-		local nx, ny, nz, h = road(tx, ty, pz, px, py)
-		if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil and dist(nx, ny, px, py) >= MIN_SPAWN_M then
-			u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
-			return true
+	local base = if u.kind == "town" then SPAWN_M.town elseif u.kind == "rural" then SPAWN_M.rural else SPAWN_M.city
+	local turn = math.random() * math.pi * 2
+	-- First a road whose traffic already heads toward you (no U-turn around a
+	-- divider or up a ramp the wrong way); any road only if there is none.
+	for pass = 0, 1 do
+		for _, share in SPAWN_RINGS do
+			local r = base * share
+			for i = 0, 7 do
+				local a = turn + i * math.pi / 4
+				local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
+				local nx, ny, nz, h, turned = road(tx, ty, pz, px, py)
+				if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
+					and (pass == 1 or turned ~= true)
+					and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
+					u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
+					return true
+				end
+			end
 		end
 	end
 	return false
@@ -1327,18 +1349,48 @@ end
 ----------------------------------------------------------------------------
 -- Police: anyone near you who attacks you, shoots, or fights an officer is a
 -- threat; the officers fight the nearest one (never you: the police ignore
--- you while they're with you). Fire: the fires near you are put out. EMS:
+-- you while they're with you). With no one to fight they fan out and search
+-- around you, then around where a lost threat was last seen. Fire: the fires
+-- near you are put out. EMS:
 -- you and anyone hurt near you are treated, the dead are checked. Nothing to
 -- do: they leave. Natives as viDuty's backup uses them live.
 
 local THREAT_M = 70.0
 local THREAT_FAR_M = 130.0
-local THREAT_COOL_S = 20.0 -- a threat that hasn't fought or shot this long is let go
+local THREAT_COOL_S = 20.0 -- a threat that hasn't fought or shot this long is let go (then searched for)
+local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a threat was lost) this long
+local SEARCH_M = 30.0 -- search spots this far around the anchor
+local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
+local BACKUP_EVERY_S = 30.0 -- while the heat is still up, another backup is radioed this often
+local BACKUPS_MAX = 3
+-- The heat of a police scene: what dispatch would weigh. It rises while armed
+-- people are fighting you or the officers (more for heavier weapons, more of
+-- them, officers hurt or down, officers outnumbered, pinned down, civilians
+-- close by) and cools off once it is quiet, so a tier comes only while things
+-- are still getting worse. Weapon categories from VISE's weapon_catalog.hpp.
+local HEAT_BACKUP, HEAT_SWAT, HEAT_NOOSE, HEAT_ALL = 12.0, 45.0, 90.0, 150.0
+local HEAT_COOL = 10.0
+local WEAPON_HEAT: { [number]: number } = {}
+local function weapon_heat(list: { number }, n: number)
+	for _, h in list do WEAPON_HEAT[h] = n end
+end
+weapon_heat({ 0x63701876, 0x29EB8AE0, 0xB46F4EFE, 0x362C337E, 0x5875B5DC, 0x58A6DAA2, 0x9FCAD864, 0xA0F6D6A7, 0x7F0243FE,
+	0x63900E61, 0xB0942FB7, 0x796A1F2A, 0xA96D4140, 0x40C2BFB8 }, 0.2) -- pistols, revolvers
+weapon_heat({ 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x9B877501, 0xEDDA1BF8, 0x241C85A2, 0x817F229B }, 0.7) -- SMGs
+weapon_heat({ 0x73C0E6BD, 0xF238661C, 0x2E40179C, 0xA4C51AAE, 0x218CBD7D, 0x8A47693C, 0x62315124, 0x6EE185AC, 0xDD26FA33,
+	0x3A7F4DE1, 0xF6A49C8C, 0xE33BF980 }, 0.8) -- shotguns
+weapon_heat({ 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB371B958, 0xE685E32F, 0xACBF3E81, 0xCF339C0D,
+	0x77080F3E, 0x5694B416, 0xA13BCF8E }, 1.4) -- rifles
+weapon_heat({ 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }, 1.2) -- snipers
+weapon_heat({ 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }, 2.4) -- heavy, LMGs, launchers
+weapon_heat({ 0x82ACE2D4, 0xC24E18BF, 0x517AB3F0, 0x25EAE03C }, 2.6) -- explosives
 local ENGAGE_AGAIN_S = 4.0
 local RETARGET_S = 10.0 -- an officer gets the nearest threat again this often
 local STALL_S = 6.0 -- an officer who hasn't fired this long is sent in again
 local DRAW_M = 45.0 -- attackers turn on officers this close to them
 local DRAW_AGAIN_S = 8.0
+local JOIN_M = 60.0 -- the game's own police this close to the fight join in
+local JOIN_AGAIN_S = 8.0
 -- As viDuty's backup officers (backup.luau fight_ready): AlwaysFight,
 -- CanChaseTargetOnFoot, CanFightArmedPedsWhenNotArmed, DisableFlee...; no
 -- AlwaysFlee, never flee, use cover, best ability, accuracy 55.
@@ -1391,7 +1443,9 @@ end
 
 local function scene_start(u: Unit, ped: string, px: number, py: number, pz: number)
 	u.scene = { acted = false, quiet_since = clock, threats = {}, tasked = {}, site = { x = px, y = py, z = pz },
-		done = {}, patient = nil, drawn = {}, ready = {}, shot_at = {}, care_from = nil, step = 0, step_at = clock, ignoring = false, ended = false }
+		done = {}, patient = nil, drawn = {}, ready = {}, shot_at = {}, care_from = nil, step = 0, step_at = clock, ignoring = false, ended = false,
+		search_from = clock, anchors = {}, spot = {}, had_threat = false, backups = 0, joined = {},
+		heat = 0.0, heat_at = clock, threat_heat = {}, pressed_s = 0.0, hurt_at = nil, officer_hp = {} }
 	u.doing = "checking"
 	if u.svc.key == "police" then
 		-- The officers (and the game's police) leave you alone while they're here.
@@ -1404,6 +1458,10 @@ scene_end = function(u: Unit, ped: string?)
 	local sc = u.scene
 	if sc == nil or sc.ended then return end
 	sc.ended = true
+	for p in sc.drawn do
+		if valid(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+	end
+	table.clear(sc.drawn)
 	if sc.ignoring then
 		local other = false
 		for _, v in units do
@@ -1415,51 +1473,268 @@ scene_end = function(u: Unit, ped: string?)
 	end
 end
 
-local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
+-- Ready to fight, once: and they react to being attacked on their own.
+local function police_ready(sc: any, o: string)
+	if sc.ready[o] then return end
+	sc.ready[o] = true
+	for _, a in OFFICER_FIGHT do
+		call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, a, true)
+	end
+	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, ALWAYS_FLEE, false)
+	call("PED::SET_PED_FLEE_ATTRIBUTES", "h,i32,b->", o, NEVER_FLEE, true)
+	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, true)
+	call("PED::SET_PED_COMBAT_ABILITY", "h,i32->", o, 2)
+	call("PED::SET_PED_ACCURACY", "h,i32->", o, 55)
+	call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o, false)
+end
+
+-- With no one to fight: officers walk between spots around you, or around
+-- where the threats were last seen, looking for them.
+local function search_poll(u: Unit, px: number, py: number, pz: number)
 	local sc = u.scene
-	if u.polls % 2 == 0 then
-		for _, p in people_near(px, py, pz, THREAT_M, ped) do
-			if alive(p) then
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop ~= true then
-					local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
-					local hot = on_you == true
-					if not hot then
-						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-						hot = shooting == true
+	for _, o in u.crew do
+		if alive(o) then
+			local ox, oy = position(o :: string)
+			if ox ~= nil and oy ~= nil then
+				local s = sc.spot[o]
+				if s == nil or clock - s.at >= SEARCH_TASK_S or dist(ox, oy, s.x, s.y) <= 2.5 then
+					local ax, ay, az = px, py, pz
+					local best, best_d = nil, math.huge
+					for _, a in sc.anchors do
+						local d = dist(ox, oy, a[1], a[2])
+						if d < best_d then best, best_d = a, d end
 					end
-					if not hot then
-						for _, o in u.crew do
-							if alive(o) then
-								local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-								if on_them == true then hot = true; break end
-							end
-						end
-					end
-					if hot then
-						if sc.threats[p] == nil then log("police unit: a threat (" .. (if on_you == true then "attacking you" else "shooting or fighting") .. ")") end
-						sc.threats[p] = clock
+					if best ~= nil then ax, ay, az = best[1], best[2], best[3] end
+					local ang = math.random() * math.pi * 2
+					local r = 4.0 + math.random() * SEARCH_M
+					local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
+					sc.spot[o] = { x = tx, y = ty, at = clock }
+					call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
+				end
+			end
+		end
+	end
+end
+
+-- The tank: its driver stays in it and fires the cannon at whoever is
+-- attacking you or shooting near you.
+local function tank_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
+	local sc, car, driver = u.scene, u.car, u.crew[1]
+	if not valid(car) or not alive(driver) then return false end
+	local best, best_d = nil, math.huge
+	for _, p in people_near(px, py, pz, THREAT_M, ped) do
+		if alive(p) then
+			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+			if cop ~= true then
+				local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+				if on_you == true or shooting == true then
+					local x, y = position(p)
+					if x ~= nil and y ~= nil then
+						local d = dist(x, y, px, py)
+						if d < best_d then best, best_d = p, d end
 					end
 				end
 			end
 		end
 	end
+	if best ~= nil then
+		if not sc.tank_fired then
+			sc.tank_fired = true
+			log("tank unit: firing on a threat")
+		end
+		sc.acted, sc.quiet_since = true, clock
+		u.doing = "firing the cannon"
+		if u.polls % 4 == 0 then
+			call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", driver, best, 2.0)
+		end
+		call("VEHICLE::SET_VEHICLE_SHOOT_AT_TARGET", "h,h,h,b,b->", car :: string, driver, best, true, true)
+		return true
+	end
+	u.doing = if sc.acted then "securing" else "looking around"
+	return clock - sc.quiet_since < QUIET_AFTER_S
+end
+
+-- Fly the helicopter to a point over you (mission 4: follow/hold there).
+local function heli_task(u: Unit, px: number, py: number, pz: number, speed: number)
+	local pilot, car = u.crew[1], u.car
+	if valid(pilot) and valid(car) then
+		call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
+			pilot, car, EMPTY_HANDLE, EMPTY_HANDLE, px, py, pz, 4, speed, 20.0, -1.0, 80.0, 40.0, 10,
+			0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+	end
+end
+
+-- The helicopter: it hovers over you and its gunners fire at the attackers.
+local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
+	local sc, car = u.scene, u.car
+	if not valid(car) or not alive(u.crew[1]) then return false end
+	if u.polls % 8 == 0 then
+		call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
+		heli_task(u, px, py, pz + 28.0, 20.0)
+	end
+	local best, best_d = nil, math.huge
+	for _, p in people_near(px, py, pz, THREAT_M, ped) do
+		if alive(p) then
+			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+			if cop ~= true then
+				local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+				if on_you == true or shooting == true then
+					local x, y = position(p)
+					if x ~= nil and y ~= nil then
+						local d = dist(x, y, px, py)
+						if d < best_d then best, best_d = p, d end
+					end
+				end
+			end
+		end
+	end
+	if best ~= nil then
+		sc.acted, sc.quiet_since = true, clock
+		u.doing = "air support firing"
+		if u.polls % 4 == 0 then
+			for i = 2, #u.crew do
+				local g = u.crew[i]
+				if alive(g) then
+					call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", g, best, 2.0)
+				end
+			end
+		end
+		return true
+	end
+	u.doing = if sc.acted then "searching from the air" else "overhead"
+	return clock - sc.quiet_since < SEARCH_S
+end
+
+local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
+	local sc = u.scene
+	-- Ready from the start, so they react to being shot at at once (the tank's
+	-- driver stays as he is, in the tank).
+	for _, o in u.crew do
+		if alive(o) and u.role ~= "tank" then police_ready(sc, o :: string) end
+	end
+	if u.role == "tank" then return tank_poll(u, ped, px, py, pz) end
+	if u.role == "air" then return air_poll(u, ped, px, py, pz) end
+	if u.polls % 2 == 0 then
+		-- Look around you and around officers who have walked off searching.
+		local centers = { { px, py, pz } }
+		for _, o in u.crew do
+			if alive(o) then
+				local ox, oy, oz = position(o :: string)
+				if ox ~= nil and oy ~= nil and oz ~= nil and dist(ox, oy, px, py) > 35 then
+					table.insert(centers, { ox, oy, oz })
+				end
+			end
+		end
+		local seen: { [string]: boolean } = {}
+		for _, c in centers do
+			for _, p in people_near(c[1], c[2], c[3], THREAT_M, ped) do
+				if seen[p] == nil and alive(p) then
+					seen[p] = true
+					local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+					if cop ~= true then
+						local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+						local hot = on_you == true
+						if not hot then
+							local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+							hot = shooting == true
+						end
+						if not hot then
+							for _, o in u.crew do
+								if alive(o) then
+									local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
+									if on_them == true then hot = true; break end
+								end
+							end
+						end
+						if hot then
+							if sc.threats[p] == nil and u.role == nil then
+								log("police unit: a threat (" .. (if on_you == true then "attacking you" else "shooting or fighting") .. ")")
+							end
+							sc.threats[p] = clock
+							local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+							if type(w) == "number" then sc.threat_heat[p] = WEAPON_HEAT[w] or 0.8 end
+						end
+					end
+				end
+			end
+		end
+	end
+	-- A threat is kept while alive and near you or any officer.
+	local function near_unit(x: number, y: number): boolean
+		if dist(x, y, px, py) <= THREAT_FAR_M then return true end
+		for _, o in u.crew do
+			local ox, oy = position(o or "")
+			if alive(o) and ox ~= nil and oy ~= nil and dist(ox, oy, x, y) <= THREAT_FAR_M then return true end
+		end
+		return false
+	end
 	local list: { string } = {}
 	for p, at in sc.threats do
-		local x, y = position(p)
-		if not alive(p) or x == nil or y == nil or dist(x, y, px, py) > THREAT_FAR_M or clock - at > THREAT_COOL_S then
+		local x, y, z = position(p)
+		local gone = not alive(p)
+		if gone or x == nil or y == nil or not near_unit(x, y) or clock - at > THREAT_COOL_S then
 			sc.threats[p] = nil
-			log("police unit: a threat dealt with")
+			if sc.drawn[p] ~= nil then
+				sc.drawn[p] = nil
+				if valid(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+			end
+			if not gone and x ~= nil and y ~= nil then
+				table.insert(sc.anchors, { x, y, z or pz })
+				if #sc.anchors > 8 then table.remove(sc.anchors, 1) end
+			end
+			if u.role == nil then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
 		else
 			table.insert(list, p)
 		end
 	end
 	if #list == 0 then
+		local dt = math.clamp(clock - (sc.heat_at or clock), 0.0, 2.0)
+		sc.heat_at = clock
+		sc.heat = math.max(0.0, (sc.heat or 0.0) - HEAT_COOL * dt)
+		sc.pressed_s = math.max(0.0, (sc.pressed_s or 0.0) - dt)
+		if sc.had_threat then
+			sc.had_threat = false
+			sc.search_from = clock -- lost them: search again from where they were last seen
+			if u.role == nil then log("police unit: searching for the ones that got away") end
+		end
+		if clock - sc.search_from < SEARCH_S then
+			search_poll(u, px, py, pz)
+			u.doing = if sc.acted then "searching" else "looking around"
+			return true
+		end
 		if sc.acted then u.doing = "securing" end
 		return false
 	end
+	sc.had_threat = true
 	sc.acted, sc.quiet_since = true, clock
 	u.doing = if #list == 1 then "engaging" else string.format("engaging %d", #list)
+	-- The game's own police passing by join the fight (not part of this unit).
+	if u.polls % 4 == 0 then
+		for p in people_near(px, py, pz, JOIN_M, ped) do
+			if alive(p) and (sc.joined[p] == nil or clock - sc.joined[p] >= JOIN_AGAIN_S) then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop == true then
+					local x, y = position(p)
+					local best, best_d = nil, math.huge
+					for _, t in list do
+						local tx, ty = position(t)
+						if x ~= nil and y ~= nil and tx ~= nil and ty ~= nil then
+							local d = dist(x, y, tx, ty)
+							if d < best_d then best, best_d = t, d end
+						end
+					end
+					if best ~= nil then
+						if sc.joined[p] == nil then log("police unit: a passing cop joined the fight") end
+						sc.joined[p] = clock
+						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false)
+						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, 0, 0, 0, 0)
+					end
+				end
+			end
+		end
+	end
 	-- The attackers turn on the officers near them (they kept on at you).
 	for _, p in list do
 		local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
@@ -1477,7 +1752,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 			if best ~= nil then
-				if sc.drawn[p] == nil then log("police unit: an attacker turned on the officers") end
+				if sc.drawn[p] == nil and u.role == nil then log("police unit: an attacker turned on the officers") end
 				sc.drawn[p] = clock
 				-- Their own reactions off, so they keep to the officer rather than going back to you.
 				call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
@@ -1485,32 +1760,70 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 	end
-	-- Heavy fire: the unit you called radios for backup (2+ shooters, an
-	-- officer hurt or down, or still fighting after 15 s), then for SWAT if it
-	-- gets worse (4+, two officers down, or 45 s more of it).
+	-- Dispatch heat: what the fight weighs right now, and the tiers it calls.
 	if u.role == nil then
-		sc.engaged_from = sc.engaged_from or clock
-		local down = 0
+		local dt = math.clamp(clock - (sc.heat_at or clock), 0.0, 2.0)
+		sc.heat_at = clock
+		local down, hurt, cops = 0, 0, 0
 		for _, v in units do
 			if v.svc.key == "police" and v.phase ~= "gone" then
 				for _, o in v.crew do
+					cops += 1
 					if not alive(o) then
 						down += 1
+						sc.hurt_at = clock
 					else
 						local h, m = health(o :: string)
-						if h ~= nil and m ~= nil and h < m * 0.5 then down += 1 end
+						if h ~= nil and m ~= nil then
+							local prev = sc.officer_hp[o]
+							if prev ~= nil and h < prev - 1 then sc.hurt_at = clock end -- taking hits now
+							sc.officer_hp[o] = h
+							local share = h / m
+							if share < 0.5 then down += 1
+							elseif share < 0.8 then hurt += 1 end
+						end
 					end
 				end
 			end
 		end
-		if sc.backup_at == nil and (#list >= 2 or down >= 1 or clock - sc.engaged_from >= 15) then
+		local hit_now = clock - (sc.hurt_at or -99) <= 8.0 -- hurt this recently counts as pinned
+		local arms = 0.0
+		for _, p in list do arms += sc.threat_heat[p] or 0.8 end
+		local crowd = 0
+		for _, p in people_near(px, py, pz, 25.0, ped) do
+			if sc.threats[p] == nil then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop ~= true then crowd += 1 end
+			end
+		end
+		if (hit_now and hurt > 0) or down > 0 then sc.pressed_s = (sc.pressed_s or 0.0) + dt end
+		local gain = 1.0 + 0.6 * #list + arms + (if hit_now then 0.3 * hurt else 0.0) + 2.0 * down
+			+ (if #list > math.max(cops - down, 1) then 1.5 else 0.0)
+			+ (if crowd >= 3 then 0.5 else 0.0)
+			+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
+		sc.heat = math.min(HEAT_ALL, (sc.heat or 0.0) + gain * dt)
+		local heat = sc.heat :: number
+		if heat >= HEAT_BACKUP and (sc.backup_at == nil
+			or (clock - sc.backup_at >= BACKUP_EVERY_S and sc.backups < BACKUPS_MAX)) then
+			sc.backups += 1
 			sc.backup_at = clock
-			log(string.format("police unit: under fire (%d shooters, %d officers hurt): backup requested", #list, down))
+			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d hurt, %d down): backup %d requested",
+				heat, #list, arms, hurt, down, sc.backups))
 			send_extra("backup")
-		elseif sc.backup_at ~= nil and sc.swat_at == nil and (#list >= 4 or down >= 2 or clock - sc.backup_at >= 45) then
+		elseif sc.backup_at ~= nil and sc.swat_at == nil and heat >= HEAT_SWAT then
 			sc.swat_at = clock
-			log(string.format("police unit: it escalated (%d shooters, %d officers hurt): SWAT requested", #list, down))
+			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): SWAT requested", heat, #list, arms, down))
 			send_extra("swat")
+		elseif sc.swat_at ~= nil and sc.noose_at == nil and heat >= HEAT_NOOSE then
+			sc.noose_at = clock
+			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): NOOSE heavy unit requested", heat, #list, arms, down))
+			send_extra("noose")
+		elseif sc.noose_at ~= nil and sc.air_at == nil and heat >= HEAT_ALL
+			and (#list >= 3 or arms >= 3.5 or down >= 2) then
+			sc.air_at, sc.tank_at = clock, clock
+			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank and air support requested", heat, #list, arms, down))
+			send_extra("tank")
+			send_extra("air")
 		end
 		if sc.swat_at ~= nil and clock - sc.swat_at < 6 then
 			u.doing = "SWAT called"
@@ -1529,19 +1842,6 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 			if best ~= nil then
-				if not sc.ready[o] then
-					-- Ready to fight, once: and they react to being shot at on their own.
-					sc.ready[o] = true
-					for _, a in OFFICER_FIGHT do
-						call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, a, true)
-					end
-					call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, ALWAYS_FLEE, false)
-					call("PED::SET_PED_FLEE_ATTRIBUTES", "h,i32,b->", o, NEVER_FLEE, true)
-					call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, true)
-					call("PED::SET_PED_COMBAT_ABILITY", "h,i32->", o, 2)
-					call("PED::SET_PED_ACCURACY", "h,i32->", o, 55)
-					call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o, false)
-				end
 				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
 				if shooting == true then sc.shot_at[o] = clock end
 				local _, fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", o, best)
@@ -2030,10 +2330,38 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 	local driver, car = u.crew[1], u.car
 	if valid(driver) and valid(car) then
 		local tow = u.svc.key == "tow" -- no lights: it drives as traffic does
-		call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, x, y, z,
+		local tx, ty, tz = x, y, z
+		if not tow then
+			-- Aim at the nearest road to you, not the exact spot (indoors or off
+			-- the road a car cannot drive to; aiming there made the driver loop).
+			local nx, ny, nz = road(x, y, z, x, y)
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= 60.0 then
+				tx, ty, tz = nx, ny, nz
+			end
+		end
+		u.go_x, u.go_y = tx, ty
+		call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, tx, ty, tz,
 			if tow then TOW_V else DRIVE_V, 0, 0, if tow then WANDER_FLAGS else DRIVE_FLAGS, 8.0, 0.0)
 		u.aim_x, u.aim_y = x, y
 	end
+end
+
+-- Close to you but the car cannot get closer: the crew get out and go on foot.
+local function bail_out(u: Unit, ped: string, px: number, py: number, pz: number, flat: number, why: string)
+	local car, svc = u.car, u.svc
+	lights(car :: string, true, false)
+	call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true)
+	local stay_fire = svc.key == "fire" and OPT.cannon and OPT.hose and #u.crew > 1
+	for i, p in u.crew do
+		if valid(p) and not (i == 1 and stay_fire) then
+			if i == 1 then call("TASK::CLEAR_PED_TASKS", "h,b->", p :: string, false) end
+			call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0)
+		end
+	end
+	log(string.format("%s unit: %s %.0f m from you: getting out on foot", svc.key, why, flat))
+	u.phase, u.polls, u.since = "out", 0, clock
+	scene_start(u, ped, px, py, pz)
+	if stay_fire then u.scene.gunner = u.crew[1] end
 end
 
 ----------------------------------------------------------------------------
@@ -2442,21 +2770,34 @@ local function unit_poll(u: Unit, ped: string)
 			all = all and ok and loaded == true
 		end
 		if not all then
+			-- Heavy models that don't come: SWAT models come in their place.
+			if u.polls % 10 == 0 and u.role ~= nil then
+				local alt = if u.role == "noose" then { SWAT_MODELS[1], SWAT_MODELS[2] }
+					elseif u.role == "air" then { SWAT_MODELS[1], SWAT_MODELS[2], SWAT_MODELS[1] } else nil
+				if alt ~= nil and u.crew_models[1] ~= alt[1] then
+					u.crew_models = alt
+					log(u.role .. " unit: its crew did not load, SWAT models come instead")
+					for _, m in alt do
+						call("STREAMING::REQUEST_MODEL", "u64->", m)
+						if u.requested ~= nil then table.insert(u.requested, m) end
+					end
+				end
+			end
 			local fb = u.fallbacks
 			if u.polls % 10 == 0 and fb ~= nil and #fb > 0 then
 				u.crew_models = table.remove(fb, 1)
 				log(string.format("%s unit: its crew did not load, %s come instead", svc.key,
 					if u.crew_models == MEDICS then "medical staff" elseif u.crew_models == MECHANIC then "a mechanic"
 					else "Vice-Dale's firefighters"))
-				for _, m in u.crew_models do call("STREAMING::REQUEST_MODEL", "u64->", m) end
+				for _, m in u.crew_models do
+					call("STREAMING::REQUEST_MODEL", "u64->", m)
+					if u.requested ~= nil then table.insert(u.requested, m) end
+				end
 			end
 			if u.polls > 40 then finish(u, "the models did not load") end
 			return
 		end
-		if u.ready_at ~= nil and clock < u.ready_at then
-			u.polls = 0 -- still at the station (response time by area)
-			return
-		end
+		-- (The helicopter is made on a road like every other unit, then takes off.)
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
 		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
 		if u.refused ~= nil and u.polls - u.refused < 4 then return end
@@ -2491,7 +2832,7 @@ local function unit_poll(u: Unit, ped: string)
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car, true, true, false)
 				local kind = ped_type
 				u.before = if kind ~= nil then near(kind, u.x, u.y, u.z, FIND_M) else {}
-				local rx, ry = math.cos(u.heading), math.sin(u.heading)
+				local rx, ry = -math.sin(u.heading), math.cos(u.heading) -- the car's way (as road() turns it)
 				for i, m in u.crew_models do
 					local off = 3.0 + (i - 1) * 1.5
 					call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, u.z, u.heading)
@@ -2512,7 +2853,7 @@ local function unit_poll(u: Unit, ped: string)
 					if u.crew[i] == nil and string.upper(m) == model and u.crew[i] == nil then
 						u.crew[i] = p
 						show_crew(p, svc.key, i)
-						if u.role == "swat" then
+						if u.role == "swat" or u.role == "noose" then
 							call("WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED", "h,u32,u32->", p, TACTICAL_SET, LOADOUT)
 						end
 						call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i])
@@ -2529,13 +2870,24 @@ local function unit_poll(u: Unit, ped: string)
 		end
 		if n == #u.crew_models or (u.polls > 20 and u.crew[1] ~= nil) then
 			local driver = u.crew[1]
-			call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
-			call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
-			call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
-			if svc.key ~= "tow" then lights(car :: string, true, true) end
-			drive_to(u, px, py, pz)
-			u.phase, u.polls = "drive", 0
-			log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
+			if u.role == "air" then
+				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
+				-- TASK_HELI_MISSION won't lift off from the road; put the crewed
+				-- helicopter a little way up, then task it to fly to you.
+				call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car,
+					u.x, u.y, u.z + 22.0, false, false, false, 0.0)
+				u.phase, u.polls = "drive", 0
+				heli_task(u, px, py, pz + 28.0, 30.0)
+				log(string.format("air unit: crew %d of %d, taking off", n, #u.crew_models))
+			else
+				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
+				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
+				call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
+				if svc.key ~= "tow" then lights(car :: string, true, true) end
+				drive_to(u, px, py, pz)
+				u.phase, u.polls = "drive", 0
+				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
+			end
 		elseif u.polls > 20 then
 			finish(u, "no driver appeared")
 		end
@@ -2544,16 +2896,41 @@ local function unit_poll(u: Unit, ped: string)
 			tow_poll(u, ped, px, py, pz)
 			return
 		end
+		if u.role == "air" then
+			local car = u.car
+			if not valid(car) or not valid(u.crew[1]) then finish(u, "lost on the way"); return end
+			local cx, cy = position(car :: string)
+			if cx == nil or cy == nil then return end
+			if dist(cx, cy, px, py) <= 35.0 then
+				log(string.format("air unit: over you after %d s", math.floor(clock - u.since)))
+				u.phase, u.polls, u.since = "out", 0, clock
+				scene_start(u, ped, px, py, pz)
+				return
+			end
+			if u.polls % 8 == 0 then
+				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
+				heli_task(u, px, py, pz + 28.0, 30.0)
+			end
+			if u.polls > 360 then finish(u, "did not reach you in 3 minutes") end
+			return
+		end
 		local car = u.car
 		if not valid(car) or not valid(u.crew[1]) then finish(u, "lost on the way"); return end
 		local cx, cy = position(car :: string)
 		if cx == nil or cy == nil then return end
-		if dist(cx, cy, px, py) <= ARRIVE_M then
+		local flat = dist(cx, cy, px, py)
+		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
+		local stopped = type(speed) ~= "number" or speed <= STOP_V
+		-- Close and slowed down before they get out (the handbrake and cleared
+		-- drive task stop the car); a tank only needs to be near enough to fire.
+		if (flat <= ARRIVE_M and (stopped or flat <= 14.0)) or (u.role == "tank" and flat <= 65.0) then
 			lights(car :: string, true, false) -- lights stay on, the siren stops
-			-- A fire engine's driver stays at the water cannon (OPT.cannon).
-			local gunner = if svc.key == "fire" and OPT.cannon and OPT.hose and #u.crew > 1 then u.crew[1] else nil
+			call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true) -- the car stays put
+			-- A fire engine's driver stays at the water cannon (OPT.cannon); a tank's driver stays in it.
+			local gunner = if (svc.key == "fire" and OPT.cannon and OPT.hose and #u.crew > 1) or (u.role == "tank" and #u.crew > 0) then u.crew[1] else nil
 			for i, p in u.crew do
 				if valid(p) and p ~= gunner then
+					if i == 1 then call("TASK::CLEAR_PED_TASKS", "h,b->", p :: string, false) end -- its drive task too
 					show_crew(p :: string, svc.key, i) -- again as they get out
 					call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0)
 				end
@@ -2563,16 +2940,44 @@ local function unit_poll(u: Unit, ped: string)
 			scene_start(u, ped, px, py, pz)
 			if gunner ~= nil then
 				u.scene.gunner = gunner
-				log("fire unit: the driver stays at the water cannon")
+				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
 			end
-		elseif u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
-			drive_to(u, px, py, pz) -- you moved: the new place
-		elseif u.polls > 360 then
-			finish(u, "did not reach you in 3 minutes")
+		else
+			-- The car reached the road nearest you and cannot drive to you (indoors,
+			-- off the road, a yard): they get out here and walk the rest.
+			if flat <= 55.0 and stopped and u.go_x ~= nil and u.go_y ~= nil
+				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
+				bail_out(u, ped, px, py, pz, flat, "stopped short")
+				return
+			end
+			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
+				drive_to(u, px, py, pz) -- you moved: the new place
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, clock
+			end
+			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
+			if u.prog_at == nil then
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, clock
+			elseif clock - u.prog_at >= STUCK_S then
+				if dist(cx, cy, u.prog_x :: number, u.prog_y :: number) < STUCK_M then
+					u.stuck_n = (u.stuck_n or 0) + 1
+					if u.stuck_n >= 3 and flat <= 55.0 and u.role ~= "tank" and u.role ~= "air" then
+						bail_out(u, ped, px, py, pz, flat, "blocked")
+						return
+					end
+					log(svc.key .. " unit: the car is stuck, sent on again")
+					drive_to(u, px, py, pz)
+				else
+					u.stuck_n = 0
+				end
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, clock
+			end
+			if u.polls > 360 then
+				finish(u, "did not reach you in 3 minutes")
+			end
 		end
 	elseif u.phase == "out" then
 		local busy = scene_poll(u, ped, px, py, pz)
-		if not busy and (u.polls == 4 or u.polls % 10 == 0) then
+		if not busy and u.role ~= "air" and u.role ~= "tank" and (u.polls == 4 or u.polls % 10 == 0) then
 			for i, p in u.crew do
 				if valid(p) then
 					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 2.5 + i, 1.0)
@@ -2601,11 +3006,16 @@ local function unit_poll(u: Unit, ped: string)
 					seen, FIRE_M, if worst == "" then "none" else worst, COUNT.near_max))
 			end
 			u.doing = if done and not sc.acted then "all quiet" else "all clear"
+			if u.role == "air" then
+				finish(u, "flying off")
+				return
+			end
 			scene_end(u, ped)
 			if svc.key == "ems" then ems_done(u) end
+			if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
 			for i, p in u.crew do
 				if svc.key == "fire" and valid(p) then call("TASK::CLEAR_PED_TASKS", "h,b->", p, false) end -- the hose down
-				if valid(p) and valid(u.car) then
+				if valid(p) and valid(u.car) and u.role ~= "tank" then
 					call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", p, u.car, 20000, svc.seats[i], 1.0, 0)
 				end
 			end
@@ -2641,85 +3051,9 @@ local game_time = ""
 
 local MENU = { "police", "fire", "ems", "hangup" }
 
-----------------------------------------------------------------------------
--- Where the phone's glass is: the phone in Jason's hand is its own object
--- (1.0.2.1 model 0x27FF07A669B198F4, 8.8 x 1.2 x 16.7 cm; the one in his pocket
--- is another). The glass corners on it were measured from a live screenshot
--- 2026-12-18; every tick of a call they are put through the game's camera, so
--- the call screen stays on the glass while the phone moves.
-----------------------------------------------------------------------------
-
--- Fixed corners for when the phone can't be found (top left, top right,
--- bottom right, bottom left, as parts of the game's view).
-local DEFAULT_CORNERS = { { 0.4156, 0.1778 }, { 0.6000, 0.1944 }, { 0.5479, 0.8333 }, { 0.3604, 0.7880 } }
-local CORNERS = DEFAULT_CORNERS
-local HELD_PHONE = "0x27FF07A669B198F4"
-local OBJECTS = 3 -- ENTITY::_GET_ENTITIES_NEAR_POINT type for objects
-local GLASS_Y = -0.010 -- the phone's front, on the phone
-local GLASS = { { -0.0404, 0.0774 }, { 0.0399, 0.0774 }, { 0.0399, -0.0571 }, { -0.0404, -0.0571 } } -- x, z
-local held: string? = nil
-local held_look = 0.0
-local sx_buf, sy_buf = buffer.create(4), buffer.create(4)
-
-local function reset_corners()
-	CORNERS = DEFAULT_CORNERS
-	held = nil
-	held_look = 0
-end
-
-local function track_phone()
-	if held ~= nil and not valid(held) then held = nil end
-	if held == nil then
-		if clock < held_look then return end
-		held_look = clock + 0.5
-		local ped = me()
-		if ped == nil then return end
-		local x, y, z = position(ped)
-		if x == nil then return end
-		local best, best_d = nil, math.huge
-		for e, model in near(OBJECTS, x :: number, y :: number, z :: number, 2.0, "MISC::_GET_OBJECT_FROM_INDEXED_ITEM") do
-			if model == string.upper(HELD_PHONE) then
-				local ex, ey, ez = position(e)
-				if ex ~= nil then
-					local d = (ex - x :: number) ^ 2 + (ey :: number - y :: number) ^ 2 + (ez :: number - z :: number) ^ 2
-					if d < best_d then best, best_d = e, d end
-				end
-			end
-		end
-		held = best
-		if held == nil then return end
-		log("the phone in your hand was found: the call screen follows it")
-	end
-	local pts = table.create(4)
-	for i, g in GLASS do
-		local ok, wx, wy, wz = call("ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS", "h,v3->v3", held, g[1], GLASS_Y, g[2])
-		if not ok or type(wx) ~= "number" then return end
-		local ok2, on = call("GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD", "v3,buf,buf->b", wx, wy, wz, sx_buf, sy_buf)
-		if not ok2 or on ~= true then return end -- off the screen: keep the last place
-		pts[i] = { buffer.readf32(sx_buf, 0), buffer.readf32(sy_buf, 0) }
-	end
-	-- The projection is a frame behind the picture and moves by a pixel or two
-	-- every frame, which made the screen shake (live 2026-12-18): small moves are
-	-- left out and the rest eased in; a big jump (the camera cut) is taken at once.
-	local shown = CORNERS
-	if shown ~= DEFAULT_CORNERS then
-		local big = false
-		for i = 1, 4 do
-			if math.abs(pts[i][1] - shown[i][1]) > 0.05 or math.abs(pts[i][2] - shown[i][2]) > 0.05 then big = true end
-		end
-		if not big then
-			for i = 1, 4 do
-				local dx, dy = pts[i][1] - shown[i][1], pts[i][2] - shown[i][2]
-				if math.abs(dx) < 0.0007 and math.abs(dy) < 0.0007 then
-					pts[i] = shown[i]
-				else
-					pts[i] = { shown[i][1] + dx * 0.35, shown[i][2] + dy * 0.35 }
-				end
-			end
-		end
-	end
-	CORNERS = pts
-end
+-- The call screen sits in VISE's calibrated phone screen rectangle
+-- (vise.gameui.phone.screen_rect), a stable screen-space box: no 3D phone
+-- projection, so it stays put on the glass and does not shimmer.
 
 local function set_state(s: string)
 	call_state, state_at = s, clock
@@ -2789,7 +3123,6 @@ local function call_tick()
 		hang_up("the phone was put away")
 	end
 	if call_state ~= "ended" then
-		track_phone()
 		for _, h in BLOCK do
 			call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
 		end
@@ -2833,7 +3166,6 @@ end
 
 local function start_call()
 	if call_state ~= "idle" then return end
-	reset_corners()
 	said_answer = false
 	was_answered = false
 	sent_svc = nil
@@ -2871,133 +3203,32 @@ local function contact_tick()
 end
 
 ----------------------------------------------------------------------------
--- The 911 app: the phone's own Settings screen, with our words and rows
+-- The 911 app: our own drawn call screen (Police, Fire, Ambulance, hang up)
 ----------------------------------------------------------------------------
 
--- A "911" tile opens the stock Settings screen. While that tile is focused or
--- our screen is up, Settings' words are ours and its rows' presses come here:
--- Wallpaper reads Police, Ringtone reads Fire, and the hidden plug-in row,
--- shown, reads Ambulance (its header is blank). The name above reads 911.
--- The phone's Back hangs up.
--- Focus any other tile and Settings is the game's again.
-
-local SETTINGS_APP = 2768156407 -- the stock Settings tile's id (home_apps)
-local PLUGIN_ROW = 0x22D8A919 -- the first plug-in row's label ("cop_scanner_v3.1.9")
-local WORDS = {
-	{ hash = 0xBF03BCA5, text = "Police" }, -- SETTINGSAPP_WALLPAPER
-	{ hash = 0x26806143, text = "Fire" }, -- SETTINGSAPP_RINGTONE
-	{ hash = 0x4E692A09, text = " " }, -- SETTINGSAPP_HEADER_PLUGIN ("Third-Party Plugins"): blank
-}
--- The profile name ("Jason"): which of the game's 14 "Jason" labels the
--- script puts there isn't known, so all of them read 911 while armed.
-for _, hash in { 0x1D00D909, 0x7FB93CF1, 0xE019C0F3, 0x1FFA3B5B, 0x3E223E66, 0x2C624E7B, 0x1D52C6E6,
-	0x929328BB, 0x000BC873, 0x1D4C147A, 0x30F46071, 0xBEA5A04C, 0x3A2F3A1B, 0x2AE77B4E } do
-	table.insert(WORDS, { hash = hash, text = "911" })
-end
--- The plug-in row shows a label the script writes into it, so it gets our own
--- label (label_show) rather than new words for its own.
-local AMBULANCE_WORD = 0x9110A3B1
--- The "iFruit" line under the name (about 20 letters fit) reads "Choose a service", and
--- after a choice how the unit is doing ("Police: 140 m away"). The script's
--- field only redraws when the label in it changes, so two labels take turns.
-local OS_LINE = 0x8C61189D -- "iFruit" (_osName)
-local STATUS_WORDS = { 0x9110A3B2, 0x9110A3B3 }
--- The parameter each row sends (joaat of its row name in the screen's layout).
-local ROWS = {
-	{ param = 0xE4985CC2, key = "police" }, -- WALLPAPER
-	{ param = 0x9493EF99, key = "fire" }, -- RINGTONE
-	{ param = 0x6323FD41, key = "ems" }, -- PLUGIN_SCANNER
-}
+-- The stock Settings-screen trick (text_override / select_watch / label_rows)
+-- was dropped: the hidden plug-in row only shows on some saves. The 911 tile
+-- and the 911 contact both open the drawn call screen (draw_call below).
 
 local tile_id: number? = nil
 local tile_next_try = 0.0
-local armed = false
-local screen_up = false
-local screen_at = 0.0
-local rows_shown = false
-local tile_sent = false
-local tile_answered = false
-local row_label_shown = false
-local arm_count = 0
-local tile_svc: Service? = nil
-local tile_busy = false
-local status_text = ""
-local status_flip = 1
-local status_next = 0.0
 
-local function tile_supported(): boolean
+local function app_tick()
 	local g = vise.gameui :: any
-	local p = if type(g) == "table" then g.phone else nil
-	return type(g) == "table" and type(g.text_override) == "function"
-		and type(g.text_clear) == "function" and type(p) == "table"
-		and type(p.select_watch) == "function" and type(p.select_poll) == "function"
-		and type(p.app_add) == "function" and type(p.app_poll) == "function"
-		and type(p.screen_state) == "function"
-end
-
--- Our words and row presses on (the tile is focused or our screen is up) or off.
-local function arm(on: boolean)
-	if armed == on then return end
-	armed = on
-	arm_count += 1
-	local g = vise.gameui :: any
+	if type(g) ~= "table" or type(g.phone) ~= "table" then return end
 	local p = g.phone
-	local report: { string } = {}
-	for _, w in WORDS do
-		if on then
-			local ok, err = g.text_override(w.hash, w.text)
-			if ok ~= true and not warned["word"] then
-				warned["word"] = true
-				log(string.format("911 screen: word 0x%08X not set: %s", w.hash, tostring(err)))
-			end
-		else
-			g.text_clear(w.hash)
-		end
-	end
-	for _, r in ROWS do
-		local ok, err = p.select_watch(r.param, on)
-		if ok ~= true then table.insert(report, string.format("watch 0x%08X: %s", r.param, tostring(err))) end
-		if on then p.select_poll(r.param) end -- presses from before do not count
-	end
-	if type(p.label_watch) == "function" then
-		if not on and rows_shown and type(p.label_rows) == "function" then
-			p.label_rows(PLUGIN_ROW, false)
-		end
-		for _, label in { PLUGIN_ROW, OS_LINE } do
-			if not on and type(p.label_show) == "function" then
-				p.label_show(label, label) -- the game's own label back
-			end
-			local ok, err = p.label_watch(label, on)
-			if ok ~= true then table.insert(report, string.format("label_watch 0x%08X: %s", label, tostring(err))) end
-		end
-	end
-	rows_shown, row_label_shown = false, false
-	if arm_count <= 6 then
-		log((if on then "911 screen words on" else "911 screen words off")
-			.. (if #report > 0 then " (" .. table.concat(report, ", ") .. ")" else ""))
-	end
-end
-
-local function tile_back_pressed(): boolean
-	return vise.input.just_pressed("BACKSPACE") or vise.input.pad_just_pressed("B" :: any)
-end
-
-local function tile_tick()
-	local g = vise.gameui :: any
-	local p = g.phone
+	if type(p.app_add) ~= "function" or type(p.app_poll) ~= "function" then return end
 	if tile_id == nil then
 		if clock < tile_next_try then return end
 		tile_next_try = clock + 5
 		local icon: any = nil
 		if type(g.picture_load) == "function" then
-			local key = g.picture_load(DIR .. "icon911.png", "helpme_icon")
+			local key = g.picture_load(DIR .. "icon911.png", "shrike_icon")
 			if type(key) == "string" or type(key) == "number" then icon = key end
 		end
-		local id, err = p.app_add("helpme", "911", icon, SETTINGS_APP)
+		local id, err = p.app_add("shrike", "911", icon)
 		if type(id) == "number" and id ~= 0 then
 			tile_id = id
-			local ok, err = g.text_set(AMBULANCE_WORD, "Ambulance")
-			if ok ~= true then log("911 screen: the Ambulance word was not set: " .. tostring(err)) end
 			log(string.format("911 app added (id 0x%08X), version %s", id, VERSION))
 		elseif not warned["app"] then
 			warned["app"] = true
@@ -3005,103 +3236,10 @@ local function tile_tick()
 		end
 		return
 	end
-	local open = phone_open()
-	local st = p.screen_state()
-	local focused = type(st) == "table" and st.home_active == true and st.focused_app_id == tile_id
 	local hit = p.app_poll(tile_id :: number)
-	if type(hit) == "number" and hit > 0 and not screen_up then
-		arm(true)
-		screen_up, screen_at = true, clock
-		tile_sent, tile_answered, rows_shown, row_label_shown = false, false, false, false
-		tile_svc, status_text, status_next = nil, "", 0
-		play("pickup")
-		log("911 app opened")
+	if type(hit) == "number" and hit > 0 and call_state == "idle" then
+		start_call()
 	end
-	if screen_up then
-		if not open then
-			screen_up = false
-			play("hangup")
-			log("call ended: the phone was put away")
-		elseif clock - screen_at > 0.4 and tile_back_pressed() then
-			screen_up = false
-			if not tile_sent then play("bye") end
-			log("call ended: you hung up")
-		end
-	end
-	if screen_up then
-		if not tile_answered and clock - screen_at >= 0.2 then
-			tile_answered = true
-			play("answer")
-		end
-		if not row_label_shown and type(p.label_show) == "function" then
-			local ok, err = p.label_show(PLUGIN_ROW, AMBULANCE_WORD)
-			row_label_shown = ok == true
-			if not ok and clock - screen_at > 1.5 and not warned["show"] then
-				warned["show"] = true
-				log("911 screen: the plug-in row was not found: " .. tostring(err))
-			end
-		end
-		if not rows_shown and type(p.label_rows) == "function" then
-			local ok, err = p.label_rows(PLUGIN_ROW, true, false) -- no header (older VISE: a blank one)
-			rows_shown = ok == true
-			if rows_shown then log("911 screen: the Ambulance row is shown")
-			elseif clock - screen_at > 1.5 and not warned["rows"] then
-				warned["rows"] = true
-				log("911 screen: the Ambulance row could not be shown: " .. tostring(err))
-			end
-		end
-		for _, r in ROWS do
-			local n = p.select_poll(r.param)
-			local svc = if type(n) == "number" and n > 0 and not tile_sent then service(r.key) else nil
-			if svc ~= nil then
-				tile_sent = true
-				tile_svc = svc
-				tile_busy = not send(svc)
-				play(if tile_busy then "busy" else svc.line)
-				status_next = 0
-				log(svc.label .. " chosen on the 911 screen")
-			end
-		end
-		if clock >= status_next and type(p.label_show) == "function" then
-			status_next = clock + (if tile_svc == nil then 0.25 else 1)
-			local svc = tile_svc or SERVICES[1]
-			local u = units[svc.key]
-			local name = if svc.key == "ems" then "EMS" else svc.label -- short: the line holds ~20 letters
-			local words = name .. ": on the way"
-			if tile_svc == nil then
-				words = "Choose a service"
-			elseif tile_busy then
-				words = name .. ": already sent"
-			elseif u ~= nil then
-				if u.phase == "load" and u.ready_at ~= nil and u.ready_at > clock then
-					words = string.format("%s: out in %d s", name, math.ceil((u.ready_at :: number) - clock))
-				elseif u.phase == "load" or u.phase == "car" or u.phase == "crew" then
-					words = name .. ": dispatching"
-				elseif u.phase == "drive" and u.car ~= nil then
-					local ped = me()
-					local ax, ay = position(u.car :: string)
-					local bx, by = nil, nil
-					if ped ~= nil then bx, by = position(ped) end
-					if ax ~= nil and ay ~= nil and bx ~= nil and by ~= nil then
-						words = string.format("%s: %d m away", name,
-							math.floor(dist(ax :: number, ay :: number, bx :: number, by :: number) / 10 + 0.5) * 10)
-					end
-				elseif u.phase == "out" then
-					words = name .. ": " .. (u.doing or "on scene")
-				elseif u.phase == "leave" or u.phase == "gone" then
-					words = name .. ": " .. (if u.doing == "all quiet" then "all quiet" else "leaving")
-				end
-			end
-			if words ~= status_text then
-				status_flip = 3 - status_flip
-				local hash = STATUS_WORDS[status_flip]
-				if g.text_set(hash, words) == true and p.label_show(OS_LINE, hash) == true then
-					status_text = words
-				end
-			end
-		end
-	end
-	arm(screen_up or (open and focused))
 end
 
 -- The "Tow Truck" contact (both ways of calling 911 have Contacts).
@@ -3128,20 +3266,11 @@ local function tow_contact_tick()
 	end
 end
 
-local use_tile: boolean? = nil
 local poll_left = 0.0
 vise.on_tick(function(dt: number)
 	clock += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
-	if use_tile == nil then
-		use_tile = tile_supported()
-		log(if use_tile then "911 opens on the phone's own screen (the 911 app)"
-			else "this VISE has no text_override/select_watch: 911 is a contact with a drawn call screen")
-	end
-	if use_tile then
-		tile_tick()
-	else
-		contact_tick()
-	end
+	app_tick()
+	contact_tick()
 	call_tick()
 	tow_contact_tick()
 	poll_left -= dt
@@ -3151,13 +3280,18 @@ vise.on_tick(function(dt: number)
 		if ped ~= nil then
 			if ped_type == nil then find_ped_type(ped) end
 			if OPT.tow then watch_your_car(ped) end
+			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
+			local active: { Unit } = {}
+			local drop: { string } = {}
 			for key, u in units do
 				if u.phase ~= "gone" then
-					unit_poll(u, ped)
+					table.insert(active, u)
 				elseif string.find(key, "#", 1, true) then
-					units[key] = nil -- an earlier call's unit, done
+					table.insert(drop, key) -- an earlier call's unit, done
 				end
 			end
+			for _, key in drop do units[key] = nil end
+			for _, u in active do unit_poll(u, ped) end
 			fit_looks()
 		end
 		if call_state ~= "idle" then
@@ -3170,184 +3304,179 @@ vise.on_tick(function(dt: number)
 end)
 
 ----------------------------------------------------------------------------
--- The call screen, drawn on the phone's screen
+-- The call screen, drawn onto the phone's own display (as vise-apps does)
 ----------------------------------------------------------------------------
 
--- The phone is tilted, so everything is drawn through the glass's corners
--- (CORNERS, followed above): a point of the screen (u across, v down, 0..1)
--- goes to the view by mixing them.
+local ok_draw, Draw = pcall(require, "ui_kit_draw")
+if not ok_draw or type(Draw) ~= "table" then Draw = nil end
 
-local vw, vh = 1920, 1080
-local function at(u: number, v: number): (number, number)
-	local tl, tr, br, bl = CORNERS[1], CORNERS[2], CORNERS[3], CORNERS[4]
-	local tx, ty = tl[1] + (tr[1] - tl[1]) * u, tl[2] + (tr[2] - tl[2]) * u
-	local bx, by = bl[1] + (br[1] - bl[1]) * u, bl[2] + (br[2] - bl[2]) * u
-	return (tx + (bx - tx) * v) * vw, (ty + (by - ty) * v) * vh
+local RT_W, RT_H = 690, 1206 -- the display size the game's phone apps use
+local phone = { ent = nil :: string?, rt = -1, on = nil :: string?, was = -1, fails = 0, warm = 0 }
+local render_default: number? = nil
+
+local function C(r: number, g: number, b: number, a: number): { number }
+	return { math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5), a }
 end
 
--- A filled four-sided piece of the screen (u0..u1 across, v0..v1 down), drawn
--- as level lines from top to bottom, so it leans with the phone.
-local function fill(u0: number, v0: number, u1: number, v1: number, r: number, g: number, b: number, a: number)
-	local px, py = table.create(4, 0), table.create(4, 0)
-	px[1], py[1] = at(u0, v0)
-	px[2], py[2] = at(u1, v0)
-	px[3], py[3] = at(u1, v1)
-	px[4], py[4] = at(u0, v1)
-	local top, bottom = math.min(py[1], py[2], py[3], py[4]), math.max(py[1], py[2], py[3], py[4])
-	local y = math.floor(top)
-	while y <= bottom do
-		local lo, hi = math.huge, -math.huge
-		for i = 1, 4 do
-			local j = if i == 4 then 1 else i + 1
-			local ay, by, yc = py[i], py[j], y + 0.5
-			if (ay <= yc and by >= yc) or (by <= yc and ay >= yc) then
-				local x = if ay == by then px[i] else px[i] + (px[j] - px[i]) * (yc - ay) / (by - ay)
-				if x < lo then lo = x end
-				if x > hi then hi = x end
+local function phone_entity(): string?
+	local ped = me()
+	if ped == nil then return nil end
+	local okm, model = call("MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED", "h->u32", ped)
+	for _, name in { "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND" } do
+		local ok, e = call(name, "h->h", ped)
+		if ok and valid(e) then
+			local ok2, m = call("ENTITY::GET_ENTITY_MODEL", "h->u32", e)
+			if ok2 and okm and type(m) == "number" and m ~= 0 and m == model then
+				return e
 			end
 		end
-		if hi > lo then
-			vise.ui.draw_rect(lo, y, hi - lo, 1, r, g, b, a)
-		end
-		y += 1
 	end
+	return nil
 end
 
-local function text_w(s: string): number
-	local w = vise.ui.measure_text(s)
-	return if type(w) == "number" and w > 0 then w else #s * 7
-end
-
-local line_h = 14
-local function text(u: number, v: number, s: string, r: number, g: number, b: number, a: number)
-	local x, y = at(u, v)
-	vise.ui.draw_text(x, y - line_h / 2, s, r, g, b, a)
-end
-
-local function center(v: number, s: string, r: number, g: number, b: number, a: number)
-	local x, y = at(0.5, v)
-	vise.ui.draw_text(x - text_w(s) / 2, y - line_h / 2, s, r, g, b, a)
-end
-
-local function right(u: number, v: number, s: string, r: number, g: number, b: number, a: number)
-	local x, y = at(u, v)
-	vise.ui.draw_text(x - text_w(s), y - line_h / 2, s, r, g, b, a)
-end
-
-local function circle(v: number, radius: number, cr: number, cg: number, cb: number, ca: number)
-	local x, y = at(0.5, v)
-	vise.ui.draw_rect(x - radius, y - radius, radius * 2, radius * 2, cr, cg, cb, ca, radius)
-end
-
--- Text broken into lines no wider than w pixels.
-local function wrap(s: string, w: number): { string }
-	local lines, cur = {}, ""
-	for word in string.gmatch(s, "%S+") do
-		local try = if cur == "" then word else cur .. " " .. word
-		if text_w(try) > w and cur ~= "" then
-			table.insert(lines, cur)
-			cur = word
-		else
-			cur = try
-		end
+local function phone_detach()
+	if phone.on ~= nil and phone.was > 0 and valid(phone.on) then
+		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone.on, 0, phone.was)
 	end
-	if cur ~= "" then table.insert(lines, cur) end
-	return lines
+	if phone.rt >= 0 then
+		call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", phone.rt)
+	end
+	phone.rt, phone.on, phone.was, phone.warm, phone.ent = -1, nil, -1, 0, nil
 end
 
-local function draw_call()
-	if call_state == "idle" then return end
-	-- The overlay's height can be off (live 2026-12-18: 2048 x 1081 reported for a
-	-- 2048 x 1152 draw space on a 1920 x 1080 game): it is taken from the width, 16:9.
-	local w = vise.ui.viewport_size()
-	if type(w) == "number" and w > 0 then vw, vh = w, w * 9 / 16 end
-	local _, th = vise.ui.measure_text("Ag")
-	line_h = if type(th) == "number" and th > 0 then th else 14
-	local x0, y0 = at(0, 0)
-	local x1, y1 = at(1, 0)
-	local x2, y2 = at(0, 1)
-	local sw = math.sqrt((x1 - x0) ^ 2 + (y1 - y0) ^ 2) -- the screen's width in pixels
-	local sh = math.sqrt((x2 - x0) ^ 2 + (y2 - y0) ^ 2)
-	local lv = line_h / sh -- one line of text, down the screen
+local function phone_attach(): boolean
+	if phone.rt >= 0 and phone.on ~= nil and valid(phone.on) then return true end
+	if phone.fails >= 3 then return false end
+	local e = phone_entity()
+	if e == nil then
+		if not warned["callphone"] then
+			warned["callphone"] = true
+			log("the phone in the hand was not found: no call screen (the call still works by sound)")
+		end
+		return false
+	end
+	if phone.rt < 0 then
+		local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", RT_W, RT_H, 28, false)
+		if not ok or type(id) ~= "number" or id < 0 then
+			phone.fails += 1
+			log("no render target for the phone's display (" .. tostring(id) .. "): no call screen")
+			return false
+		end
+		phone.rt = id
+	end
+	if phone.on ~= e and phone.warm < 3 then
+		phone.ent = e -- draw a few frames first, so the phone never shows an empty display
+		return true
+	end
+	if phone.on ~= e then
+		local ok, was = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", e, 0)
+		phone.was = if ok and type(was) == "number" and was ~= phone.rt then was else -1
+		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", e, 0, phone.rt)
+		phone.on = e
+		log("the call screen is on the phone's display (render target " .. phone.rt .. ")")
+	end
+	phone.ent = e
+	return true
+end
+
+local function draw_call_screen(w: number, h: number)
 	local fade = if call_state == "ended" then math.max(0, 1 - (clock - state_at) / 1.2) else 1
-
-	fill(-0.02, -0.012, 1.02, 1.012, 0.07, 0.09, 0.12, fade) -- a little past the measured edge
-	fill(0, 0, 1, 0.42, 0.12, 0.16, 0.22, 0.6 * fade)
-	text(0.06, 0.03, game_time, 1, 1, 1, 0.8 * fade)
-	right(0.94, 0.03, "5G", 1, 1, 1, 0.8 * fade)
-
+	Draw.set_alpha(fade)
+	Draw.rect(0, 0, w, h, C(0.07, 0.09, 0.12, 1))
+	Draw.rect(0, 0, w, h * 0.42, C(0.12, 0.16, 0.22, 0.6))
+	Draw.text(game_time, 26, 22, { size = 30, color = C(1, 1, 1, 0.85) })
+	Draw.text("5G", w - 26, 22, { size = 30, color = C(1, 1, 1, 0.85), align = "right" })
 	local secs = math.max(0, math.floor(clock - answered_at))
 	local timer = string.format("%d:%02d", secs // 60, secs % 60)
 	if not was_answered then
-		circle(0.24, sw * 0.15, 0.80, 0.20, 0.22, fade)
-		center(0.24, "911", 1, 1, 1, fade)
-		center(0.36, "911", 1, 1, 1, fade)
+		Draw.round_rect(w * 0.5 - 62, 240, 124, 124, 62, C(0.80, 0.20, 0.22, 1))
+		Draw.text("911", w * 0.5, 282, { size = 46, face = "bold", color = C(1, 1, 1, 1), align = "center" })
+		Draw.text("911", w * 0.5, 400, { size = 36, face = "bold", color = C(1, 1, 1, 1), align = "center" })
 		local dots = string.rep(".", 1 + math.floor((clock * 2) % 3))
-		center(0.36 + lv * 1.5, if call_state == "ended" then "Call ended" else "Calling" .. dots, 0.75, 0.78, 0.85, fade)
+		Draw.text(if call_state == "ended" then "Call ended" else "Calling" .. dots, w * 0.5, 452,
+			{ size = 32, color = C(0.75, 0.78, 0.85, 1), align = "center" })
 	else
-		center(0.08, "911", 1, 1, 1, fade)
-		center(0.08 + lv * 1.4, if call_state == "ended" then "Call ended" else "Connected  " .. timer, 0.55, 0.85, 0.6, fade)
-		local v = 0.08 + lv * 3.2
+		Draw.text("911", w * 0.5, 60, { size = 40, face = "bold", color = C(1, 1, 1, 1), align = "center" })
+		Draw.text(if call_state == "ended" then "Call ended" else "Connected  " .. timer, w * 0.5, 114,
+			{ size = 30, color = C(0.55, 0.85, 0.6, 1), align = "center" })
 		if call_state == "menu" or (call_state == "ended" and sent_svc == nil) then
-			local q = wrap("911, what's your emergency?", sw * 0.8)
-			local qh = (#q + 1) * lv * 1.2
-			fill(0.04, v, 0.96, v + qh, 1, 1, 1, 0.09 * fade)
-			for i, l in q do
-				text(0.08, v + lv * 1.1 * i, l, 1, 1, 1, 0.95 * fade)
-			end
-			v += qh + lv
-			local rh = lv * 2.4
+			Draw.rect(w * 0.08, 190, w * 0.84, 104, C(1, 1, 1, 0.09))
+			Draw.text("911, what's your emergency?", w * 0.5, 212,
+				{ size = 30, color = C(1, 1, 1, 0.95), align = "center", wrap = w * 0.78 })
+			local y = 320
 			for i, key in MENU do
 				local svc = service(key)
 				local label = if svc ~= nil then svc.label else "Hang up"
 				local sel = i == selected and call_state == "menu"
-				fill(0.04, v, 0.96, v + rh, if sel then 0.94 else 1, if sel then 0.94 else 1, if sel then 0.94 else 1, (if sel then 1 else 0.07) * fade)
-				local c = if sel then 0.07 else 1
-				local mid = v + rh / 2
-				if svc == nil then
-					text(0.09, mid, label, if sel then 0.75 else 0.95, if sel then 0.12 else 0.4, if sel then 0.12 else 0.4, fade)
-				else
-					text(0.09, mid, label, c, c, c, fade)
-					right(0.91, mid, svc.detail, c, c, c, 0.55 * fade)
+				Draw.round_rect(w * 0.08, y, w * 0.84, 92, 16, if sel then C(0.94, 0.94, 0.94, 1) else C(1, 1, 1, 0.10))
+				local col = if sel then C(0.12, 0.12, 0.14, 1) else C(1, 1, 1, 1)
+				local tcol = if svc == nil then (if sel then col else C(0.95, 0.35, 0.35, 1)) else col
+				Draw.text(label, w * 0.14, y + 26, { size = 32, color = tcol })
+				if svc ~= nil then
+					Draw.text(svc.detail, w * 0.86, y + 31,
+						{ size = 23, color = if sel then col else C(1, 1, 1, 0.6), align = "right" })
 				end
-				v += rh + lv * 0.5
+				y += 106
 			end
 		elseif sent_svc ~= nil then
 			local svc = sent_svc :: Service
-			circle(v + 0.1, sw * 0.1, 0.18, 0.55, 0.25, fade)
-			center(v + 0.1, "OK", 1, 1, 1, fade)
+			Draw.round_rect(w * 0.5 - 54, 360, 108, 108, 54, C(0.18, 0.55, 0.25, 1))
+			Draw.text("OK", w * 0.5, 390, { size = 38, face = "bold", color = C(1, 1, 1, 1), align = "center" })
 			local u = units[svc.key]
 			local words = if u ~= nil and u.since >= state_at - 0.1 then svc.done
 				else "Those units are already on their way to you."
-			local lv2 = v + 0.1 + sw * 0.1 / sh + lv * 1.5
-			for _, l in wrap(words, sw * 0.82) do
-				center(lv2, l, 1, 1, 1, 0.92 * fade)
-				lv2 += lv * 1.3
-			end
+			Draw.text(words, w * 0.5, 520,
+				{ size = 30, color = C(1, 1, 1, 0.92), align = "center", wrap = w * 0.78 })
 		end
 	end
-	circle(0.86, sw * 0.065, 0.85, 0.22, 0.22, fade)
-	center(0.86, "End", 1, 1, 1, fade)
+	Draw.round_rect(w * 0.5 - 70, h - 230, 140, 108, 54, C(0.85, 0.22, 0.22, 1))
+	Draw.text("End", w * 0.5, h - 202, { size = 32, face = "bold", color = C(1, 1, 1, 1), align = "center" })
 	local pad = vise.input.pad_connected()
 	local keys = if call_state == "menu"
-		then (if pad then "A Select    B Hang up" else "Enter Select    R Hang up")
+		then (if pad then "A Select   B Hang up" else "Enter Select   R Hang up")
 		else (if pad then "B Hang up" else "R Hang up")
-	center(0.95, keys, 0.7, 0.72, 0.78, 0.9 * fade)
+	Draw.text(keys, w * 0.5, h - 84, { size = 25, color = C(0.7, 0.72, 0.78, 0.9), align = "center" })
+	Draw.set_alpha(1)
 end
 
-if type(vise.ui) == "table" and type(vise.ui.on_hud) == "function" then
-	vise.ui.on_hud(draw_call)
-	if type(vise.ui.available) == "function" and not vise.ui.available() then
-		log("the overlay is off (enable_overlay = false in vise.ini): no call screen; calls still work by sound")
+local function call_draw(dt: number)
+	if call_state == "idle" then
+		if phone.on ~= nil or phone.rt >= 0 then phone_detach() end
+		return
 	end
+	if Draw == nil then return end
+	Draw.begin_frame(dt)
+	Draw.set_screen(RT_W, RT_H)
+	if phone_attach() then
+		if render_default == nil then
+			local ok, id = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
+			render_default = if ok and type(id) == "number" then id else 0
+		end
+		call("HUD::SET_TEXT_RENDER_ID", "i32->", phone.rt)
+		local ok, err = pcall(draw_call_screen, Draw.width(), 1080)
+		local rd: number = if render_default ~= nil then render_default else 0
+		call("HUD::SET_TEXT_RENDER_ID", "i32->", rd)
+		if ok and phone.on == nil then phone.warm += 1 end
+		if not ok and not warned["calldraw"] then
+			warned["calldraw"] = true
+			log("drawing the call screen failed: " .. tostring(err))
+		end
+	end
+	Draw.end_frame()
+end
+
+if type(vise.on_tick) == "function" then
+	vise.on_tick(function(dt: number)
+		if type(dt) == "number" and dt > 0 and dt < 1 then call_draw(dt) else call_draw(0.016) end
+	end)
 end
 
 -- A test hook for AFK test scripts (not used in play): nothing happens until
--- another script calls vise.exports "helpme.test". ("call", key) does what
+-- another script calls vise.exports "shrike.test". ("call", key) does what
 -- picking that service on the phone does; ("units") tells how the units are
 -- doing; ("where") what kind of place you are in.
 if type(vise.exports) == "table" and type(vise.exports.provide) == "function" then
-	pcall(vise.exports.provide, "helpme.test", function(cmd: any, key: any): any
+	pcall(vise.exports.provide, "shrike.test", function(cmd: any, key: any): any
 		if cmd == "call" and type(key) == "string" then
 			log("a test script calls " .. key)
 			if key == "tow" then
@@ -3365,7 +3494,7 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 			for k, u in units do
 				local sc = u.scene or {}
 				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
-					wait = u.wait or 0, stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
+					stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
 					hooked = u.tow ~= nil and u.tow.hooked == true, released = u.tow ~= nil and u.tow.released == true, fixed = u.tow ~= nil and u.tow.fixed == true,
 					is_tow = if u.tow ~= nil then tostring(u.tow.is_tow) else "", treated = sc.treated or 0, kneeling = sc.kneeling == true,
 					hosing = sc.said_hose == true, fires_out = sc.fires_out or 0, swept = sc.swept == true,
@@ -3392,8 +3521,12 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 end
 
 vise.on_unload(function()
+	phone_detach()
 	local tu = units.tow
 	if tu ~= nil and tu.phase ~= "gone" and tu.tow ~= nil then tow_finish(tu, "the script stopped") end
+	for _, u in units do
+		if u ~= tu and u.phase ~= "gone" then finish(u, "the script stopped") end
+	end
 	local g = vise.gameui
 	if contact_id ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
 		pcall(g.phone_contact_remove, contact_id)
