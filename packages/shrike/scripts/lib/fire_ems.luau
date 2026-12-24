@@ -470,6 +470,7 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		if patient ~= nil then
 			sc.patient, sc.care_from, sc.step_at, sc.since_patient, sc.hold = patient, nil, C.time.now - 99, C.time.now, nil
 			sc.kneeling = false
+			sc.kneeled = {}
 			log("ems unit: " .. (if patient == ped then "seeing to you" else if alive(patient) then "a hurt person" else "someone down"))
 		end
 	end
@@ -501,14 +502,22 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	sc.care_from = sc.care_from or C.time.now
 	u.doing = if patient == ped then "treating you" else "treating"
-	-- Each medic by them kneels, facing them; their health is held while they're seen to.
+	-- Each medic by them kneels once, facing the patient; replaying the pickup
+	-- clip gives them again each time it ends looks like repeated crouching
+	-- and standing, so the clip is only started once per patient and medic.
 	if OPT.kneel and x ~= nil and y ~= nil then
+		sc.kneeled = sc.kneeled or {}
 		for _, m in u.crew do
 			local mx, my = position(m or "")
 			if alive(m) and mx ~= nil and my ~= nil and dist(mx, my, x, y) <= REACH_M + 1.0 then
-				if kneel(m :: string, x, y) and not sc.kneeling then
-					sc.kneeling = true
-					log("ems unit: kneeling by the patient")
+				if not sc.kneeled[m] then
+					if kneel(m :: string, x, y) then
+						sc.kneeled[m] = true
+						if not sc.kneeling then
+							sc.kneeling = true
+							log("ems unit: kneeling by the patient")
+						end
+					end
 				end
 			end
 		end

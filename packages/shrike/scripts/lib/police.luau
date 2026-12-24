@@ -139,45 +139,69 @@ local function inside_entity(e: string?): boolean
 	return inside_point(x, y, z)
 end
 
--- Enterable buildings around a point: probe rings at street level for interior
--- ids and keep the nearest probe of each interior (the entrance side). Cached
--- per 8 m cell and rate-limited, because every probe is a native call.
+-- Enterable buildings around a point: scan a 4 m grid out to 24 m for interior
+-- ids and keep the nearest probe of each interior (the entrance side).
+-- Scanning runs a few probes per tick so it never stalls the frame; each cell
+-- keeps its partial results, so officers can head to the first building found
+-- while the rest of the grid is still being checked.
+local INTERIOR_STEP = 4.0
+local INTERIOR_RADIUS = 24.0
 local interior_cache: { [string]: any } = {}
-local last_interior_scan = -99.0
+local interior_cache_n = 0
+
+local function interior_points(ax: number, ay: number): { { number } }
+	local pts = {}
+	local n = math.floor(INTERIOR_RADIUS / INTERIOR_STEP)
+	for gy = -n, n do
+		for gx = -n, n do
+			local ox, oy = gx * INTERIOR_STEP, gy * INTERIOR_STEP
+			local d = math.sqrt(ox * ox + oy * oy)
+			if d <= INTERIOR_RADIUS then table.insert(pts, { ax + ox, ay + oy, d }) end
+		end
+	end
+	table.sort(pts, function(a: any, b: any): boolean return a[3] < b[3] end)
+	return pts
+end
 
 local function nearby_interiors(ax: number, ay: number, az: number): { any }
 	local key = string.format("%d:%d:%d", math.floor(ax / 8.0), math.floor(ay / 8.0), math.floor(az / 4.0))
+	local now = C.time.now
 	local hit = interior_cache[key]
-	if hit ~= nil and C.time.now - hit.at <= 20.0 then return hit.spots end
-	if C.time.now - last_interior_scan < 1.5 then
-		if hit ~= nil then return hit.spots end
-		return {}
+	if hit == nil or now - hit.at > 20.0 then
+		if hit == nil then
+			if interior_cache_n >= 32 then
+				table.clear(interior_cache)
+				interior_cache_n = 0
+			end
+			interior_cache_n += 1
+		end
+		hit = { at = now, spots = {}, by_id = {}, pts = interior_points(ax, ay), next_i = 1, next_at = 0.0, done = false, az = az }
+		interior_cache[key] = hit
 	end
-	last_interior_scan = C.time.now
-	local by_id: { [number]: any } = {}
-	for _, r in { 8.0, 16.0, 24.0 } do
-		for i = 0, 7 do
-			local a = i * math.pi / 4
-			local tx, ty = ax + math.cos(a) * r, ay + math.sin(a) * r
-			local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", tx, ty, az + 1.0)
+	if not hit.done and now >= hit.next_at then
+		hit.next_at = now + 0.4
+		local last = math.min(hit.next_i + 7, #hit.pts)
+		for i = hit.next_i, last do
+			local pt = hit.pts[i]
+			local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", pt[1], pt[2], hit.az + 1.0)
 			if ok and type(id) == "number" and id > 0 then
 				local okr, ready = call("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
 				if okr and ready == true then
-					local prev = by_id[id]
-					local d = dist(tx, ty, ax, ay)
-					if prev == nil or d < prev.d then
-						by_id[id] = { x = tx, y = ty, z = az + 0.5, id = id, d = d }
+					local prev = hit.by_id[id]
+					if prev == nil or pt[3] < prev.d then
+						hit.by_id[id] = { x = pt[1], y = pt[2], z = hit.az + 0.5, id = id, d = pt[3] }
 					end
 				end
 			end
 		end
+		hit.next_i = last + 1
+		if hit.next_i > #hit.pts then hit.done = true end
+		local spots = {}
+		for _, sp in hit.by_id do table.insert(spots, sp) end
+		table.sort(spots, function(a: any, b: any): boolean return a.d < b.d end)
+		hit.spots = spots
 	end
-	local spots: { any } = {}
-	for _, s in by_id do table.insert(spots, s) end
-	table.sort(spots, function(a: any, b: any): boolean return a.d < b.d end)
-	if #interior_cache > 32 then table.clear(interior_cache) end
-	interior_cache[key] = { at = C.time.now, spots = spots }
-	return spots
+	return hit.spots
 end
 
 -- With no one to fight: officers fan out in different directions around the
@@ -210,10 +234,26 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 	local spin = (now * 0.35) % (math.pi * 2)
 	for i, o in living do
 		if only ~= nil and not only[o] then continue end
-		local ox, oy = position(o)
+		local ox, oy, oz = position(o)
 		if ox ~= nil and oy ~= nil then
 			local s = sc.spot[o]
-			if s == nil or now - s.at >= SEARCH_TASK_S or dist(ox, oy, s.x, s.y) <= 2.0 then
+			-- A door that could not be reached in its whole task window is
+			-- remembered so the next pick goes to another building instead.
+			if s ~= nil and s.door ~= nil and now - s.at >= SEARCH_TASK_S then
+				if dist(ox, oy, s.x, s.y) > 6.0 and (s.fx == nil or dist(ox, oy, s.fx, s.fy) <= 3.0) then
+					sc.bad_doors = sc.bad_doors or {}
+					sc.bad_doors[s.door] = now
+					if is_lead(u) and not sc.bad_logged then
+						sc.bad_logged = true
+						log("police unit: a building could not be entered, trying another")
+					end
+				end
+			end
+			local arrived = s ~= nil and dist(ox, oy, s.x, s.y) <= 2.0
+			-- Wait a few seconds after reaching a spot before moving on, so
+			-- the game gets a real look around instead of re-tasking every tick.
+			local dwell_ok = s == nil or now - s.at >= 3.5
+			if s == nil or now - s.at >= SEARCH_TASK_S or (arrived and dwell_ok) then
 				-- Candidate anchors: where threats were lost, shared leads, else you.
 				local cands: { any } = {}
 				for _, a in sc.anchors do
@@ -239,7 +279,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 				-- searching this building around where the officer is now,
 				-- instead of turning round and walking back to the street.
 				if inside_entity(o) and not inside then
-					ax, ay, az = ox, oy, oz
+					ax, ay, az = ox, oy, oz or az
 					inside = true
 				end
 				-- A lead with an entity (suspect, body) still around: walk to the
@@ -249,21 +289,29 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					sc.spot[o] = { x = tx or ax, y = ty or ay, at = now }
 					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, lead_ped, 15000, 2.0, 2.0)
 				elseif inside then
-					if is_lead(u) and not sc.inside_logged then
+					if not sc.inside_logged then
 						sc.inside_logged = true
 						log("police unit: searching inside a building")
 					end
 					-- First walk to the exact spot inside (same floor Z), then
 					-- move between rooms around it instead of standing outside.
-					if dist(ox, oy, ax, ay) > 5.0 then
-						sc.spot[o] = { x = ax, y = ay, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, ax, ay, az, 1.8, EMPTY_HANDLE, false, 0, -1.0)
+					local officer_inside = inside_entity(o)
+					local bx, by, bz = ax, ay, az
+					if officer_inside then bx, by, bz = ox, oy, oz or az end
+					if dist(ox, oy, bx, by) > 4.0 then
+						sc.spot[o] = { x = bx, y = by, at = now }
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, bx, by, bz, 1.8, EMPTY_HANDLE, false, 0, -1.0)
 					else
-						local ang = (gidx - 1) * (math.pi * 2 / n) + spin
-						local r = 1.5 + math.random() * 4.5
-						local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
+						local tx, ty = bx, by
+						for try = 0, 3 do
+							local ang = (gidx - 1) * (math.pi * 2 / n) + spin + try * 1.2 + math.random() * 0.4
+							local r = 1.2 + math.random() * 2.8
+							local cx, cy = bx + math.cos(ang) * r, by + math.sin(ang) * r
+							tx, ty = cx, cy
+							if not officer_inside or inside_point(cx, cy, bz) then break end
+						end
 						sc.spot[o] = { x = tx, y = ty, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, az, 1.6, EMPTY_HANDLE, false, 0, -1.0)
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 1.4, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				else
 					-- Outside: every other officer goes to check an enterable
@@ -271,23 +319,24 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					-- different directions on the street.
 					local door = nil
 					local doors = nearby_interiors(ax, ay, az)
-					if #doors > 0 and gidx % 2 == 1 then
+					if #doors > 0 and i % 2 == 1 then
 						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
 						for k = 0, #doors - 1 do
 							local d = doors[(start - 1 + k) % #doors + 1]
+							local bad = sc.bad_doors ~= nil and sc.bad_doors[d.id] ~= nil and now - sc.bad_doors[d.id] < 120.0
 							local taken = false
 							for other, os in sc.spot do
 								if other ~= o and os ~= nil and dist(os.x, os.y, d.x, d.y) < 8.0 then taken = true; break end
 							end
-							if not taken then door = d; break end
+							if not bad and not taken then door = d; break end
 						end
 					end
 					if door ~= nil then
-						if is_lead(u) and not sc.building_logged then
+						if not sc.building_logged then
 							sc.building_logged = true
 							log("police unit: checking an enterable building nearby")
 						end
-						sc.spot[o] = { x = door.x, y = door.y, at = now }
+						sc.spot[o] = { x = door.x, y = door.y, at = now, door = door.id, fx = ox, fy = oy }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					else
 						local chosen_x, chosen_y = nil, nil
