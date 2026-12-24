@@ -958,13 +958,30 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
-		local ground, air, alive_cops = 0, 0, 0
+		local patrol_cars, patrol_alive, heavy_cars, dead_heavies, air, alive_cops = 0, 0, 0, 0, 0, 0
 		for _, v in units do
 			if v.svc.key == "police" and v.phase ~= "gone" and v.phase ~= "leave" then
-				if v.role == "air" then air += 1 else ground += 1 end
-				for _, o in v.crew do if alive(o) then alive_cops += 1 end end
+				local n = 0
+				for _, o in v.crew do
+					if alive(o) then n += 1 end
+				end
+				alive_cops += n
+				if v.role == "air" then
+					air += 1
+				elseif v.role == "tank" then
+					-- The tank is an optional last resort and not part of the ground pool.
+				elseif v.role == "swat" or v.role == "noose" then
+					heavy_cars += 1
+					if n == 0 then dead_heavies += 1 end
+				else
+					patrol_cars += 1
+					patrol_alive += n
+				end
 			end
 		end
+		-- A heavy van whose crew is all down no longer occupies an active slot,
+		-- so the second heavy wave can replace it instead of being blocked.
+		local ground = patrol_cars + heavy_cars - dead_heavies
 		local hit_now = C.time.now - (sc.hurt_at or -99) <= 8.0 -- hurt this recently counts as pinned
 		local arms = 0.0
 		for _, p in list do arms += sc.threat_heat[p] or 0.8 end
@@ -1007,32 +1024,42 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if d < tgt_d then tgt, tgt_d = p, d end
 			end
 		end
-		-- Strict unit pool: at most three ground police vehicles for the scene
-		-- (two patrol cars + one SWAT/NOOSE heavy van) and one helicopter. A new
-		-- unit is called only while fewer than the tier's officers/cars are up.
+		-- Unit pool: four active ground vehicles at most. Normal heat: two
+		-- patrol cars + one heavy van; at SWAT heat a third patrol car may join
+		-- (three patrol + one heavy). Heavy waves: one initial SWAT/NOOSE wave,
+		-- then one replacement wave 45 s later if only <=4 officers are left.
 		if not player_only then
 			local wanted_heavy = (heat >= HEAT_SWAT or down >= 2 or #list >= 5)
 			-- Enemy count >= 5 calls SWAT, not NOOSE; NOOSE is for very heavy
 			-- firepower or a really large group so it does not jump straight there.
 			local heavy_role = if (arms >= 4.0 or #list >= 8) then "noose" else "swat"
-			if ground < 2 and alive_cops < 4
-				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
-				sc.backup_at = C.time.now
-				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): a replacement patrol car requested (ground %d/3, cops %d)",
-					heat, #list, arms, down, ground, alive_cops))
-				M.send_extra("backup", tgt)
-			elseif sc.swat_at == nil and wanted_heavy and ground < 3 and alive_cops < 8 then
+			local heavy_waves = sc.heavy_waves or 0
+			local heavy_gap = C.time.now - (sc.heavy_at or sc.swat_at or -99.0)
+			local heavy_ready = wanted_heavy and ground < 4 and (
+				(heavy_waves == 0 and alive_cops < 8)
+				or (heavy_waves == 1 and heavy_gap >= 45.0 and alive_cops <= 4)
+			)
+			local patrol_cap = if heat >= HEAT_SWAT then 3 else 2
+			if heavy_ready then
+				sc.heavy_waves = heavy_waves + 1
+				sc.heavy_at = C.time.now
 				sc.swat_at = C.time.now
 				sc.heavy_role = heavy_role
-				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): %s requested (ground %d/3, cops %d)",
-					heat, #list, arms, down, if heavy_role == "noose" then "NOOSE heavy unit" else "SWAT", ground, alive_cops))
+				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (ground %d/4, cops %d)",
+					heat, #list, arms, down, if heavy_role == "noose" then "NOOSE heavy unit" else "SWAT", sc.heavy_waves, ground, alive_cops))
 				M.send_extra(heavy_role, tgt)
 				if sc.air_at == nil then
 					sc.air_at = C.time.now
 					log("police unit: air support requested with the heavy unit")
 					M.send_extra("air", tgt)
 				end
-			elseif sc.swat_at ~= nil and OPT.tank and sc.tank_at == nil and heat >= HEAT_ALL
+			elseif ground < 4 and patrol_cars < patrol_cap and patrol_alive < patrol_cap * 2
+				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
+				sc.backup_at = C.time.now
+				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): a replacement patrol car requested (ground %d/4, cops %d)",
+					heat, #list, arms, down, ground, alive_cops))
+				M.send_extra("backup", tgt)
+			elseif (sc.heavy_waves or 0) > 0 and OPT.tank and sc.tank_at == nil and heat >= HEAT_ALL
 				and (#list >= 3 or arms >= 3.5 or down >= 2) then
 				sc.tank_at = C.time.now
 				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank requested (Tank support is on)",
@@ -1133,7 +1160,19 @@ end
 P.police_poll = police_poll
 local bystander_seen: { [string]: number } = {}
 local bystander_called: { [string]: number } = {}
+local carjack_driver: { [string]: string } = {}
+local carjack_at: { [string]: number } = {}
+local burning_called: { [string]: number } = {}
+local incident_at = -99.0
 local melee_fight: any = nil
+
+local function vehicle_near(x: number, y: number, z: number, r: number): string?
+	for v in near(VEHICLES, x, y, z, r) do
+		local vx, vy = position(v)
+		if vx ~= nil and vy ~= nil and dist(vx, vy, x, y) <= r then return v :: string end
+	end
+	return nil
+end
 
 -- A passer-by (or the player's neighbours) sees an unarmed NPC beating the
 -- player. Only VISE-verified natives are used: last-damage attribution,
@@ -1204,6 +1243,81 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 		if v.svc.key == "police" and v.phase ~= "gone" then return end
 	end
 	local now = C.time.now
+	-- Bystander incidents the native game usually ignores:
+	-- 1) a car burning on the street -> fire dept;
+	-- 2) an NPC-on-NPC carjacking -> police;
+	-- 3) a bad crash with a dead or badly hurt civilian near a car -> police + EMS.
+	-- Only script-side dispatch is used; no unverified LAW report native.
+	if now - incident_at >= 15.0 then
+		for v in near(VEHICLES, px, py, pz, 30.0) do
+			local okv, drv = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", v, -1)
+			local vx, vy, vz = position(v)
+			local in_range = vx ~= nil and vy ~= nil and dist(vx, vy, px, py) <= 30.0
+			if in_range then
+				local _, onfire = call("VEHICLE::IS_VEHICLE_ON_FIRE", "h->b", v)
+				if onfire == true and now - (burning_called[v] or -99.0) >= 45.0 then
+					burning_called[v] = now
+					incident_at = now
+					bystander_called[v] = now
+					log("police unit: a passer-by called 911 about a burning car")
+					M.send_key("fire")
+					return
+				end
+				local new_drv = if okv and valid(drv) and drv ~= ped then drv :: string else nil
+				local old = carjack_driver[v]
+				if new_drv ~= nil then
+					if old ~= nil and old ~= new_drv and old ~= ped and valid(old) and alive(old)
+						and now - (carjack_at[v] or -99.0) >= 60.0 then
+						local _, old_cop = call("PED::_IS_PED_A_COP", "h->b", old)
+						local _, new_cop = call("PED::_IS_PED_A_COP", "h->b", new_drv)
+						local ox, oy = position(old)
+						local _, old_fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", old, new_drv)
+						local _, stolen = call("VEHICLE::IS_VEHICLE_STOLEN", "h->b", v)
+						if old_cop ~= true and new_cop ~= true and ox ~= nil and oy ~= nil
+							and vx ~= nil and vy ~= nil and dist(ox, oy, vx, vy) <= 12.0
+							and (old_fighting == true or stolen == true) then
+							carjack_at[v] = now
+							incident_at = now
+							bystander_called[v] = now
+							log("police unit: a passer-by called 911 about a carjacking")
+							M.call_police()
+							return
+						end
+					end
+					carjack_driver[v] = new_drv
+				else
+					carjack_driver[v] = nil
+				end
+			end
+		end
+	end
+	-- A dead or badly hurt non-police civilian lying beside a vehicle: call it
+	-- a bad crash (cooldown per victim via bystander_called).
+	if now - incident_at >= 15.0 then
+		for p in people_near(px, py, pz, 30.0, ped) do
+			if p ~= ped and bystander_called[p] == nil then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop ~= true then
+					local bad = not alive(p)
+					if not bad then
+						local h, m = health(p)
+						if h ~= nil and m ~= nil and m > 0 and h / m < 0.25 then bad = true end
+					end
+					if bad then
+						local x, y = position(p)
+						if x ~= nil and y ~= nil and vehicle_near(x, y, pz, 12.0) ~= nil then
+							bystander_called[p] = now
+							incident_at = now
+							log("police unit: a passer-by called 911 about a bad crash")
+							M.call_police()
+							M.send_key("ems")
+							return
+						end
+					end
+				end
+			end
+		end
+	end
 	-- 0-star unarmed brawl: after 2.5 s call our own 911 dispatch and send a
 	-- nearby idle game officer to arrest the attacker once.
 	if mf ~= nil and mf.called ~= true and mf.baseline == 0 and now - mf.start >= 2.5
@@ -1236,6 +1350,12 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 	end
 	for p, at in bystander_called do
 		if now - at > 60.0 then bystander_called[p] = nil end
+	end
+	for v, at in carjack_at do
+		if now - at > 120.0 or not valid(v) then carjack_at[v] = nil; carjack_driver[v] = nil end
+	end
+	for v, at in burning_called do
+		if now - at > 120.0 or not valid(v) then burning_called[v] = nil end
 	end
 	for _, p in people_near(px, py, pz, 30.0, ped) do
 		if alive(p) and p ~= ped then
@@ -1302,6 +1422,8 @@ local function merge_scene(a: any, b: any)
 	b.backups = math.max(b.backups or 0, a.backups or 0)
 	b.backup_at = a.backup_at or b.backup_at
 	b.swat_at = a.swat_at or b.swat_at
+	b.heavy_waves = math.max(b.heavy_waves or 0, a.heavy_waves or 0)
+	b.heavy_at = a.heavy_at or b.heavy_at
 	b.noose_at = a.noose_at or b.noose_at
 	b.tank_at = a.tank_at or b.tank_at
 	b.air_at = a.air_at or b.air_at

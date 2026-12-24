@@ -267,6 +267,14 @@ local function unit_poll(u: Unit, ped: string)
 							call("PED::SET_PED_ARMOUR", "h,i32->", p, 100)
 							call("PED::SET_PED_MAX_HEALTH", "h,i32->", p, 300)
 							call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", p, 300, EMPTY_HANDLE, false, false)
+						elseif (u.role == nil or u.role == "backup") and i == 2 then
+							-- Patrol car's second officer carries the shotgun and a
+							-- light vest, like a real patrol trunk long gun.
+							local okg, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x2E40179C, 1) -- Girardi AZ1200
+							if not okg or given == 0 then
+								log("police unit: the patrol shotgun item was not accepted by the game")
+							end
+							call("PED::SET_PED_ARMOUR", "h,i32->", p, 50)
 						end
 						call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i])
 						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
