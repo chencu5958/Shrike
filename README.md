@@ -20,8 +20,9 @@
 > [Help Me! by keiranross](https://github.com/keiranross/HelpMe) (GPL-3.0),
 > heavily reworked for faster dispatch, area-based spawn distance, weighted
 > police escalation (backup, SWAT, NOOSE, tank and helicopter), active
-> searching, and a self-drawn phone call UI. It is an independent branch and
-> does not track the upstream project.
+> searching (including enterable buildings and a handover when the lead unit
+> is wiped out), automatic ambulance/fire support and a self-drawn phone UI.
+> It is an independent branch and does not track the upstream project.
 
 A **911** app sits on your phone's home screen. Open it and an operator
 answers: pick **Police**, **Fire** or **Ambulance** on the call screen.
@@ -47,7 +48,7 @@ operator's voice and phone sounds in `packages/shrike/assets/`.
 
 You need GTA VI **1.0.2.1** on PC and
 [VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer (developed and
-tested against **v0.9.9**). The 911 call screen draws through VISE's bundled
+tested against **v0.9.10**). The 911 call screen draws through VISE's bundled
 `ui_kit_draw` library (present since v0.4.0); the phone Contacts integration
 needs v0.9.0.
 
@@ -85,16 +86,23 @@ first one finishes its job.
   uniforms: Vice City, Vice Beach, Key Lento, Ambrosia, the sheriffs and so on.
   They go after anyone attacking or shooting at you or at them, and the
   attackers turn on the officers. They never come after you. With no one to
-  fight they fan out and search the area around you; after a fight they search
-  around where the attackers were last seen, and only leave when a minute of
-  searching turns up nothing. Dispatch weighs the fight as it goes (called
-  heat): heavier weapons carried by the attackers, more of them, officers hurt
-  or down, officers outnumbered, being pinned under fire and civilians close by
-  raise it; a quiet scene cools it. The higher it climbs, the more it sends:
-  more **backup** every 30 seconds or so, then **SWAT** (an armoured van with
-  four officers), then a **NOOSE** heavy unit in a military Patriot with heavy
-  tactical models, and at the top a **tank** and an armed **helicopter**
-  overhead. The game's own police passing by join the fight too.
+  fight they fan out and search the area around you, sending some officers into
+  enterable buildings nearby; after a fight they search around where the
+  attackers were last seen, and only leave when a minute of searching turns up
+  nothing. When there is a fight, spare officers still search buildings around
+  you while the rest keep the attackers pinned. Dispatch weighs the fight as it
+  goes (called heat): heavier weapons carried by the attackers, more of them,
+  officers hurt or down, officers outnumbered, being pinned under fire and
+  civilians close by raise it; a quiet scene cools it. The higher it climbs,
+  the more it sends: more **backup** every 30 seconds or so, then **SWAT** (an
+  armoured van with four officers, advancing by bounds), then a **NOOSE** heavy
+  unit in a military Patriot with heavy tactical models, and at the top a
+  **tank** and an armed **helicopter** overhead. The game's own police passing
+  by join the fight too. If the lead unit is wiped out, the next police unit
+  on scene takes over the incident's heat, escalation and support calls. When
+  officers on a police call are hurt or down, an ambulance is called
+  automatically; when officers, their cars or something nearby is on fire, the
+  fire department comes automatically (both can be switched off in Settings).
 - **Fire**: the area's firefighters in their fire engine. They walk up to each
   fire around you (burning cars and people too) and hose it down until it's
   out.
@@ -136,7 +144,18 @@ them (`vise.storage`); a saved value wins over the file default until reset.
 - `native_dispatch`: heavy backup (backup, SWAT, NOOSE, air) asks the game's
   own LAW dispatch (`LAW::_REQUEST_POLICE_SPAWN_AT_COORDS`) first and falls
   back to the Lua units when it refuses or sends nothing. The tank has no
-  dispatch type and always uses the Lua unit.
+  dispatch type and always uses the Lua unit. In pure 911 calls the game
+  usually refuses (no wanted incident), so the Lua units answer.
+- `auto_ambulance`: automatically send an ambulance when an officer on a
+  police call is hurt or down (once, and again if the ambulance leaves while
+  someone is still hurt).
+- `auto_fire_department`: automatically send the fire department when an
+  officer, a police car, you, or something within 35 m burns during a police
+  call.
+
+The Settings page in the Shrike app shows these as: Medics kneel, Firefighter
+hoses, Engine water cannon, Tow Truck contact, Fixed tow fallback, Native LAW
+backup, Auto ambulance and Auto fire dept.
 
 ## Notes and limits
 

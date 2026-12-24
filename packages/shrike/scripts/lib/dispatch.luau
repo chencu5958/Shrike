@@ -223,10 +223,6 @@ local function send(svc: Service): boolean
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	if svc.key == "police" and ped ~= nil then
-		call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
-		call("LAW::_SET_WANTED_SUPPRESSED", "b->", true)
-	end
 	log(string.format("sending %s: %s (%s area)", svc.key, who, kind))
 	return true
 end
@@ -244,7 +240,7 @@ local TACTICAL_SET, LOADOUT = 0x762C7A39, 0x066532DD
 local PATRIOT = "0x4F973E5E23201EB3"
 local HEAVY_MODELS = { "0xAC206F21E169C079", "0xE3DC50294544F3DB" } -- tacticalheavy_00 (lx, mc)
 local NOOSE_SVC: Service = { key = "police", label = "NOOSE", detail = "NOOSE", car = PATRIOT, preset = nil,
-	crew = { HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0 }, line = "police", done = "" }
+	crew = { HEAVY_MODELS[1], HEAVY_MODELS[2], HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0, 1, 2 }, line = "police", done = "" }
 local RHINO = "0x833F7939ECB6A4E3"
 local TANK_SVC: Service = { key = "police", label = "Tank", detail = "Tank", car = RHINO, preset = nil,
 	crew = { SWAT_MODELS[1] }, seats = { -1 }, line = "police", done = "" }
@@ -284,12 +280,15 @@ local function lua_send_extra(role: string)
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	if ped ~= nil then
-		call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
-		call("LAW::_SET_WANTED_SUPPRESSED", "b->", true)
-	end
 	log("sending " .. role .. ": " .. who)
 end
+
+local function clear_wanted_guard(ped: string?)
+	if ped ~= nil then call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false) end
+	call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
+end
+
+M.clear_wanted_guard = clear_wanted_guard
 
 -- Ask the game's own LAW dispatch first (LAW::_REQUEST_POLICE_SPAWN_AT_COORDS,
 -- DispatchType 1 police car / 4 SWAT / 8 SWAT helicopter) with the suspect as

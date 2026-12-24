@@ -229,7 +229,7 @@ local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a thr
 local SEARCH_M = 30.0 -- search spots this far around the anchor
 local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
 local BACKUP_EVERY_S = 30.0 -- while the heat is still up, another backup is radioed this often
-local BACKUPS_MAX = 3
+local BACKUPS_MAX = 5
 -- The heat of a police scene: what dispatch would weigh. It rises while armed
 -- people are fighting you or the officers (more for heavier weapons, more of
 -- them, officers hurt or down, officers outnumbered, pinned down, civilians

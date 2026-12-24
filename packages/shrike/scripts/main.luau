@@ -119,7 +119,7 @@ local function unit_poll(u: Unit, ped: string)
 		if not all then
 			-- Heavy models that don't come: SWAT models come in their place.
 			if u.polls % 10 == 0 and u.role ~= nil then
-				local alt = if u.role == "noose" then { M.SWAT_MODELS[1], M.SWAT_MODELS[2] }
+				local alt = if u.role == "noose" then { M.SWAT_MODELS[1], M.SWAT_MODELS[2], M.SWAT_MODELS[1], M.SWAT_MODELS[2] }
 					elseif u.role == "air" then { M.SWAT_MODELS[1], M.SWAT_MODELS[2], M.SWAT_MODELS[1] } else nil
 				if alt ~= nil and u.crew_models[1] ~= alt[1] then
 					u.crew_models = alt
@@ -211,6 +211,11 @@ local function unit_poll(u: Unit, ped: string)
 						M.show_crew(p, svc.key, i)
 						if u.role == "swat" or u.role == "noose" then
 							call("WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED", "h,u32,u32->", p, TACTICAL_SET, LOADOUT)
+							-- Tactical officers are armoured: they hold a fight
+							-- long enough for the rest of the response to arrive.
+							call("PED::SET_PED_ARMOUR", "h,i32->", p, 100)
+							call("PED::SET_PED_MAX_HEALTH", "h,i32->", p, 300)
+							call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", p, 300, EMPTY_HANDLE, false, false)
 						end
 						call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i])
 						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
@@ -382,7 +387,7 @@ local function unit_poll(u: Unit, ped: string)
 end
 
 local poll_left = 0.0
-local police_lock, wanted_base = false, 0
+local police_lock, wanted_base, start_cleared = false, 0, false
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
 	U.app_tick()
@@ -394,6 +399,14 @@ vise.on_tick(function(dt: number)
 		poll_left = 0.5
 		local ped = me()
 		if ped ~= nil then
+			if not start_cleared then
+				start_cleared = true
+				-- A previous copy (hot reload) may have left the wanted guard on:
+				-- start clean so the game's own wanted system is not blocked.
+				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+				call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
+				police_lock = false
+			end
 			if C.ped_type == nil then find_ped_type(ped) end
 			if OPT.tow then T.watch_your_car(ped) end
 			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
@@ -415,11 +428,15 @@ vise.on_tick(function(dt: number)
 				local bx, by, bz = position(ped)
 				if bx ~= nil and by ~= nil and bz ~= nil then P.bystander_tick(ped, bx, by, bz) end
 			end
-			-- While a 911 police response is active, the player is not the suspect:
-			-- police ignore them and no wanted level builds from this fight.
-			local any_police = M.native_active()
+			-- Only a live Shrike firefight holds the wanted level: the player is
+			-- not the suspect in that fight. Quiet search, units driving out and
+			-- normal crimes all use the game's own wanted system again.
+			local any_police = false
 			for _, u in active do
-				if u.svc.key == "police" then any_police = true end
+				if u.svc.key == "police" and u.scene ~= nil then
+					local sc = u.scene
+					if sc.had_threat or next(sc.threats) ~= nil then any_police = true end
+				end
 			end
 			if any_police then
 				if not police_lock then
