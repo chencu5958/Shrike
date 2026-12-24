@@ -152,6 +152,10 @@ end
 
 local function unit_poll(u: Unit, ped: string)
 	u.polls += 1
+	if u.delay_backup ~= nil and C.time.now >= u.delay_backup then
+		u.delay_backup = nil
+		if u.svc.key == "police" then M.send_extra("backup") end
+	end
 	local px, py, pz = position(ped)
 	if px == nil or py == nil or pz == nil then
 		return
@@ -343,11 +347,24 @@ local function unit_poll(u: Unit, ped: string)
 		-- Close and slowed down before they get out (the handbrake and cleared
 		-- drive task stop the car); a tank only needs to be near enough to fire.
 		-- Police and heavy vans stop 50-55 m out so the fight's traffic does not
-		-- trap them; the crew walks in from there.
+		-- trap them; the crew walks in from there. Brake first instead of
+		-- slamming the handbrake while the car is still racing in.
 		local tactical = u.role == "swat" or u.role == "noose"
+		local stop_for_police = svc.key == "police" and u.role ~= "air" and u.role ~= "tank"
 		local stop_m = if svc.key == "police" then (if tactical then SWAT_STOP_M else POLICE_STOP_M) else ARRIVE_M
-		local police_go = svc.key == "police" and u.role ~= "air" and u.role ~= "tank" and flat <= stop_m
-		if (flat <= stop_m and (stopped or flat <= 14.0 or police_go)) or (u.role == "tank" and flat <= 65.0) then
+		local slow_now = type(speed) ~= "number" or speed <= 6.0
+		if stop_for_police and flat <= stop_m + 10.0 and (type(speed) == "number" and speed > 6.0) and u.polls % 2 == 0 then
+			if valid(u.crew[1]) then
+				call("TASK::TASK_VEHICLE_TEMP_ACTION", "h,h,i32,i32->", u.crew[1] :: string, car :: string, 27, 1200)
+			end
+		end
+		local police_stop = stop_for_police and (
+			(flat <= stop_m and (stopped or slow_now))
+			or (flat <= 35.0 and (type(speed) ~= "number" or speed <= 8.0))
+			or (stopped and flat <= stop_m + 10.0)
+		)
+		local other_stop = not stop_for_police and flat <= stop_m and (stopped or flat <= 14.0)
+		if police_stop or other_stop or (u.role == "tank" and flat <= 65.0) then
 			M.lights(car :: string, true, false) -- lights stay on, the siren stops
 			call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true) -- the car stays put
 			-- A fire engine's driver stays at the water cannon (OPT.cannon); a tank's driver stays in it.
@@ -465,6 +482,11 @@ end
 
 local poll_left = 0.0
 local start_cleared, last_assault_at = false, -99.0
+-- Per-officer stray-bullet tolerance: a single light hit is only recorded;
+-- two hits, 20+ damage or a downed officer counts as an attack.
+local officer_hp_seen: { [string]: number } = {}
+local officer_hits_at: { [string]: number } = {}
+local officer_hits: { [string]: number } = {}
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
 	U.app_tick()
@@ -505,8 +527,11 @@ vise.on_tick(function(dt: number)
 			end
 			-- Never suppress the game's wanted system: if the player keeps
 			-- causing trouble, the game's own stars and police response apply.
-			-- Still punish assaulting the officers called through 911: a
-			-- vehicle bump is 1 star (warning), a punch or gunfire is 2.
+			-- Assaulting the officers called through 911 is still punished, with
+			-- tolerance for one stray hit: a vehicle bump is a 1-star warning;
+			-- on foot, 20+ damage, a downed officer or 2 hits on the same
+			-- officer within 4 s is a 2-star attack. A lone minor graze during
+			-- a firefight does not instantly put the player on 2 stars.
 			local _, in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false)
 			local my_veh = nil
 			if in_veh == true then
@@ -514,9 +539,9 @@ vise.on_tick(function(dt: number)
 				if okv and valid(v) then my_veh = v end
 			end
 			local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", ped)
+			local now = C.time.now
 			for _, u in active do
-				if u.svc.key == "police" and u.scene ~= nil then
-					local sc = u.scene
+				if u.svc.key == "police" then
 					for _, o in u.crew do
 						if o ~= nil and valid(o) then
 							local ok, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, ped, false, false)
@@ -525,32 +550,55 @@ vise.on_tick(function(dt: number)
 								local okc, vh = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, my_veh, false, false)
 								by_car = okc and vh == true
 							end
+							local hs = o :: string
+							local _, hnow = call("ENTITY::GET_ENTITY_HEALTH", "h->i32", hs)
+							local hprev = officer_hp_seen[hs]
+							local dmg = if type(hprev) == "number" and type(hnow) == "number"
+								then math.max(0.0, hprev - hnow) else 0.0
+							officer_hp_seen[hs] = if type(hnow) == "number" then hnow else hprev
 							if (ok and hit == true) or by_car then
 								call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", o)
-								for _, v in active do
-									if v.svc.key == "police" and v.scene ~= nil then
-										v.scene.player_assault = true
-										v.scene.player_attacked_at = C.time.now
+								if by_car or (in_veh == true and shooting ~= true) then
+									officer_hits[hs] = 0
+									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
+										last_assault_at = now
+										local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+										local cur = if type(w) == "number" then w else 0
+										local lvl = math.max(cur, 1)
+										if lvl > cur then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl) end
+										log(string.format("player hit the responding officers: wanted level %d (warning)", lvl))
 									end
-								end
-								if OPT.wanted_punish and C.time.now - last_assault_at >= 2.0 then
-									last_assault_at = C.time.now
-									local stars = if by_car or (in_veh == true and shooting ~= true) then 1 else 2
-									local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-									local cur = if type(w) == "number" then w else 0
-									local lvl = math.max(cur, stars)
-									if lvl > cur then
-										call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl)
+								else
+									if now - (officer_hits_at[hs] or -99.0) > 4.0 then officer_hits[hs] = 0 end
+									officer_hits_at[hs] = now
+									officer_hits[hs] = (officer_hits[hs] or 0) + 1
+									local hits = officer_hits[hs] or 0
+									local heavy = not alive(o) or dmg >= 20.0 or hits >= 2
+									if heavy then
+										for _, v in active do
+											if v.svc.key == "police" and v.scene ~= nil then
+												v.scene.player_assault = true
+												v.scene.player_attacked_at = now
+											end
+										end
+										if OPT.wanted_punish and now - last_assault_at >= 2.0 then
+											last_assault_at = now
+											local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+											local cur = if type(w) == "number" then w else 0
+											local lvl = math.max(cur, 2)
+											if lvl > cur then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl) end
+											log(string.format("player attacked the responding officers: wanted level %d", lvl))
+										end
+									else
+										log(string.format("player grazed an officer (%.0f damage, hit %d): warning only", dmg, hits))
 									end
-									log(string.format("player %s the responding officers: wanted level %d%s",
-										if stars == 1 then "hit" else "attacked", lvl, if stars == 1 then " (warning)" else ""))
 								end
 							end
 						end
 					end
 				end
 			end
-			end
+		end
 		U.update_game_time()
 	end
 end)

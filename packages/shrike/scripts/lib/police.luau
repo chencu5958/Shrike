@@ -99,6 +99,10 @@ local function police_ready(sc: any, o: string)
 	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, true)
 	call("PED::SET_PED_COMBAT_ABILITY", "h,i32->", o, 2)
 	call("PED::SET_PED_ACCURACY", "h,i32->", o, 65)
+	-- Offensive movement + far combat range so the native combat AI closes in
+	-- and fires instead of standing around aiming without shooting.
+	call("PED::SET_PED_COMBAT_MOVEMENT", "h,i32->", o, 2)
+	call("PED::SET_PED_COMBAT_RANGE", "h,i32->", o, 2)
 	call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o, false)
 end
 
@@ -825,6 +829,48 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	sc.had_threat = true
 	sc.acted, sc.quiet_since = true, C.time.now
 	u.doing = if #list == 1 then "engaging" else string.format("engaging %d", #list)
+	-- Player has no wanted level: idle game-spawned police at the scene are
+	-- pushed into the fight once (never re-tasked every few seconds). As soon
+	-- as the player has any stars, native police belong to the game's wanted AI.
+	if is_lead(u) and u.polls % 4 == 0 then
+		sc.enlisted = sc.enlisted or {}
+		local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+		local wanted_now = if type(w) == "number" then w else 0
+		if wanted_now == 0 then
+			for p in people_near(px, py, pz, 50.0, ped) do
+				if alive(p) and not sc.enlisted[p] then
+					local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+					if cop == true then
+						local busy = false
+						for _, t in list do
+							local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, t)
+							if c == true then busy = true; break end
+						end
+						if not busy then
+							local bx, by = position(p)
+							local best, best_d = nil, math.huge
+							if bx ~= nil and by ~= nil then
+								for _, t in list do
+									local tx, ty = position(t)
+									if tx ~= nil and ty ~= nil then
+										local d = dist(bx, by, tx, ty)
+										if d < best_d then best, best_d = t, d end
+									end
+								end
+							end
+							if best ~= nil then
+								sc.enlisted[p] = true
+								log("police unit: an idle game police officer was sent at the shooters")
+								call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false)
+								call("AUDIO::STOP_PED_SPEAKING", "h,b->", p, true)
+								call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, 0, 0, 0, 0)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
 	-- Game-spawned police are left entirely to the game's own AI: Shrike only
 	-- controls its own Lua units and never rewrites native police tasks.
 	-- The attackers turn on the officers near them (they kept on at you).
@@ -973,13 +1019,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			u.doing = "backup called"
 		end
 	end
-	-- While the fight goes on, spare officers keep searching buildings around
-	-- the caller for more suspects instead of all standing around the shooter.
+	-- With live threats, every officer fights; searching buildings only starts
+	-- in the #list == 0 branch above once the shooting is over.
 	sc.searcher = sc.searcher or {}
 	local ncrew = #u.crew
-	local need = math.min(ncrew, #list)
-	local spare = math.min(math.floor(ncrew / 2), math.max(0, ncrew - math.max(need, 1)))
-	local engage_slots = ncrew - spare
+	local engage_slots = ncrew
 	local searchers: { [string]: boolean } = {}
 	local searchers_n = 0
 	for i, o in u.crew do
@@ -1031,16 +1075,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					if (fighting ~= true and since >= ENGAGE_AGAIN_S) or stalled or since >= RETARGET_S then
 						sc.tasked[o] = C.time.now
 						call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-						local tactical = u.role == "swat" or u.role == "noose"
-						-- Far from the target after dismounting: advance while aiming
-						-- until in effective range. Tactical pairs bound in turn.
-						local advance = best_d > 28.0 and fighting ~= true
-							and (not tactical or (i % 2 == 1))
-						if advance then
-							call("TASK::TASK_GO_TO_ENTITY_WHILE_AIMING_AT_ENTITY", "h,h,h,f32,f32,i32,i32,u32->", o, best, best, 2.2, 2.0, 0, 0, 0)
-						else
-							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
-						end
+						-- Native combat task handles cover, firing and closing in;
+						-- the old aiming-walk task often advanced without shooting.
+						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
 					end
 				end
 			end

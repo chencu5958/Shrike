@@ -238,16 +238,15 @@ local function send(svc: Service): boolean
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0,
 		requested = requested, fallbacks = fallbacks, kind = kind,
 		patient = if svc.key == "ems" then COUNT.patient else nil,
+		-- Tier 1's second patrol car follows a few seconds later so the two cars
+		-- do not spawn on top of each other and race for the same lane.
+		delay_backup = if svc.key == "police" then C.time.now + 3.5 else nil,
 		call_at = if px ~= nil and py ~= nil and pz ~= nil then { px, py, pz } else nil }
 	if svc.key == "ems" then COUNT.patient = nil end -- one call's
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
 	log(string.format("sending %s: %s (%s area)", svc.key, who, kind))
-	if svc.key == "police" then
-		-- Tier 1: two patrol cars (four officers) answer a police call together.
-		lua_send_extra("backup")
-	end
 	return true
 end
 
@@ -361,8 +360,18 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 				if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
 					and (pass == 1 or turned ~= true)
 					and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
-					u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
-					return true
+					local clear = true
+					for _, v in units do
+						if v ~= u and v.phase ~= "gone" and v.x ~= 0 and v.y ~= 0
+							and dist(nx, ny, v.x, v.y) < 25.0 then
+							clear = false
+							break
+						end
+					end
+					if clear then
+						u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
+						return true
+					end
 				end
 			end
 		end
