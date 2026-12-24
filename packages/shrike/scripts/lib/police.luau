@@ -937,7 +937,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		-- unit is called only while fewer than the tier's officers/cars are up.
 		if not player_only then
 			local wanted_heavy = (heat >= HEAT_SWAT or down >= 2 or #list >= 5)
-			local heavy_role = if (#list >= 5 or arms >= 3.5) then "noose" else "swat"
+			-- Enemy count >= 5 calls SWAT, not NOOSE; NOOSE is for very heavy
+			-- firepower or a really large group so it does not jump straight there.
+			local heavy_role = if (arms >= 4.0 or #list >= 8) then "noose" else "swat"
 			if ground < 2 and alive_cops < 4
 				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
 				sc.backup_at = C.time.now

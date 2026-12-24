@@ -104,6 +104,14 @@ local EMS_STAGE_TIMEOUT = 120.0
 
 -- True when someone hostile is still shooting or fighting near the scene.
 local function shots_near(x: number, y: number, z: number, exclude: string): boolean
+	-- A live Shrike police incident already tracks its threats: if any scene
+	-- still has a fight, rescue crews wait, even when the shooters are a bit
+	-- farther than the local scan radius.
+	for _, v in units do
+		if v.svc.key == "police" and v.scene ~= nil and not v.scene.ended then
+			if v.scene.had_threat == true or next(v.scene.threats) ~= nil then return true end
+		end
+	end
 	for p in people_near(x, y, z, EMS_SAFE_R, exclude) do
 		if alive(p) then
 			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
