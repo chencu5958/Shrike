@@ -193,6 +193,28 @@ ambulance, Auto fire dept, Wanted penalty and Tank support.
   dispatch internals. The tank is off by default and controlled by the Tank
   support setting.
 
+## Voice lines
+
+The operator's clips (`answer`, `police`, `fire`, `ems`, `tow`, `busy` and
+`bye` in `packages/shrike/assets/`) are made by
+[`tools/make_voice.py`](tools/make_voice.py):
+
+1. [edge-tts](https://github.com/rany2/edge-tts) speaks each line with
+   Microsoft Edge's *Ava* neural voice (`en-US-AvaMultilingualNeural`, rate
+   `+10%`, pitch `-2Hz`).
+2. FFmpeg narrows the speech to a phone/radio band (320-3200 Hz), compresses
+   it, and puts a 1000 Hz Quindar beep at the start.
+3. Each clip is written as 48 kHz mono Opus at 32 kbit/s.
+
+The voice, rate, pitch and every line's words are constants at the top of the
+script. To regenerate the clips:
+
+    pip install edge-tts imageio-ffmpeg
+    python tools/make_voice.py
+
+FFmpeg comes from `PATH`, or from `imageio-ffmpeg` when it isn't installed. The
+ring, pick-up and hang-up sounds are not speech and are left as they are.
+
 ## In `vise.log`
 
 Lines start with `shrike: `: each call, the unit that was sent and where it
@@ -206,8 +228,10 @@ Shrike is based on [Help Me!](https://github.com/keiranross/HelpMe) by
 keiranross (GPL-3.0), with dispatch, response, escalation and call-screen
 changes by the Shrike fork.
 
-The operator's voice is [Piper](https://github.com/rhasspy/piper)'s *kristin*
-voice, trained on public-domain recordings from [LibriVox](https://librivox.org).
+The operator's voice is Microsoft Edge's *Ava* neural voice
+(`en-US-AvaMultilingualNeural`) through
+[edge-tts](https://github.com/rany2/edge-tts). See
+[Voice lines](#voice-lines) for how the clips are made and regenerated.
 
 ## License
 

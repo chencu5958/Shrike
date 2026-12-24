@@ -2,7 +2,8 @@
 local C = { warned = {}, time = { now = 0 }, ped_type = nil }
 local units: { [string]: any } = {}
 
--- tools/make_voice.py makes them).
+-- The operator's voice and phone sounds are assets/*.opus
+-- (tools/make_voice.py makes them).
 --
 -- Change a setting and save the file: VISE reloads the script at once.
 
