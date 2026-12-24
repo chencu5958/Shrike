@@ -139,6 +139,7 @@ local DRIVE_V = 30.0
 local STOP_V = 3.0 -- the car has slowed to this before the crew get out
 local STUCK_S = 6.0 -- moved less than STUCK_M in this long: the driver is sent on again
 local STUCK_M = 3.0
+local WALK_M = 160.0 -- a blocked crew gets out and walks the rest up to this far; past it the car cannot help
 local TOW_V = 16.0 -- the tow truck drives as traffic does
 -- near_max: the longest list the game's near-point lookup gave this session
 -- (logged when a unit finds nothing); older: units from earlier calls.
@@ -364,6 +365,7 @@ C.DRIVE_V = DRIVE_V
 C.STOP_V = STOP_V
 C.STUCK_S = STUCK_S
 C.STUCK_M = STUCK_M
+C.WALK_M = WALK_M
 C.TOW_V = TOW_V
 C.WANDER_FLAGS = WANDER_FLAGS
 C.AGAIN_S = AGAIN_S

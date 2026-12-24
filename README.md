@@ -32,10 +32,18 @@ deal with whatever is going on around you. When there's nothing left to do,
 they leave.
 
 A **Shrike** app on the same phone opens the response panel: a **Status** page
-(active units, heat, threats, and a paged list of every unit out) and a
-**Settings** page (the toggles below, saved with `vise.storage`, plus **Reset
-to defaults**). Use Left/Right (D-pad) to switch pages, Up/Down to change pages
-or select a row, Enter/A to toggle, R/B to close.
+(active units, heat, threats, a paged list of every unit out, and a dispatch
+card) and a **Settings** page (the toggles below, saved with `vise.storage`,
+plus **Reset to defaults**). Use Left/Right (D-pad) to switch pages, Up/Down to
+change pages or select a row, Enter/A to toggle or dispatch, R/B to close.
+
+Both the panel and the 911 call screen use `packages/shrike/assets/bg-shrike.jpg`
+(or `bg-shrike.png`) as their background. Replace that file to change it: either
+format works, the name must stay `bg-shrike`, and VISE loads pictures up to
+2048 px a side. The picture is drawn edge to edge, so make it portrait like the
+phone screen (the shipped file is 768 x 1344; 1080 x 1920 also works) -
+a landscape picture gets stretched. Without the file the plain dark panel is
+used.
 
 A **Tow Truck** contact in Contacts sends a tow truck for your car, or for
 the nearest wreck.
@@ -82,15 +90,25 @@ first one finishes its job.
 
 ### Waypoint distraction
 
-Set a waypoint on the map, open the **Shrike** app, stay on the **STATUS** page
-and press **Enter / A**. A police response is dispatched to the waypoint instead
-of you. Its spawn, drive, scan, building search and retreat check are all
+**Enter / A** on the **STATUS** page sends police to you. While a map waypoint
+is set, pressing it first opens a target picker: **Your location** (selected by
+default) or **Map waypoint**, shown with its distance and direction from you
+(e.g. `240 m NE`). Picking the waypoint anchors a police response there instead
+of on you. Its spawn, drive, scan, building search and retreat check are all
 anchored to the waypoint, so walking away does not pull the officers off it.
 They scan 45 m around the waypoint and go straight into combat (no hands-up
 warning) with anyone there who is armed, in a gang/security relationship group,
 hostile to you, or already shooting or fighting, then escalate through the
-normal backup / SWAT / NOOSE chain. If no map waypoint is active, the phone
-plays the busy tone and nothing is sent. Switching between a normal call and a
+normal backup / SWAT / NOOSE chain. Status rows mark waypoint units with `[WP]`
+and show where a unit is going (`to you` / `to waypoint`), and the dispatch card
+says why a press was refused (for example how many seconds remain on the
+60-second rule). A waypoint with no road within reach (farther than a crew will
+walk from a road, or farther than a unit can spawn from) is shown as
+`(no road within reach)` and refused with `Not sent: no road within reach of
+the waypoint.` instead of being dispatched. If the car gets blocked on the way,
+the crew gets out and walks the rest when the waypoint is within 160 m; farther
+than that the unit is stood down with a `vise.log` line rather than driving at
+the waypoint until the 3-minute timeout. Switching between a normal call and a
 waypoint distraction is allowed immediately; repeating the same kind is still
 limited by the 60-second rule.
 

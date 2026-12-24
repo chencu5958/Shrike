@@ -107,6 +107,10 @@ local settings_open = false
 local settings_sel = 1
 local panel_page = 1 -- 1 = status, 2 = settings
 local unit_page = 1
+local dispatch_prompt = false -- target picker open (only shown when a waypoint is set)
+local dispatch_sel = 1 -- 1 = you, 2 = map waypoint
+local dispatch_note: string? = nil -- result of the last dispatch press on STATUS
+local dispatch_note_ok: boolean? = nil -- true sent, false refused, nil neutral
 local SETTINGS_ROWS = {
 	{ key = "kneel", label = "Medic kneel", detail = "Medics kneel by patients they treat" },
 	{ key = "hose", label = "Fire hose", detail = "Firefighters walk to fires and hose them" },
@@ -187,11 +191,84 @@ local function choose(key: string)
 	set_state("sent")
 end
 
+-- The map waypoint as a short label for the panel: distance and compass
+-- direction from the player ("240 m NE"), plus whether a car can get near it
+-- (a waypoint with no road within reach is refused when picked), or nil when
+-- there is no waypoint.
+local function waypoint_info(): { label: string, reachable: boolean }?
+	local wx, wy, wz = M.waypoint()
+	if wx == nil or wy == nil or wz == nil then return nil end
+	local ped = me()
+	if ped == nil then return nil end
+	local px, py = position(ped)
+	if px == nil or py == nil then return nil end
+	local dx, dy = wx - px, wy - py
+	local COMPASS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+	local i = (math.floor((math.atan2(dx, dy) * 180 / math.pi + 22.5) / 45) % 8) + 1
+	local reachable = M.waypoint_reachable(wx, wy, wz)
+	return { label = string.format("%d m %s", math.floor(dist(px, py, wx, wy) + 0.5), COMPASS[i]), reachable = reachable }
+end
+
+-- Sound and panel note for a refused dispatch press.
+local function dispatch_refused(why: string?, wait: number?, to_waypoint: boolean)
+	play("busy")
+	dispatch_note_ok = false
+	if why == "no_waypoint" then
+		dispatch_note = "Not sent: no map waypoint set."
+	elseif why == "no_road" then
+		dispatch_note = "Not sent: no road within reach of the waypoint."
+	elseif why == "busy" and type(wait) == "number" then
+		dispatch_note = string.format("Not sent: police already on the way%s (%d s).",
+			if to_waypoint then " to the waypoint" else "", math.ceil(wait))
+	else
+		dispatch_note = "Not sent: police are unavailable."
+	end
+end
+
+-- Send police to the player (the default target).
+local function dispatch_to_player()
+	local ok, why, wait = M.call_police()
+	if ok then
+		play("police")
+		dispatch_note, dispatch_note_ok = "Police are on the way to you.", true
+	else
+		dispatch_refused(why, wait, false)
+	end
+end
+
+-- Send police to the map waypoint, only after the player picked it.
+local function dispatch_to_waypoint()
+	local wp = waypoint_info()
+	local ok, why, wait = M.send_distraction()
+	if ok then
+		play("police")
+		dispatch_note = string.format("Police are on the way to the waypoint (%s).",
+			if wp ~= nil then wp.label else "map waypoint")
+		dispatch_note_ok = true
+	else
+		dispatch_refused(why, wait, true)
+	end
+end
+
 local function call_tick()
 	if call_state == "idle" then
 		if settings_open then
 			for _, h in BLOCK do
 				call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+			end
+			if dispatch_prompt then
+				if pressed("UP", "DPAD_UP") then
+					dispatch_sel = 1
+				elseif pressed("DOWN", "DPAD_DOWN") then
+					dispatch_sel = 2
+				elseif select_pressed() then
+					dispatch_prompt = false
+					if dispatch_sel == 2 then dispatch_to_waypoint() else dispatch_to_player() end
+				elseif back_pressed() then
+					dispatch_prompt = false
+					dispatch_note, dispatch_note_ok = "Dispatch cancelled.", nil
+				end
+				return
 			end
 			if pressed("LEFT", "DPAD_LEFT") then
 				panel_page = if panel_page <= 1 then 2 else 1
@@ -201,12 +278,14 @@ local function call_tick()
 				if pressed("UP", "DPAD_UP") and unit_page > 1 then unit_page -= 1
 				elseif pressed("DOWN", "DPAD_DOWN") then unit_page += 1
 				elseif select_pressed() then
-					-- Send a fresh police response to the player's map waypoint
-					-- (distraction); they anchor there and fight aggressively.
-					if M.send_distraction() then
-						play("police")
+					-- Police to the player by default; a map waypoint is only
+					-- a target when picked in the prompt, never a silent redirect.
+					dispatch_note = nil
+					if waypoint_info() ~= nil then
+						dispatch_prompt = true
+						dispatch_sel = 1
 					else
-						play("busy")
+						dispatch_to_player()
 					end
 				end
 			else
@@ -230,6 +309,8 @@ local function call_tick()
 			end
 			if back_pressed() then
 				settings_open = false
+				dispatch_prompt = false
+				dispatch_note = nil
 			end
 		end
 		return
@@ -341,7 +422,7 @@ local function app_tick()
 		tile_next_try = C.time.now + 5
 		local icon: any = nil
 		if type(g.picture_load) == "function" then
-			local key = g.picture_load("@/assets/icon-shirke.png", "shrike_icon")
+			local key = g.picture_load("@/assets/icon-shrike.png", "shrike_icon")
 			if type(key) == "string" or type(key) == "number" then icon = key end
 		end
 		local id, err = p.app_add("shrike", "911", icon)
@@ -363,7 +444,7 @@ local function app_tick()
 		settings_tile_next_try = C.time.now + 5
 		local icon: any = nil
 		if type(g.picture_load) == "function" then
-			local key = g.picture_load("@/assets/icon-shirke.png", "shrike_icon")
+			local key = g.picture_load("@/assets/icon-shrike.png", "shrike_icon")
 			if type(key) == "string" or type(key) == "number" then icon = key end
 		end
 		local id, err = p.app_add("shrike_panel", "Shrike", icon)
@@ -382,6 +463,8 @@ local function app_tick()
 		settings_sel = 1
 		panel_page = 1
 		unit_page = 1
+		dispatch_prompt = false
+		dispatch_note = nil
 	end
 end
 
@@ -429,6 +512,53 @@ local render_default: number? = nil
 
 local function rgb(r: number, g: number, b: number, a: number): { number }
 	return { math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5), a }
+end
+
+-- The phone display's backdrop: a custom picture in the package, assets/
+-- bg-shrike.jpg or bg-shrike.png (VISE's picture_load takes JPG/PNG up to
+-- 2048 px a side), fills the screen under a dark scrim so the panel text keeps
+-- its contrast; without it the plain dark fill is used. The picture is drawn
+-- edge to edge (no aspect query is available for it), so author it in the
+-- phone's portrait shape - like the shipped 768x1344 file. The lighter strip
+-- on top covers only the clock and 5G row.
+local bg_pic: any = nil
+local bg_attempts = 0
+local bg_next_try = 0.0
+local bg_failed = false
+
+local function panel_background(): any
+	if bg_pic ~= nil then return bg_pic end
+	if bg_failed or C.time.now < bg_next_try then return nil end
+	bg_next_try = C.time.now + 5.0
+	bg_attempts += 1
+	local g = vise.gameui
+	if type(g) == "table" and type(g.picture_load) == "function" then
+		for _, ext in { "jpg", "png" } do
+			local name = "shrike_bg_" .. ext
+			local ok, key = pcall(g.picture_load, "@/assets/bg-shrike." .. ext, name)
+			if ok and type(key) == "string" then
+				bg_pic = { key = key, name = name }
+				log("panel background loaded: assets/bg-shrike." .. ext)
+				return bg_pic
+			end
+		end
+	end
+	if bg_attempts >= 3 then
+		bg_failed = true
+		log("panel background: assets/bg-shrike.jpg / .png not loaded (missing, or over VISE's 2048 px picture limit), using the plain panel")
+	end
+	return nil
+end
+
+local function draw_phone_base(w: number, h: number)
+	local bg = panel_background()
+	if bg ~= nil then
+		Draw.image(bg, 0, 0, w, h, rgb(1, 1, 1, 1))
+		Draw.rect(0, 0, w, h, rgb(0.05, 0.07, 0.10, 0.72))
+	else
+		Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
+	end
+	Draw.rect(0, 0, w, 76, rgb(0.12, 0.16, 0.22, 0.6))
 end
 
 local function phone_entity(): string?
@@ -495,8 +625,7 @@ end
 local function draw_call_screen(w: number, h: number)
 	local fade = if call_state == "ended" then math.max(0, 1 - (C.time.now - state_at) / 1.2) else 1
 	Draw.set_alpha(fade)
-	Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
-	Draw.rect(0, 0, w, h * 0.42, rgb(0.12, 0.16, 0.22, 0.6))
+	draw_phone_base(w, h)
 	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
 	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
 	local secs = math.max(0, math.floor(C.time.now - answered_at))
@@ -554,15 +683,14 @@ end
 
 local function draw_settings_screen(w: number, h: number)
 	Draw.set_alpha(1)
-	Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
-	Draw.rect(0, 0, w, h * 0.30, rgb(0.12, 0.16, 0.22, 0.7))
+	draw_phone_base(w, h)
 	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
 	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
 	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	Draw.round_rect(w * 0.12, 138, w * 0.38, 44, 12, if panel_page == 1 then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.10))
-	Draw.round_rect(w * 0.50, 138, w * 0.38, 44, 12, if panel_page == 2 then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.10))
-	Draw.text("STATUS", w * 0.31, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.12, 0.12, 0.14, 1) else rgb(1, 1, 1, 0.85), align = "center" })
-	Draw.text("SETTINGS", w * 0.69, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.12, 0.12, 0.14, 1) else rgb(1, 1, 1, 0.85), align = "center" })
+	Draw.round_rect(w * 0.12, 138, w * 0.36, 44, 12, if panel_page == 1 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+	Draw.round_rect(w * 0.52, 138, w * 0.36, 44, 12, if panel_page == 2 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+	Draw.text("STATUS", w * 0.30, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
+	Draw.text("SETTINGS", w * 0.70, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
 	if panel_page == 1 then
 		local active_u, heat, threats = 0, 0.0, 0
 		local lines: { string } = {}
@@ -578,8 +706,10 @@ local function draw_settings_screen(w: number, h: number)
 				local who = u.who or u.role or u.svc.key
 				who = string.gsub(who, "^Vice City ", "")
 				who = string.gsub(who, "^the ", "")
-				local s = string.format("[%s] %s - %s", u.phase or "?", who, u.doing or "")
-				if #s > 44 then s = string.sub(s, 1, 43) .. "." end
+				who = string.gsub(who, "%s+%b()$", "")
+				local tag = if u.distraction then "[WP] " else ""
+				local s = string.format("[%s] %s%s - %s", u.phase or "?", tag, who, u.doing or "")
+				if #s > 50 then s = string.sub(s, 1, 49) .. "." end
 				table.insert(lines, s)
 			end
 		end
@@ -602,35 +732,78 @@ local function draw_settings_screen(w: number, h: number)
 			Draw.text(string.format("Page %d / %d", unit_page, pages), w * 0.5, 676,
 				{ size = 24, color = rgb(0.70, 0.75, 0.82, 1), align = "center" })
 		end
-		Draw.text("Enter/A: send police to map waypoint", w * 0.5, h - 126,
-			{ size = 20, color = rgb(0.62, 0.65, 0.72, 0.9), align = "center" })
+		-- Dispatch: the player is the default target; a map waypoint is an
+		-- explicit second choice, shown with its distance and direction.
+		local wp = waypoint_info()
+		Draw.round_rect(w * 0.06, 712, w * 0.88, 100, 18, rgb(1, 1, 1, 0.07))
+		Draw.text("DISPATCH", w * 0.10, 722, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
+		Draw.text(if wp ~= nil then "Enter/A: choose target (you / waypoint)" else "Enter/A: send police to you",
+			w * 0.10, 752, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
+		Draw.text(if wp ~= nil then "Map waypoint: " .. wp.label .. (if wp.reachable then "" else "  (no road within reach)") else "No map waypoint set",
+			w * 0.10, 785, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
+		if dispatch_note ~= nil then
+			local col = if dispatch_note_ok == true then rgb(0.45, 0.88, 0.55, 0.98)
+				elseif dispatch_note_ok == false then rgb(0.98, 0.55, 0.5, 0.98) else rgb(0.75, 0.78, 0.85, 0.95)
+			Draw.text(dispatch_note :: string, w * 0.5, 826, { size = 20, color = col, align = "center", wrap = w * 0.86 })
+		end
 	else
 		-- Compact 10-row layout: short labels plus the selected row's detail keep
-		-- the whole screen inside the game's per-frame sprite budget.
-		local y = 184
+		-- the whole screen inside the game's per-frame sprite budget. Selection is
+		-- a soft blue tint with a slim accent bar, not a bright white slab.
+		local y = 204
 		for i, row in SETTINGS_ROWS do
 			local sel = i == settings_sel
 			local on = (OPT :: any)[row.key] == true
-			Draw.round_rect(w * 0.07, y, w * 0.86, 58, 12, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
-			local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
-			Draw.text(row.label, w * 0.11, y + 14, { size = 22, color = col })
-			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 14,
-				{ size = 21, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
-			y += 62
+			Draw.round_rect(w * 0.07, y, w * 0.86, 58, 14, if sel then rgb(0.32, 0.50, 0.72, 0.50) else rgb(1, 1, 1, 0.055))
+			if sel then
+				Draw.rect(w * 0.07 + 8, y + 12, 5, 34, rgb(0.55, 0.80, 1.0, 1))
+			end
+			Draw.text(row.label, w * 0.11, y + 15, { size = 22, face = if sel then "bold" else nil,
+				color = if sel then rgb(1, 1, 1, 1) else rgb(0.90, 0.93, 0.97, 0.88) })
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 15,
+				{ size = 21, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
+					else (if sel then rgb(1.0, 0.58, 0.56, 1) else rgb(0.92, 0.48, 0.48, 0.95)), align = "right" })
+			y += 64
 		end
 		local detail = "Restore every saved setting to default"
 		local sel_row = SETTINGS_ROWS[settings_sel]
 		if sel_row ~= nil then detail = sel_row.detail end
-		Draw.text(detail, w * 0.5, y + 4, { size = 18, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
+		Draw.text(detail, w * 0.5, 852, { size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center" })
 		local sel = settings_sel == SETTINGS_RESET
-		Draw.round_rect(w * 0.07, y + 36, w * 0.86, 52, 12, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
-		Draw.text("Reset to defaults", w * 0.5, y + 50, { size = 23, face = "bold",
-			color = if sel then rgb(0.12, 0.12, 0.14, 1) else rgb(0.98, 0.72, 0.72, 1), align = "center" })
+		Draw.round_rect(w * 0.07, 892, w * 0.86, 54, 14, if sel then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
+		if sel then
+			Draw.rect(w * 0.07 + 8, 892 + 11, 5, 32, rgb(1.0, 0.62, 0.60, 1))
+		end
+		Draw.text("Reset to defaults", w * 0.5, 906, { size = 23, face = "bold",
+			color = if sel then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
 	end
 	local pad = vise.input.pad_connected()
 	local keys = if panel_page == 1 then (if pad then "DPAD Page   B Close" else "Arrows Page  L/R Tab  R Close")
 		else (if pad then "DPAD Select  A Toggle  B Close" else "Enter Toggle  L/R Tab  R Close")
 	Draw.text(keys, w * 0.5, h - 64, { size = 22, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
+	if dispatch_prompt then
+		local wp = waypoint_info()
+		Draw.rect(0, 0, w, h, rgb(0.02, 0.03, 0.05, 0.72))
+		Draw.round_rect(w * 0.08, 310, w * 0.84, 470, 24, rgb(0.13, 0.16, 0.21, 1))
+		Draw.text("Send police to", w * 0.5, 338, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		local rows = {
+			{ label = "Your location", sub = "They come to you and follow you." },
+			{ label = "Map waypoint", sub = if wp == nil then "No waypoint set" elseif wp.reachable then wp.label .. " from you - search and fight there" else "No road within reach - police cannot drive there" },
+		}
+		local y = 404
+		for i, row in rows do
+			local sel = i == dispatch_sel
+			Draw.round_rect(w * 0.12, y, w * 0.76, 96, 16, if sel then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+			if sel then
+				Draw.rect(w * 0.12 + 10, y + 22, 6, 52, rgb(0.55, 0.80, 1.0, 1))
+			end
+			Draw.text(row.label, w * 0.17, y + 16, { size = 27, face = "bold", color = rgb(1, 1, 1, if sel then 1 else 0.92) })
+			Draw.text(row.sub, w * 0.17, y + 54, { size = 18, color = if sel then rgb(0.82, 0.90, 0.98, 0.98) else rgb(0.72, 0.76, 0.84, 0.95) })
+			y += 110
+		end
+		Draw.text(if pad then "DPAD Choose   A Confirm   B Cancel" else "Up/Down Choose   Enter Confirm   R Cancel",
+			w * 0.5, 664, { size = 22, color = rgb(0.72, 0.76, 0.84, 0.95), align = "center" })
+	end
 end
 
 local function call_draw(dt: number)
@@ -669,6 +842,8 @@ end
 
 local function cleanup()
 	settings_open = false
+	dispatch_prompt = false
+	dispatch_note = nil
 	local g = vise.gameui
 	if contact_id ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
 		pcall(g.phone_contact_remove, contact_id)

@@ -53,6 +53,7 @@ local DRIVE_V = C.DRIVE_V
 local STOP_V = C.STOP_V
 local STUCK_S = C.STUCK_S
 local STUCK_M = C.STUCK_M
+local WALK_M = C.WALK_M
 local TOW_V = C.TOW_V
 local WANDER_FLAGS = C.WANDER_FLAGS
 local AGAIN_S = C.AGAIN_S
@@ -364,8 +365,8 @@ local function unit_poll(u: Unit, ped: string)
 				u.phase, u.polls, u.since = "out", 0, C.time.now
 				M.scene_start(u, ped, ax, ay, az)
 				P.heli_task(u, ax, ay, az + 28.0, 30.0)
-				u.doing = "heading to you"
-				log(string.format("air unit: crew %d of %d, airborne and heading to you", n, #u.crew_models))
+				u.doing = if u.distraction then "heading to waypoint" else "heading to you"
+				log(string.format("air unit: crew %d of %d, airborne and %s", n, #u.crew_models, u.doing))
 			else
 				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
@@ -373,6 +374,7 @@ local function unit_poll(u: Unit, ped: string)
 				if svc.key ~= "tow" then M.lights(car :: string, true, true) end
 				M.drive_to(u, ax, ay, az)
 				u.phase, u.polls = "drive", 0
+				u.doing = if u.distraction then "to waypoint" elseif u.site ~= nil then "to the scene" else "to you"
 				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
 			end
 		elseif u.polls > 20 then
@@ -494,9 +496,16 @@ local function unit_poll(u: Unit, ped: string)
 					u.stuck_n = (u.stuck_n or 0) + 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local bail_n = if quick then 1 else 3
-					if u.stuck_n >= bail_n and flat <= 160.0 and u.role ~= "tank" and u.role ~= "air" then
-						M.bail_out(u, ped, ax, ay, az, flat, "blocked")
-						return
+					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
+						if flat <= WALK_M then
+							M.bail_out(u, ped, ax, ay, az, flat, "blocked")
+							return
+						elseif u.distraction == true then
+							-- A fixed waypoint cannot move: sending the car on again
+							-- would only race the engine for another 3 minutes.
+							M.finish(u, string.format("the waypoint is out of reach (car stuck %.0f m away)", flat))
+							return
+						end
 					end
 					log(string.format("%s unit (%s): the car is stuck %.0f m from the scene, sent on again", svc.key, u.who or "", flat))
 					M.drive_to(u, ax, ay, az)
@@ -528,7 +537,10 @@ local function unit_poll(u: Unit, ped: string)
 			end
 		end
 		local cx, cy = position(u.car :: string)
-		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > AWAY_M
+		-- A distraction crew that got out up to WALK_M from the waypoint must
+		-- not count as having left it the moment the car stops there.
+		local away_m = if u.distraction then WALK_M + 10.0 else AWAY_M
+		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > away_m
 		local sc = u.scene
 		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
 		local done = not busy and C.time.now - sc.quiet_since >= quiet_for

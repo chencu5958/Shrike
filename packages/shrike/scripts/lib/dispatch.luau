@@ -35,6 +35,7 @@ local SPAWN_M = C.SPAWN_M
 local MIN_SPAWN_M = C.MIN_SPAWN_M
 local SPAWN_RINGS = C.SPAWN_RINGS
 local SNAP_M = C.SNAP_M
+local WALK_M = C.WALK_M
 local ARRIVE_M = C.ARRIVE_M
 local STAY_S = C.STAY_S
 local AWAY_M = C.AWAY_M
@@ -190,7 +191,7 @@ end
 
 local lua_send_extra: (string, any, any, boolean) -> ()
 
-local function send(svc: Service, target: { number }?, opts: any): boolean
+local function send(svc: Service, target: { number }?, opts: any): (boolean, string?, number?)
 	local cur = units[svc.key]
 	local distraction_req = opts ~= nil and opts.distraction == true
 	if cur ~= nil and cur.phase ~= "gone" then
@@ -198,7 +199,9 @@ local function send(svc: Service, target: { number }?, opts: any): boolean
 		-- at once; only repeating the same kind within AGAIN_S is busy.
 		local same_mode = (cur.distraction == true) == distraction_req
 		if same_mode and C.time.now - cur.sent_at < AGAIN_S then
-			return false
+			local wait = AGAIN_S - (C.time.now - cur.sent_at)
+			log(string.format("%s: already called, %.0f s left", svc.key, wait))
+			return false, "busy", wait
 		end
 		-- A second call: the first unit carries on under another key, a new one comes.
 		-- The earlier unit doesn't radio for backup on its own: only the one you called does.
@@ -346,7 +349,10 @@ end
 
 local function send_key(key: string, target: any?): boolean
 	for _, svc in SERVICES do
-		if svc.key == key then return send(svc, target) end
+		if svc.key == key then
+			local ok = send(svc, target)
+			return ok
+		end
 	end
 	return false
 end
@@ -361,21 +367,42 @@ local function waypoint(): (number?, number?, number?)
 	return x, y, z
 end
 
+-- Whether a car can get near a point: a road node within the distance a crew
+-- will still walk (WALK_M), and within the spawn search reach for the area
+-- kind (a unit needs a road to start on there too). Returns that check and
+-- the point's distance to its nearest road.
+local function waypoint_reachable(wx: number, wy: number, wz: number): (boolean, number)
+	local nx, ny = road(wx, wy, wz, wx, wy)
+	if nx == nil or ny == nil then return false, math.huge end
+	local d = dist(wx, wy, nx, ny)
+	local kind = place_kind(wx, wy, wz)
+	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
+	return d <= math.min(WALK_M, spawn + SNAP_M), d
+end
+
 -- Waypoint distraction: send police to the player's map waypoint instead of
 -- the player. These units take the site as a fixed anchor and aggressively
 -- engage armed/gang peds around it (P.police_poll), so the player can draw
--- guards away or start a fight elsewhere.
-local function send_distraction(): boolean
+-- guards away or start a fight elsewhere. Only called once the player has
+-- picked the waypoint as the target; never falls back to a stale waypoint.
+-- A waypoint with no road within reach is refused before any unit is sent.
+local function send_distraction(): (boolean, string?, number?)
 	local wx, wy, wz = waypoint()
 	if wx == nil then
 		log("distraction cancelled: no active map waypoint")
-		return false
+		return false, "no_waypoint"
 	end
-	local ok = send(SERVICES[1], { wx, wy, wz }, { distraction = true })
+	local reachable, road_d = waypoint_reachable(wx, wy, wz)
+	if not reachable then
+		local nearest = if road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", road_d)
+		log("distraction cancelled: no road within reach of the waypoint (" .. nearest .. ")")
+		return false, "no_road", road_d
+	end
+	local ok, why, wait = send(SERVICES[1], { wx, wy, wz }, { distraction = true })
 	if ok then
 		log(string.format("distraction: police dispatched to the map waypoint (%.0f, %.0f)", wx, wy))
 	end
-	return ok
+	return ok, why, wait
 end
 
 -- A start point on a road SPAWN_M[kind] from you (further in the country),
@@ -543,7 +570,8 @@ M.send_extra = send_extra
 M.send_key = send_key
 M.send_distraction = send_distraction
 M.waypoint = waypoint
-M.call_police = function(): boolean return send(SERVICES[1]) end
+M.waypoint_reachable = waypoint_reachable
+M.call_police = function(): (boolean, string?, number?) return send(SERVICES[1]) end
 M.show_crew = show_crew
 M.free_script_entity = free_script_entity
 M.spawn_point = spawn_point
