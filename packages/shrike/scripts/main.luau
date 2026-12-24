@@ -144,7 +144,6 @@ local function unit_poll(u: Unit, ped: string)
 			if u.polls > 40 then M.finish(u, "the models did not load") end
 			return
 		end
-		-- (The helicopter is made on a road like every other unit, then takes off.)
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
 		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
 		if u.refused ~= nil and u.polls - u.refused < 4 then return end
@@ -152,8 +151,12 @@ local function unit_poll(u: Unit, ped: string)
 			if u.polls > 20 then M.finish(u, "no road found near you") end
 			return
 		end
-		u.before = near(VEHICLES, u.x, u.y, u.z, FIND_M)
-		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, u.z, u.heading)
+		-- Air support is made in the air above that road, not on it: no ground
+		-- collision on spawn and no teleport through roofs on the way.
+		local sz = if u.role == "air" then u.z + 65.0 else u.z
+		u.spawn_z = sz
+		u.before = near(VEHICLES, u.x, u.y, sz, FIND_M)
+		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, sz, u.heading)
 		if ok and r == 1 then
 			u.phase, u.polls, u.refused = "car", 0, nil
 			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, px, py)))
@@ -167,7 +170,8 @@ local function unit_poll(u: Unit, ped: string)
 		end
 	elseif u.phase == "car" then
 		local want = string.upper(u.car_model)
-		for car, model in near(VEHICLES, u.x, u.y, u.z, FIND_M) do
+		local sz = u.spawn_z or u.z
+		for car, model in near(VEHICLES, u.x, u.y, sz, FIND_M) do
 			if model == want and u.before[car] == nil then
 				u.car = car
 				if u.preset ~= nil then
@@ -176,13 +180,17 @@ local function unit_poll(u: Unit, ped: string)
 				if u.look ~= nil then
 					D.start_look(car, u.look :: { number }) -- the area's livery, after the preset
 				end
+				if u.role == "air" then
+					-- Hold it at altitude until the pilot is in, so it cannot fall.
+					call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", car, true)
+				end
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car, true, true, false)
 				local kind = C.ped_type
-				u.before = if kind ~= nil then near(kind, u.x, u.y, u.z, FIND_M) else {}
+				u.before = if kind ~= nil then near(kind, u.x, u.y, sz, FIND_M) else {}
 				local rx, ry = -math.sin(u.heading), math.cos(u.heading) -- the car's way (as road() turns it)
 				for i, m in u.crew_models do
 					local off = 3.0 + (i - 1) * 1.5
-					call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, u.z, u.heading)
+					call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, sz, u.heading)
 				end
 				u.phase, u.polls = "crew", 0
 				return
@@ -194,7 +202,8 @@ local function unit_poll(u: Unit, ped: string)
 		if not valid(car) then M.finish(u, "the car is gone"); return end
 		local kind = C.ped_type
 		if kind == nil then M.finish(u, "no list of people"); return end
-		for p, model in near(kind, u.x, u.y, u.z, FIND_M) do
+		local sz = u.spawn_z or u.z
+		for p, model in near(kind, u.x, u.y, sz, FIND_M) do
 			if u.before[p] == nil and table.find(u.crew, p) == nil then
 				for i, m in u.crew_models do
 					if u.crew[i] == nil and string.upper(m) == model and u.crew[i] == nil then
@@ -218,15 +227,14 @@ local function unit_poll(u: Unit, ped: string)
 		if n == #u.crew_models or (u.polls > 20 and u.crew[1] ~= nil) then
 			local driver = u.crew[1]
 			if u.role == "air" then
+				call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", car :: string, false)
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
 				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
-				-- TASK_HELI_MISSION won't lift off from the road; put the crewed
-				-- helicopter a little way up, then task it to fly to you.
-				call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car,
-					u.x, u.y, u.z + 22.0, false, false, false, 0.0)
-				u.phase, u.polls = "drive", 0
+				u.phase, u.polls, u.since = "out", 0, C.time.now
+				M.scene_start(u, ped, px, py, pz)
 				P.heli_task(u, px, py, pz + 28.0, 30.0)
-				log(string.format("air unit: crew %d of %d, taking off", n, #u.crew_models))
+				u.doing = "heading to you"
+				log(string.format("air unit: crew %d of %d, airborne and heading to you", n, #u.crew_models))
 			else
 				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
@@ -242,36 +250,6 @@ local function unit_poll(u: Unit, ped: string)
 	elseif u.phase == "drive" then
 		if svc.key == "tow" then
 			T.tow_poll(u, ped, px, py, pz)
-			return
-		end
-		if u.role == "air" then
-			local car = u.car
-			if not valid(car) or not valid(u.crew[1]) then M.finish(u, "lost on the way"); return end
-			local cx, cy = position(car :: string)
-			if cx == nil or cy == nil then return end
-			if dist(cx, cy, px, py) <= 35.0 then
-				log(string.format("air unit: over you after %d s", math.floor(C.time.now - u.since)))
-				u.phase, u.polls, u.since = "out", 0, C.time.now
-				M.scene_start(u, ped, px, py, pz)
-				return
-			end
-			if u.polls % 8 == 0 then
-				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
-				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
-				P.heli_task(u, px, py, pz + 28.0, 30.0)
-			end
-			if u.polls % 40 == 0 then
-				log(string.format("air unit: %.0f m from you, waiting to get overhead", dist(cx, cy, px, py)))
-			end
-			-- The follow mission circles at ~80 m instead of closing in; after a few
-			-- seconds bring it over you so the door gunners can work.
-			if u.polls >= 24 and not u.air_moved then
-				u.air_moved = true
-				call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car :: string,
-					px, py, pz + 28.0, false, false, false, 0.0)
-				log("air unit: coming in overhead")
-			end
-			if u.polls > 360 then M.finish(u, "did not reach you in 3 minutes") end
 			return
 		end
 		local car = u.car
@@ -430,6 +408,7 @@ vise.on_tick(function(dt: number)
 			end
 			for _, key in drop do units[key] = nil end
 			for _, u in active do unit_poll(u, ped) end
+			M.native_tick()
 			D.fit_looks()
 			if not U.is_calling() then
 				local bx, by, bz = position(ped)
@@ -437,7 +416,7 @@ vise.on_tick(function(dt: number)
 			end
 			-- While a 911 police response is active, the player is not the suspect:
 			-- police ignore them and no wanted level builds from this fight.
-			local any_police = false
+			local any_police = M.native_active()
 			for _, u in active do
 				if u.svc.key == "police" then any_police = true end
 			end
@@ -448,7 +427,7 @@ vise.on_tick(function(dt: number)
 					wanted_base = if type(w) == "number" then w else 0
 				end
 				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
-				call("PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL", "h,b->", ped, true)
+				call("LAW::_SET_WANTED_SUPPRESSED", "b->", true)
 				local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 				if type(w) == "number" and w > wanted_base then
 					call("PLAYER::CLEAR_PLAYER_WANTED_LEVEL", "h->", ped)
@@ -457,7 +436,7 @@ vise.on_tick(function(dt: number)
 			elseif police_lock then
 				police_lock = false
 				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
-				call("PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL", "h,b->", ped, false)
+				call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 			end
 		end
 		U.update_game_time()
@@ -533,6 +512,9 @@ vise.on_unload(function()
 	for _, u in units do
 		if u ~= tu and u.phase ~= "gone" then M.finish(u, "the script stopped") end
 	end
+	local ped = me()
+	if ped ~= nil then call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false) end
+	call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 	U.cleanup()
 end)
 

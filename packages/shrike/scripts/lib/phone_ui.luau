@@ -105,13 +105,17 @@ local MENU = { "police", "fire", "ems", "hangup" }
 -- The self-drawn Shrike panel: live response status + live settings toggles.
 local settings_open = false
 local settings_sel = 1
+local panel_page = 1 -- 1 = status, 2 = settings
+local unit_page = 1
 local SETTINGS_ROWS = {
 	{ key = "kneel", label = "Medics kneel", detail = "Kneel while treating patients" },
 	{ key = "hose", label = "Firefighter hoses", detail = "Walk to fires and hose them down" },
 	{ key = "cannon", label = "Engine water cannon", detail = "Driver uses the truck's water cannon" },
 	{ key = "tow", label = "Tow Truck contact", detail = "Show the Tow Truck phone contact" },
 	{ key = "tow_fixed", label = "Fixed tow fallback", detail = "Carry the car if the hook refuses" },
+	{ key = "native", label = "Native LAW backup", detail = "Game dispatch first, Lua units fallback" },
 }
+local SETTINGS_RESET = #SETTINGS_ROWS + 1
 
 -- The call screen sits in VISE's calibrated phone screen rectangle
 -- (vise.gameui.phone.screen_rect), a stable screen-space box: no 3D phone
@@ -185,17 +189,33 @@ local function call_tick()
 			for _, h in BLOCK do
 				call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
 			end
-			if pressed("UP", "DPAD_UP") then
-				settings_sel = if settings_sel <= 1 then #SETTINGS_ROWS else settings_sel - 1
-			elseif pressed("DOWN", "DPAD_DOWN") then
-				settings_sel = if settings_sel >= #SETTINGS_ROWS then 1 else settings_sel + 1
-			elseif select_pressed() then
-				local row = SETTINGS_ROWS[settings_sel]
-				if row ~= nil then
-					(OPT :: any)[row.key] = not (OPT :: any)[row.key]
-					log(string.format("setting %s = %s", row.key, tostring((OPT :: any)[row.key])))
+			if pressed("LEFT", "DPAD_LEFT") then
+				panel_page = if panel_page <= 1 then 2 else 1
+			elseif pressed("RIGHT", "DPAD_RIGHT") then
+				panel_page = if panel_page >= 2 then 1 else 2
+			elseif panel_page == 1 then
+				if pressed("UP", "DPAD_UP") and unit_page > 1 then unit_page -= 1
+				elseif pressed("DOWN", "DPAD_DOWN") then unit_page += 1 end
+			else
+				if pressed("UP", "DPAD_UP") then
+					settings_sel = if settings_sel <= 1 then SETTINGS_RESET else settings_sel - 1
+				elseif pressed("DOWN", "DPAD_DOWN") then
+					settings_sel = if settings_sel >= SETTINGS_RESET then 1 else settings_sel + 1
+				elseif select_pressed() then
+					if settings_sel == SETTINGS_RESET then
+						C.reset_settings()
+						log("settings reset to defaults")
+					else
+						local row = SETTINGS_ROWS[settings_sel]
+						if row ~= nil then
+							(OPT :: any)[row.key] = not (OPT :: any)[row.key]
+							C.save_setting(row.key, (OPT :: any)[row.key])
+							log(string.format("setting %s = %s (saved)", row.key, tostring((OPT :: any)[row.key])))
+						end
+					end
 				end
-			elseif back_pressed() then
+			end
+			if back_pressed() then
 				settings_open = false
 			end
 		end
@@ -308,7 +328,7 @@ local function app_tick()
 		tile_next_try = C.time.now + 5
 		local icon: any = nil
 		if type(g.picture_load) == "function" then
-			local key = g.picture_load("@/assets/icon911.png", "shrike_icon")
+			local key = g.picture_load("@/assets/icon-shirke.png", "shrike_icon")
 			if type(key) == "string" or type(key) == "number" then icon = key end
 		end
 		local id, err = p.app_add("shrike", "911", icon)
@@ -330,7 +350,7 @@ local function app_tick()
 		settings_tile_next_try = C.time.now + 5
 		local icon: any = nil
 		if type(g.picture_load) == "function" then
-			local key = g.picture_load("@/assets/icon911.png", "shrike_icon")
+			local key = g.picture_load("@/assets/icon-shirke.png", "shrike_icon")
 			if type(key) == "string" or type(key) == "number" then icon = key end
 		end
 		local id, err = p.app_add("shrike_panel", "Shrike", icon)
@@ -347,12 +367,21 @@ local function app_tick()
 	if type(shit) == "number" and shit > 0 and call_state == "idle" then
 		settings_open = not settings_open
 		settings_sel = 1
+		panel_page = 1
+		unit_page = 1
 	end
 end
 
 -- The "Tow Truck" contact (both ways of calling 911 have Contacts).
 local function tow_contact_tick()
-	if not OPT.tow then return end
+	if not OPT.tow then
+		local g = vise.gameui
+		if TOWK.contact ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
+			pcall(g.phone_contact_remove, TOWK.contact)
+			TOWK.contact = nil
+		end
+		return
+	end
 	local g = vise.gameui
 	if type(g) ~= "table" or type(g.phone_contact_add) ~= "function" or type(g.phone_contact_poll) ~= "function" then return end
 	if TOWK.contact == nil then
@@ -513,63 +542,82 @@ end
 local function draw_settings_screen(w: number, h: number)
 	Draw.set_alpha(1)
 	Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
-	Draw.rect(0, 0, w, h * 0.34, rgb(0.12, 0.16, 0.22, 0.7))
+	Draw.rect(0, 0, w, h * 0.30, rgb(0.12, 0.16, 0.22, 0.7))
 	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
 	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
-	Draw.text("SHRIKE", w * 0.5, 82, { size = 44, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	Draw.text("Dispatch panel", w * 0.5, 134, { size = 25, color = rgb(0.65, 0.72, 0.82, 1), align = "center" })
-	-- Live response status.
-	local active_u, heat, threats = 0, 0.0, 0
-	local lines: { string } = {}
-	for _, u in units do
-		if u.phase ~= "gone" and u.phase ~= "leave" then
-			active_u += 1
-			if u.svc.key == "police" and u.role == nil and u.scene ~= nil then
-				heat = math.max(heat, u.scene.heat or 0.0)
-				for p, at in u.scene.threats do
-					if alive(p) and C.time.now - at <= 20.0 then threats += 1 end
+	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+	Draw.round_rect(w * 0.12, 138, w * 0.38, 44, 12, if panel_page == 1 then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.10))
+	Draw.round_rect(w * 0.50, 138, w * 0.38, 44, 12, if panel_page == 2 then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.10))
+	Draw.text("STATUS", w * 0.31, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.12, 0.12, 0.14, 1) else rgb(1, 1, 1, 0.85), align = "center" })
+	Draw.text("SETTINGS", w * 0.69, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.12, 0.12, 0.14, 1) else rgb(1, 1, 1, 0.85), align = "center" })
+	if panel_page == 1 then
+		local active_u, heat, threats = 0, 0.0, 0
+		local lines: { string } = {}
+		for _, u in units do
+			if u.phase ~= "gone" and u.phase ~= "leave" then
+				active_u += 1
+				if u.svc.key == "police" and u.role == nil and u.scene ~= nil then
+					heat = math.max(heat, u.scene.heat or 0.0)
+					for p, at in u.scene.threats do
+						if alive(p) and C.time.now - at <= 20.0 then threats += 1 end
+					end
 				end
-			end
-			if #lines < 4 then
-				local s = string.format("%s  %s  %s", u.svc.key, u.who or "", u.doing or u.phase or "")
-				if #s > 46 then s = string.sub(s, 1, 45) .. "." end
+				local who = u.who or u.role or u.svc.key
+				who = string.gsub(who, "^Vice City ", "")
+				who = string.gsub(who, "^the ", "")
+				local s = string.format("[%s] %s - %s", u.phase or "?", who, u.doing or "")
+				if #s > 44 then s = string.sub(s, 1, 43) .. "." end
 				table.insert(lines, s)
 			end
 		end
-	end
-	Draw.round_rect(w * 0.06, 182, w * 0.88, 174, 18, rgb(1, 1, 1, 0.07))
-	Draw.text("ACTIVE RESPONSE", w * 0.10, 198, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
-	Draw.text(string.format("Units %d   Heat %.0f   Threats %d", active_u, heat, threats), w * 0.10, 230,
-		{ size = 28, face = "bold", color = rgb(1, 1, 1, 0.95) })
-	local sy = 274
-	if #lines == 0 then
-		Draw.text("No units out. Call 911 from the 911 app.", w * 0.10, sy, { size = 22, color = rgb(0.65, 0.68, 0.75, 0.9) })
-	else
-		for _, line in lines do
-			Draw.text(line, w * 0.10, sy, { size = 21, color = rgb(0.85, 0.88, 0.92, 0.9) })
-			sy += 28
+		Draw.round_rect(w * 0.06, 202, w * 0.88, 132, 18, rgb(1, 1, 1, 0.07))
+		Draw.text("ACTIVE RESPONSE", w * 0.10, 216, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
+		Draw.text(string.format("Units %d / %d   Heat %.0f   Threats %d", active_u, #lines, heat, threats), w * 0.10, 250,
+			{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95) })
+		local PER = 5
+		local pages = math.max(1, math.ceil(#lines / PER))
+		unit_page = math.clamp(unit_page, 1, pages)
+		local first = (unit_page - 1) * PER + 1
+		local y = 356
+		if #lines == 0 then
+			Draw.text("No units out. Call 911 from the 911 app.", w * 0.10, y, { size = 24, color = rgb(0.65, 0.68, 0.75, 0.9) })
+		else
+			for i = first, math.min(first + PER - 1, #lines) do
+				Draw.text(lines[i], w * 0.07, y, { size = 20, color = rgb(0.88, 0.91, 0.95, 0.95) })
+				y += 54
+			end
+			Draw.text(string.format("Page %d / %d", unit_page, pages), w * 0.5, 676,
+				{ size = 24, color = rgb(0.70, 0.75, 0.82, 1), align = "center" })
 		end
+		Draw.text("UP/DOWN pages   LEFT/RIGHT tab", w * 0.5, h - 126,
+			{ size = 20, color = rgb(0.62, 0.65, 0.72, 0.9), align = "center" })
+	else
+		local y = 204
+		for i, row in SETTINGS_ROWS do
+			local sel = i == settings_sel
+			local on = (OPT :: any)[row.key] == true
+			Draw.round_rect(w * 0.07, y, w * 0.86, 84, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
+			local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
+			Draw.text(row.label, w * 0.11, y + 26, { size = 26, color = col })
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 26,
+				{ size = 25, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
+			y += 92
+		end
+		-- Show only the selected row's description: the game allows a limited
+		-- number of sprites per frame and every letter is one sprite.
+		local detail = "Restore every saved setting to default"
+		local sel_row = SETTINGS_ROWS[settings_sel]
+		if sel_row ~= nil then detail = sel_row.detail end
+		Draw.text(detail, w * 0.5, y + 6, { size = 20, color = rgb(0.70, 0.74, 0.82, 0.95), align = "center" })
+		local sel = settings_sel == SETTINGS_RESET
+		Draw.round_rect(w * 0.07, y + 48, w * 0.86, 64, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(0.75, 0.25, 0.25, 0.35))
+		Draw.text("Reset to defaults", w * 0.5, y + 66, { size = 25, face = "bold",
+			color = if sel then rgb(0.12, 0.12, 0.14, 1) else rgb(0.98, 0.72, 0.72, 1), align = "center" })
 	end
-	Draw.text("SETTINGS (this session)", w * 0.08, 386, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
-	local y = 422
-	for i, row in SETTINGS_ROWS do
-		local sel = i == settings_sel
-		local on = (OPT :: any)[row.key] == true
-		Draw.round_rect(w * 0.07, y, w * 0.86, 96, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
-		local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
-		Draw.text(row.label, w * 0.11, y + 18, { size = 27, color = col })
-		Draw.text(row.detail, w * 0.11, y + 56, { size = 19, color = if sel then rgb(0.25, 0.27, 0.30, 1) else rgb(0.65, 0.68, 0.75, 0.9) })
-		Draw.text(if on then "ON" else "OFF", w * 0.89, y + 30,
-			{ size = 26, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
-		y += 108
-	end
-	Draw.text("Switches apply now; edit SETTINGS in core.luau to persist them.", w * 0.5, h - 150,
-		{ size = 19, color = rgb(0.62, 0.65, 0.72, 0.85), align = "center", wrap = w * 0.84 })
 	local pad = vise.input.pad_connected()
-	local keys = if pad then "A Toggle   B Close" else "Enter Toggle   R Close"
-	Draw.round_rect(w * 0.5 - 70, h - 116, 140, 56, 20, rgb(0.22, 0.30, 0.42, 1))
-	Draw.text("Close", w * 0.5, h - 104, { size = 25, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	Draw.text(keys, w * 0.5, h - 44, { size = 23, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
+	local keys = if panel_page == 1 then (if pad then "DPAD Page   B Close" else "Arrows Page  L/R Tab  R Close")
+		else (if pad then "DPAD Select  A Toggle  B Close" else "Enter Toggle  L/R Tab  R Close")
+	Draw.text(keys, w * 0.5, h - 64, { size = 22, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
 end
 
 local function call_draw(dt: number)

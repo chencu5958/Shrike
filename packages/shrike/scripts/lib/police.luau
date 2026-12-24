@@ -112,42 +112,192 @@ local function push_lead(x: number, y: number, z: number, kind: string, who: str
 	if #shared_leads > 12 then table.remove(shared_leads, 1) end
 end
 
--- With no one to fight: officers walk between spots around you, or around
--- where the threats were last seen, looking for them.
-local function search_poll(u: Unit, px: number, py: number, pz: number)
-	local sc = u.scene
-	for _, o in u.crew do
-		if alive(o) then
-			local ox, oy = position(o :: string)
-			if ox ~= nil and oy ~= nil then
-				local s = sc.spot[o]
-				if s == nil or C.time.now - s.at >= SEARCH_TASK_S or dist(ox, oy, s.x, s.y) <= 2.5 then
-					local ax, ay, az = px, py, pz
-					local best, best_d, best_lead = nil, math.huge, nil
-					for _, a in sc.anchors do
-						local d = dist(ox, oy, a[1], a[2])
-						if d < best_d then best, best_d = a, d end
+-- Is a point or ped inside a building/interior? Used to send searches through
+-- the doors and up the stairs instead of around the outside wall.
+local function interior_id_at(x: number, y: number, z: number): number
+	local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
+	if ok and type(id) == "number" and id > 0 then return id end
+	return 0
+end
+
+local function inside_point(x: number, y: number, z: number): boolean
+	if interior_id_at(x, y, z) > 0 then return true end
+	local ok, outside = call("INTERIOR::IS_COLLISION_MARKED_OUTSIDE", "v3->b", x, y, z)
+	return ok and outside == false
+end
+
+local function inside_entity(e: string?): boolean
+	if not valid(e) then return false end
+	local x, y, z = position(e :: string)
+	if x == nil or y == nil or z == nil then return false end
+	return inside_point(x, y, z)
+end
+
+-- Enterable buildings around a point: probe rings at street level for interior
+-- ids and keep the nearest probe of each interior (the entrance side). Cached
+-- per 8 m cell and rate-limited, because every probe is a native call.
+local interior_cache: { [string]: any } = {}
+local last_interior_scan = -99.0
+
+local function nearby_interiors(ax: number, ay: number, az: number): { any }
+	local key = string.format("%d:%d:%d", math.floor(ax / 8.0), math.floor(ay / 8.0), math.floor(az / 4.0))
+	local hit = interior_cache[key]
+	if hit ~= nil and C.time.now - hit.at <= 20.0 then return hit.spots end
+	if C.time.now - last_interior_scan < 1.5 then
+		if hit ~= nil then return hit.spots end
+		return {}
+	end
+	last_interior_scan = C.time.now
+	local by_id: { [number]: any } = {}
+	for _, r in { 8.0, 16.0, 24.0 } do
+		for i = 0, 7 do
+			local a = i * math.pi / 4
+			local tx, ty = ax + math.cos(a) * r, ay + math.sin(a) * r
+			local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", tx, ty, az + 1.0)
+			if ok and type(id) == "number" and id > 0 then
+				local okr, ready = call("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
+				if okr and ready == true then
+					local prev = by_id[id]
+					local d = dist(tx, ty, ax, ay)
+					if prev == nil or d < prev.d then
+						by_id[id] = { x = tx, y = ty, z = az + 0.5, id = id, d = d }
 					end
-					-- Leads from other units (officer down, suspect last seen) win if nearer.
-					for _, l in shared_leads do
-						if C.time.now - l.at <= 120.0 and dist(l.x, l.y, px, py) <= 140.0 then
-							local d = dist(ox, oy, l.x, l.y)
-							if d < best_d then best, best_d, best_lead = { l.x, l.y, l.z }, d, l end
+				end
+			end
+		end
+	end
+	local spots: { any } = {}
+	for _, s in by_id do table.insert(spots, s) end
+	table.sort(spots, function(a: any, b: any): boolean return a.d < b.d end)
+	if #interior_cache > 32 then table.clear(interior_cache) end
+	interior_cache[key] = { at = C.time.now, spots = spots }
+	return spots
+end
+
+-- With no one to fight: officers fan out in different directions around the
+-- anchors (you, where threats were last seen, shared leads) instead of all
+-- picking the same corner. If the spot is inside a building they go through
+-- the door to the exact 3D point and search room by room at that floor level.
+local function search_poll(u: Unit, px: number, py: number, pz: number, only: { [string]: boolean }?)
+	local sc = u.scene
+	local now = C.time.now
+	for k in sc.spot do
+		if not alive(k) then sc.spot[k] = nil end
+	end
+	local living: { string } = {}
+	for _, o in u.crew do
+		if alive(o) then table.insert(living, o :: string) end
+	end
+	-- Number all searching officers so their directions are spread over the
+	-- whole circle, across units too.
+	local total, base = 0, 0
+	for _, v in units do
+		if v.svc.key == "police" and v.phase == "out" and v.scene ~= nil and v.role ~= "tank" and v.role ~= "air" then
+			for _, o in v.crew do
+				if alive(o) then
+					total += 1
+					if v ~= u then base += 1 end
+				end
+			end
+		end
+	end
+	local spin = (now * 0.35) % (math.pi * 2)
+	for i, o in living do
+		if only ~= nil and not only[o] then continue end
+		local ox, oy = position(o)
+		if ox ~= nil and oy ~= nil then
+			local s = sc.spot[o]
+			if s == nil or now - s.at >= SEARCH_TASK_S or dist(ox, oy, s.x, s.y) <= 2.0 then
+				-- Candidate anchors: where threats were lost, shared leads, else you.
+				local cands: { any } = {}
+				for _, a in sc.anchors do
+					table.insert(cands, { x = a[1], y = a[2], z = a[3] })
+				end
+				for _, l in shared_leads do
+					if now - l.at <= 120.0 and dist(l.x, l.y, px, py) <= 140.0 then
+						table.insert(cands, { x = l.x, y = l.y, z = l.z, ped = l.ped })
+					end
+				end
+				local ax, ay, az, lead_ped = px, py, pz, nil
+				if #cands > 0 then
+					table.sort(cands, function(a: any, b: any): boolean
+						return dist(ox, oy, a.x, a.y) < dist(ox, oy, b.x, b.y)
+					end)
+					local pick = cands[((base + i - 1) % #cands) + 1]
+					ax, ay, az, lead_ped = pick.x, pick.y, pick.z, pick.ped
+				end
+				local gidx = base + i
+				local n = math.max(total, 1)
+				local inside = inside_point(ax, ay, az)
+				-- Already in a building while the anchor is outside: keep
+				-- searching this building around where the officer is now,
+				-- instead of turning round and walking back to the street.
+				if inside_entity(o) and not inside then
+					ax, ay, az = ox, oy, oz
+					inside = true
+				end
+				-- A lead with an entity (suspect, body) still around: walk to the
+				-- entity so the game's navigation takes doors and stairs.
+				if lead_ped ~= nil and valid(lead_ped) then
+					local tx, ty, tz = position(lead_ped)
+					sc.spot[o] = { x = tx or ax, y = ty or ay, at = now }
+					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, lead_ped, 15000, 2.0, 2.0)
+				elseif inside then
+					if u.role == nil and not sc.inside_logged then
+						sc.inside_logged = true
+						log("police unit: searching inside a building")
+					end
+					-- First walk to the exact spot inside (same floor Z), then
+					-- move between rooms around it instead of standing outside.
+					if dist(ox, oy, ax, ay) > 5.0 then
+						sc.spot[o] = { x = ax, y = ay, at = now }
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, ax, ay, az, 1.8, EMPTY_HANDLE, false, 0, -1.0)
+					else
+						local ang = (gidx - 1) * (math.pi * 2 / n) + spin
+						local r = 1.5 + math.random() * 4.5
+						local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
+						sc.spot[o] = { x = tx, y = ty, at = now }
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, az, 1.6, EMPTY_HANDLE, false, 0, -1.0)
+					end
+				else
+					-- Outside: every other officer goes to check an enterable
+					-- building nearby (interior probes), the rest fan out in
+					-- different directions on the street.
+					local door = nil
+					local doors = nearby_interiors(ax, ay, az)
+					if #doors > 0 and gidx % 2 == 1 then
+						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
+						for k = 0, #doors - 1 do
+							local d = doors[(start - 1 + k) % #doors + 1]
+							local taken = false
+							for other, os in sc.spot do
+								if other ~= o and os ~= nil and dist(os.x, os.y, d.x, d.y) < 8.0 then taken = true; break end
+							end
+							if not taken then door = d; break end
 						end
 					end
-					if best ~= nil then ax, ay, az = best[1], best[2], best[3] end
-					-- If the lead still has an entity (corpse, suspect), walk to it so
-					-- the game's navigation can take the right doors and stairs.
-					local target = best_lead and best_lead.ped
-					if target ~= nil and valid(target) then
-						sc.spot[o] = { x = ax, y = ay, at = C.time.now }
-						call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, target, 15000, 2.0, 2.0)
+					if door ~= nil then
+						if u.role == nil and not sc.building_logged then
+							sc.building_logged = true
+							log("police unit: checking an enterable building nearby")
+						end
+						sc.spot[o] = { x = door.x, y = door.y, at = now }
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					else
-						local ang = math.random() * math.pi * 2
-						local r = 4.0 + math.random() * SEARCH_M
-						local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
-						sc.spot[o] = { x = tx, y = ty, at = C.time.now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
+						local chosen_x, chosen_y = nil, nil
+						for try = 0, 3 do
+							local ang = (gidx - 1) * (math.pi * 2 / n) + spin + try * 1.1 + math.random() * 0.4
+							local r = 6.0 + math.random() * (SEARCH_M - 6.0)
+							local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
+							local taken = false
+							for other, os in sc.spot do
+								if other ~= o and os ~= nil and dist(os.x, os.y, tx, ty) < 8.0 then taken = true; break end
+							end
+							chosen_x, chosen_y = tx, ty
+							if not taken then break end
+						end
+						sc.spot[o] = { x = chosen_x :: number, y = chosen_y :: number, at = now }
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, chosen_x :: number, chosen_y :: number, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				end
 			end
@@ -254,7 +404,7 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	if best ~= nil then
 		sc.acted, sc.quiet_since = true, C.time.now
-		u.doing = "air support firing"
+		u.doing = "firing from the air"
 		if u.polls % 4 == 0 then
 			for i = 2, #u.crew do
 				local g = u.crew[i]
@@ -470,15 +620,19 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				sc.suspect_at = C.time.now
 				log(string.format("police unit: %d armed suspect(s) near the caller, moving in", #suspects))
 			end
-			for _, o in u.crew do
+			for ci, o in u.crew do
 				if alive(o) then
 					local ox, oy = position(o :: string)
 					local best, best_d = nil, math.huge
-					for _, p in suspects do
-						local x, y = position(p)
-						if ox ~= nil and oy ~= nil and x ~= nil and y ~= nil then
-							local d = dist(ox, oy, x, y)
-							if d < best_d then best, best_d = p, d end
+					if #suspects > 1 then
+						best = suspects[((ci - 1) % #suspects) + 1]
+					else
+						for _, p in suspects do
+							local x, y = position(p)
+							if ox ~= nil and oy ~= nil and x ~= nil and y ~= nil then
+								local d = dist(ox, oy, x, y)
+								if d < best_d then best, best_d = p, d end
+							end
 						end
 					end
 					if best ~= nil then
@@ -614,27 +768,36 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
 		sc.heat = math.min(HEAT_ALL, (sc.heat or 0.0) + gain * dt)
 		local heat = sc.heat :: number
+		-- The suspect closest to you is the target handed to the game's LAW dispatch.
+		local tgt, tgt_d = nil, math.huge
+		for _, p in list do
+			local x, y = position(p)
+			if x ~= nil and y ~= nil then
+				local d = dist(x, y, px, py)
+				if d < tgt_d then tgt, tgt_d = p, d end
+			end
+		end
 		if heat >= HEAT_BACKUP and (sc.backup_at == nil
 			or (C.time.now - sc.backup_at >= BACKUP_EVERY_S and sc.backups < BACKUPS_MAX)) then
 			sc.backups += 1
 			sc.backup_at = C.time.now
 			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d hurt, %d down): backup %d requested",
 				heat, #list, arms, hurt, down, sc.backups))
-			M.send_extra("backup")
+			M.send_extra("backup", tgt)
 		elseif sc.backup_at ~= nil and sc.swat_at == nil and heat >= HEAT_SWAT then
 			sc.swat_at = C.time.now
 			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): SWAT requested", heat, #list, arms, down))
-			M.send_extra("swat")
+			M.send_extra("swat", tgt)
 		elseif sc.swat_at ~= nil and sc.noose_at == nil and heat >= HEAT_NOOSE then
 			sc.noose_at = C.time.now
 			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): NOOSE heavy unit requested", heat, #list, arms, down))
-			M.send_extra("noose")
+			M.send_extra("noose", tgt)
 		elseif sc.noose_at ~= nil and sc.air_at == nil and heat >= HEAT_ALL
 			and (#list >= 3 or arms >= 3.5 or down >= 2) then
 			sc.air_at, sc.tank_at = C.time.now, C.time.now
 			log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank and air support requested", heat, #list, arms, down))
-			M.send_extra("tank")
-			M.send_extra("air")
+			M.send_extra("tank", tgt)
+			M.send_extra("air", tgt)
 		end
 		if sc.swat_at ~= nil and C.time.now - sc.swat_at < 6 then
 			u.doing = "SWAT called"
@@ -642,38 +805,80 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			u.doing = "backup called"
 		end
 	end
+	-- While the fight goes on, spare officers keep searching buildings around
+	-- the caller for more suspects instead of all standing around the shooter.
+	sc.searcher = sc.searcher or {}
+	local ncrew = #u.crew
+	local need = math.min(ncrew, #list)
+	local spare = math.min(math.floor(ncrew / 2), math.max(0, ncrew - math.max(need, 1)))
+	local engage_slots = ncrew - spare
+	local searchers: { [string]: boolean } = {}
+	local searchers_n = 0
 	for i, o in u.crew do
 		if alive(o) then
-			local ox, oy = position(o :: string)
-			local best, best_d = nil, math.huge
-			local cands: { { p: string, d: number } } = {}
+			local ok = o :: string
+			local in_fight = false
 			for _, p in list do
-				local x, y = position(p)
-				if ox ~= nil and oy ~= nil and x ~= nil and y ~= nil then
-					local d = dist(ox, oy, x, y)
-					table.insert(cands, { p = p, d = d })
-					if d < best_d then best, best_d = p, d end
+				local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", ok, p)
+				if c == true then in_fight = true; break end
+			end
+			if i > engage_slots and not in_fight then
+				searchers[ok] = true
+				searchers_n += 1
+				if not sc.searcher[ok] then
+					sc.searcher[ok] = true
+					sc.spot[ok] = nil -- turn from the fight to a search spot right away
 				end
-			end
-			-- Spread officers across different threats instead of all piling on one.
-			if #cands > 1 then
-				table.sort(cands, function(a: any, b: any): boolean return a.d < b.d end)
-				best = cands[((i - 1) % #cands) + 1].p
-			end
-			if best ~= nil then
-				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
-				if shooting == true then sc.shot_at[o] = C.time.now end
-				local _, fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", o, best)
-				local since = C.time.now - (sc.tasked[o] or -99)
-				-- Again when: not fighting the nearest, stood without firing (froze), or now and then.
-				local stalled = since >= STALL_S and C.time.now - (sc.shot_at[o] or -99) >= STALL_S
-				if (fighting ~= true and since >= ENGAGE_AGAIN_S) or stalled or since >= RETARGET_S then
-					sc.tasked[o] = C.time.now
-					call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-					call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
+			else
+				if sc.searcher[ok] then
+					sc.searcher[ok] = nil
+					sc.spot[ok] = nil
+				end
+				local ox, oy = position(ok)
+				local best, best_d = nil, math.huge
+				local cands: { { p: string, d: number } } = {}
+				for _, p in list do
+					local x, y = position(p)
+					if ox ~= nil and oy ~= nil and x ~= nil and y ~= nil then
+						local d = dist(ox, oy, x, y)
+						table.insert(cands, { p = p, d = d })
+						if d < best_d then best, best_d = p, d end
+					end
+				end
+				-- Spread officers across different threats instead of all piling on one.
+				if #cands > 1 then
+					table.sort(cands, function(a: any, b: any): boolean return a.d < b.d end)
+					best = cands[((i - 1) % #cands) + 1].p
+				end
+				if best ~= nil then
+					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
+					if shooting == true then sc.shot_at[o] = C.time.now end
+					local _, fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", o, best)
+					local since = C.time.now - (sc.tasked[o] or -99)
+					-- Again when: not fighting the nearest, stood without firing (froze), or now and then.
+					local stalled = since >= STALL_S and C.time.now - (sc.shot_at[o] or -99) >= STALL_S
+					if (fighting ~= true and since >= ENGAGE_AGAIN_S) or stalled or since >= RETARGET_S then
+						sc.tasked[o] = C.time.now
+						call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
+						local tactical = u.role == "swat" or u.role == "noose"
+						-- Bounding overwatch: half the tactical team advances while aiming, the other half covers.
+						if tactical and best_d > 26.0 and (i % 2 == 1) and fighting ~= true then
+							call("TASK::TASK_GO_TO_ENTITY_WHILE_AIMING_AT_ENTITY", "h,h,h,f32,f32,i32,i32,u32->", o, best, best, 2.2, 2.0, 0, 0, 0)
+						else
+							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
+						end
+					end
 				end
 			end
 		end
+	end
+	if searchers_n > 0 then
+		if u.role == nil and not sc.split_logged then
+			sc.split_logged = true
+			log("police unit: some officers search while the others keep fighting")
+		end
+		search_poll(u, px, py, pz, searchers)
+		u.doing = if #list == 1 then "engaging + searching" else string.format("engaging %d + searching", #list)
 	end
 	return true
 end

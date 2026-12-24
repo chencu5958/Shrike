@@ -30,6 +30,12 @@ A unit drives to you with its lights and siren on, its crew gets out, and they
 deal with whatever is going on around you. When there's nothing left to do,
 they leave.
 
+A **Shrike** app on the same phone opens the response panel: a **Status** page
+(active units, heat, threats, and a paged list of every unit out) and a
+**Settings** page (the toggles below, saved with `vise.storage`, plus **Reset
+to defaults**). Use Left/Right (D-pad) to switch pages, Up/Down to change pages
+or select a row, Enter/A to toggle, R/B to close.
+
 A **Tow Truck** contact in Contacts sends a tow truck for your car, or for
 the nearest wreck.
 
@@ -112,8 +118,10 @@ won't take the car at all, it goes straight on behind the truck.
 
 ## Settings
 
-The settings are at the top of `packages/shrike/scripts/lib/core.luau`. Change
-one and save the file: VISE reloads the package at once.
+The defaults are at the top of `packages/shrike/scripts/lib/core.luau`. Change
+a value there and save the file: VISE reloads the package at once. The
+**Shrike** app's Settings page toggles the same options at runtime and saves
+them (`vise.storage`); a saved value wins over the file default until reset.
 
 - `medics_kneel`: medics kneel by the people they treat.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down
@@ -125,6 +133,22 @@ one and save the file: VISE reloads the package at once.
 - `tow_fixed_fallback`: the car is carried fixed behind the truck for the
   drive, and when the hook won't take it (`false`: the hook only; if it won't
   take the car, the truck leaves without it).
+- `native_dispatch`: heavy backup (backup, SWAT, NOOSE, air) asks the game's
+  own LAW dispatch (`LAW::_REQUEST_POLICE_SPAWN_AT_COORDS`) first and falls
+  back to the Lua units when it refuses or sends nothing. The tank has no
+  dispatch type and always uses the Lua unit.
+
+## Notes and limits
+
+- Jamming traffic: the game's `VEHICLE::DELETE_VEHICLE` crashes on ambient
+  world vehicles (documented by VISE), so Shrike does not delete jammed cars.
+  A unit that cannot move gets out and walks the rest of the way instead.
+- SWAT/NOOSE advance by bounds (half the team moves while aiming, the other
+  half engages); there are no standard CQB nodes to script from.
+- Tank and helicopter are script-driven with the game's own `TASK_*` natives;
+  they cannot be enrolled in the LAW AI without a C++ hook into the game's
+  dispatch internals. No VISE API exposes that enrollment, so the Lua logic is
+  the fallback and remains the default for the tank.
 
 ## In `vise.log`
 

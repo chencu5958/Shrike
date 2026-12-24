@@ -23,6 +23,10 @@ local SETTINGS = {
 	-- behind it (looks like a tow, without the hook's swing). false: it
 	-- leaves without the car.
 	tow_fixed_fallback = true,
+	-- Let the game's LAW dispatch spawn backup, SWAT, NOOSE and air support
+	-- (LAW::_REQUEST_POLICE_SPAWN_AT_COORDS) when it accepts the request; the
+	-- Lua units are the fallback. false: always use the Lua units.
+	native_dispatch = true,
 }
 
 local VERSION = "2.0.0"
@@ -47,7 +51,24 @@ local OPT = {
 	cannon = flag("firetruck_cannon", true),
 	tow = flag("tow_truck", true),
 	tow_fixed = flag("tow_fixed_fallback", true),
+	native = flag("native_dispatch", true),
 }
+
+local DEFAULT_OPT = table.clone(OPT)
+
+-- Saved settings (the Shrike panel writes these): an explicit saved value wins
+-- over SETTINGS on the next load.
+local function save_setting(key: string, value: boolean)
+	if type(vise.storage) == "table" and type(vise.storage.set) == "function" then
+		pcall(vise.storage.set, "setting_" .. key, value)
+	end
+end
+if type(vise.storage) == "table" and type(vise.storage.get) == "function" then
+	for key in pairs(OPT) do
+		local ok, v = pcall(vise.storage.get, "setting_" .. key)
+		if ok and type(v) == "boolean" then (OPT :: any)[key] = v end
+	end
+end
 
 local warned = C.warned
 local function call(name: string, sig: string, ...: any): (boolean, any, any, any)
@@ -285,6 +306,14 @@ end
 C.log = log
 C.VERSION = VERSION
 C.OPT = OPT
+C.save_setting = save_setting
+local function reset_settings()
+	for key, value in DEFAULT_OPT do
+		(OPT :: any)[key] = value
+		save_setting(key, value)
+	end
+end
+C.reset_settings = reset_settings
 C.warned = warned
 C.call = call
 C.valid = valid
