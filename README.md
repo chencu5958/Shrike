@@ -10,7 +10,7 @@
   <img alt="Fork of Help Me!" src="https://img.shields.io/badge/fork%20of-Help%20Me!-555?style=flat-square">
   <img alt="GTA VI 1.0.2.1" src="https://img.shields.io/badge/GTA%20VI-1.0.2.1-E81B2C?style=flat-square">
   <img alt="Built for VISE" src="https://img.shields.io/badge/built%20for-VISE-2160F0?style=flat-square">
-  <img alt="One Luau script" src="https://img.shields.io/badge/Luau-one%20script-2b3240?style=flat-square">
+  <img alt="Luau package" src="https://img.shields.io/badge/Luau-package-2b3240?style=flat-square">
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-2b3240?style=flat-square">
 </p>
 
@@ -33,21 +33,29 @@ they leave.
 A **Tow Truck** contact in Contacts sends a tow truck for your car, or for
 the nearest wreck.
 
-It's a single Luau script for [VISE](https://github.com/letilav0/VISE), with
-the operator's voice and the phone sounds in a folder next to it.
+It's a Luau one-folder package for [VISE](https://github.com/letilav0/VISE): the
+entry script and modules live under `packages/shrike/scripts/`, with the
+operator's voice and phone sounds in `packages/shrike/assets/`.
 
 ## Install
 
 You need GTA VI **1.0.2.1** on PC and
-[VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer.
+[VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer (developed and
+tested against **v0.9.9**). The 911 call screen draws through VISE's bundled
+`ui_kit_draw` library (present since v0.4.0); the phone Contacts integration
+needs v0.9.0.
 
 1. Install VISE into your game folder by following its README.
 2. Download the latest `Shrike-*.zip` from this repository's releases and
-   unzip it into the `scripts` folder VISE loads Luau scripts from, so that
-   `shrike.luau` and the `shrike` folder sit side by side.
-3. Start the game, or carry on playing: VISE loads the script at once.
+   place its `shrike` folder inside VISE's `packages` folder (beside
+   `scripts/`), so that `packages/shrike/vise.mod.json` sits inside the
+   package root.
+3. Start the game. VISE discovers packages at startup; if upgrading from an
+   older flat install, delete the old `scripts/shrike.luau` and
+   `scripts/shrike` folder first.
 
-To take it out again, delete `shrike.luau` and the `shrike` folder.
+To take it out again, delete the `packages/shrike` folder (or move it to
+`packages/.disabled/shrike`).
 
 ## Making a call
 
@@ -104,8 +112,8 @@ won't take the car at all, it goes straight on behind the truck.
 
 ## Settings
 
-The settings are at the top of `shrike.luau`. Change one and save the file:
-VISE reloads the script at once.
+The settings are at the top of `packages/shrike/scripts/lib/core.luau`. Change
+one and save the file: VISE reloads the package at once.
 
 - `medics_kneel`: medics kneel by the people they treat.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down

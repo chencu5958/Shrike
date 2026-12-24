@@ -1,0 +1,633 @@
+local U = {}
+-- Shrike phone UI: the 911 call state, input, 911/Tow contacts and the call screen drawn to the phone display.
+local C = require("@/core")
+local D = require("@/data")
+local M = require("@/dispatch")
+local T = require("@/tow")
+type Service = any
+local log = C.log
+local VERSION = C.VERSION
+local OPT = C.OPT
+local warned = C.warned
+local call = C.call
+local valid = C.valid
+local play = C.play
+local me = C.me
+local position = C.position
+local dist = C.dist
+local near = C.near
+local find_ped_type = C.find_ped_type
+local finite = C.finite
+local road = C.road
+local pair_of = C.pair_of
+local alive = C.alive
+local crew_of_any = C.crew_of_any
+local people_near = C.people_near
+local health = C.health
+local fires_at = C.fires_at
+local weapon_heat = C.weapon_heat
+local WEAPON_HEAT = C.WEAPON_HEAT
+local units = C.units
+local COUNT = C.COUNT
+local time = C.time
+local ped_type = C.ped_type
+local VEHICLES = C.VEHICLES
+local FIND_M = C.FIND_M
+local SPAWN_M = C.SPAWN_M
+local MIN_SPAWN_M = C.MIN_SPAWN_M
+local SPAWN_RINGS = C.SPAWN_RINGS
+local SNAP_M = C.SNAP_M
+local ARRIVE_M = C.ARRIVE_M
+local STAY_S = C.STAY_S
+local AWAY_M = C.AWAY_M
+local KEEP_S = C.KEEP_S
+local DRIVE_FLAGS = C.DRIVE_FLAGS
+local DRIVE_V = C.DRIVE_V
+local STOP_V = C.STOP_V
+local STUCK_S = C.STUCK_S
+local STUCK_M = C.STUCK_M
+local TOW_V = C.TOW_V
+local WANDER_FLAGS = C.WANDER_FLAGS
+local AGAIN_S = C.AGAIN_S
+local THREAT_M = C.THREAT_M
+local THREAT_FAR_M = C.THREAT_FAR_M
+local THREAT_COOL_S = C.THREAT_COOL_S
+local SEARCH_S = C.SEARCH_S
+local SEARCH_M = C.SEARCH_M
+local SEARCH_TASK_S = C.SEARCH_TASK_S
+local BACKUP_EVERY_S = C.BACKUP_EVERY_S
+local BACKUPS_MAX = C.BACKUPS_MAX
+local HEAT_BACKUP = C.HEAT_BACKUP
+local HEAT_SWAT = C.HEAT_SWAT
+local HEAT_NOOSE = C.HEAT_NOOSE
+local HEAT_ALL = C.HEAT_ALL
+local HEAT_COOL = C.HEAT_COOL
+local ENGAGE_AGAIN_S = C.ENGAGE_AGAIN_S
+local RETARGET_S = C.RETARGET_S
+local STALL_S = C.STALL_S
+local DRAW_M = C.DRAW_M
+local DRAW_AGAIN_S = C.DRAW_AGAIN_S
+local JOIN_M = C.JOIN_M
+local JOIN_AGAIN_S = C.JOIN_AGAIN_S
+local OFFICER_FIGHT = C.OFFICER_FIGHT
+local ALWAYS_FLEE = C.ALWAYS_FLEE
+local NEVER_FLEE = C.NEVER_FLEE
+local USE_COVER = C.USE_COVER
+local FIRE_M = C.FIRE_M
+local HURT_SHARE = C.HURT_SHARE
+local CARE_S = C.CARE_S
+local REACH_M = C.REACH_M
+local NOTHING_S = C.NOTHING_S
+local QUIET_AFTER_S = C.QUIET_AFTER_S
+local MAX_SCENE_S = C.MAX_SCENE_S
+local EMPTY_HANDLE = C.EMPTY_HANDLE
+local GUN = C.GUN
+local SERVICES = D.SERVICES
+local TOWK = T.TOWK
+
+----------------------------------------------------------------------------
+-- The call
+----------------------------------------------------------------------------
+
+local contact_id: number? = nil
+local next_try = 0.0
+local call_state = "idle" -- idle | ringing | menu | sent | ended
+local state_at = 0.0
+local selected = 1
+local sent_svc: Service? = nil
+local answered_at = 0.0
+local said_answer = false
+local was_answered = false
+local game_time = ""
+
+local MENU = { "police", "fire", "ems", "hangup" }
+
+-- The self-drawn Shrike panel: live response status + live settings toggles.
+local settings_open = false
+local settings_sel = 1
+local SETTINGS_ROWS = {
+	{ key = "kneel", label = "Medics kneel", detail = "Kneel while treating patients" },
+	{ key = "hose", label = "Firefighter hoses", detail = "Walk to fires and hose them down" },
+	{ key = "cannon", label = "Engine water cannon", detail = "Driver uses the truck's water cannon" },
+	{ key = "tow", label = "Tow Truck contact", detail = "Show the Tow Truck phone contact" },
+	{ key = "tow_fixed", label = "Fixed tow fallback", detail = "Carry the car if the hook refuses" },
+}
+
+-- The call screen sits in VISE's calibrated phone screen rectangle
+-- (vise.gameui.phone.screen_rect), a stable screen-space box: no 3D phone
+-- projection, so it stays put on the glass and does not shimmer.
+
+local function set_state(s: string)
+	call_state, state_at = s, C.time.now
+end
+
+local function service(key: string): Service?
+	for _, s in SERVICES do
+		if s.key == key then return s end
+	end
+	return nil
+end
+
+-- The game actions behind the phone's own navigation (game menu, script pad,
+-- frontend families; VISE's ui_kit_game.luau): off while the call screen is up,
+-- so the Contacts list under it stays still.
+local BLOCK = {
+	0x911CB09E, 0x0DC15ADD, 0x6319DB71, -- up
+	0x4403F97F, 0xB1DA5574, 0x05CA7C52, -- down
+	0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4, -- left
+	0x65F9EC5B, 0x82A9B758, 0xDEB34313, -- right
+	0x43DBF61F, 0x37933367, 0xC7B5340A, -- accept
+	0x308588E6, 0x22A3B800, 0x156F7119, -- back
+}
+
+local function pressed(key: string, pad: string, game_key: string?): boolean
+	return vise.input.just_pressed(key) or vise.input.pad_just_pressed(pad :: any)
+		or (game_key ~= nil and vise.input.just_pressed(game_key))
+end
+
+-- Enter or A (cross on a PlayStation pad) selects; R or B goes back.
+local function select_pressed(): boolean return pressed("ENTER", "A") end
+local function back_pressed(): boolean return pressed("BACKSPACE", "B", "R") end
+
+local function phone_open(): boolean
+	local p = vise.gameui and vise.gameui.phone
+	return type(p) == "table" and type(p.is_open) == "function" and p.is_open() == true
+end
+
+local function hang_up(why: string)
+	if call_state == "idle" or call_state == "ended" then return end
+	play("hangup")
+	log("call ended: " .. why)
+	set_state("ended")
+end
+
+local function choose(key: string)
+	if key == "hangup" then
+		play("bye")
+		set_state("ended")
+		log("call ended: you hung up")
+		return
+	end
+	local svc = service(key)
+	if svc == nil then return end
+	if M.send(svc) then
+		play(svc.line)
+	else
+		play("busy")
+	end
+	sent_svc = svc
+	set_state("sent")
+end
+
+local function call_tick()
+	if call_state == "idle" then
+		if settings_open then
+			for _, h in BLOCK do
+				call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+			end
+			if pressed("UP", "DPAD_UP") then
+				settings_sel = if settings_sel <= 1 then #SETTINGS_ROWS else settings_sel - 1
+			elseif pressed("DOWN", "DPAD_DOWN") then
+				settings_sel = if settings_sel >= #SETTINGS_ROWS then 1 else settings_sel + 1
+			elseif select_pressed() then
+				local row = SETTINGS_ROWS[settings_sel]
+				if row ~= nil then
+					(OPT :: any)[row.key] = not (OPT :: any)[row.key]
+					log(string.format("setting %s = %s", row.key, tostring((OPT :: any)[row.key])))
+				end
+			elseif back_pressed() then
+				settings_open = false
+			end
+		end
+		return
+	end
+	if call_state ~= "ended" and not phone_open() then
+		hang_up("the phone was put away")
+	end
+	if call_state ~= "ended" then
+		for _, h in BLOCK do
+			call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+		end
+	end
+	local t = C.time.now - state_at
+	if call_state == "ringing" then
+		if t >= 2.9 and not said_answer then
+			said_answer = true
+			play("pickup")
+		end
+		if t >= 3.05 then
+			play("answer")
+			answered_at = C.time.now
+			was_answered = true
+			selected = 1
+			set_state("menu")
+		elseif back_pressed() then
+			hang_up("cancelled while ringing")
+		end
+	elseif call_state == "menu" then
+		if t < 0.3 then return end
+		if pressed("UP", "DPAD_UP") then
+			selected = if selected <= 1 then #MENU else selected - 1
+		elseif pressed("DOWN", "DPAD_DOWN") then
+			selected = if selected >= #MENU then 1 else selected + 1
+		elseif select_pressed() then
+			choose(MENU[selected])
+		elseif back_pressed() then
+			hang_up("you hung up")
+		end
+	elseif call_state == "sent" then
+		if t >= 6.5 or back_pressed() then
+			hang_up("done")
+		end
+	elseif call_state == "ended" then
+		if t >= 1.2 then
+			set_state("idle")
+		end
+	end
+end
+
+local function start_call()
+	if call_state ~= "idle" then return end
+	settings_open = false
+	said_answer = false
+	was_answered = false
+	sent_svc = nil
+	play("ring")
+	set_state("ringing")
+	log("calling 911")
+end
+
+local function contact_tick()
+	local g = vise.gameui
+	if type(g) ~= "table" or type(g.phone_contact_add) ~= "function" then
+		if not warned["contact"] then
+			warned["contact"] = true
+			log("this VISE has no phone contacts (vise.gameui.phone_contact_add): update VISE")
+		end
+		return
+	end
+	if contact_id == nil then
+		if C.time.now < next_try then return end
+		next_try = C.time.now + 5
+		local id, err = g.phone_contact_add("911", "Emergency services")
+		if type(id) == "number" and id ~= 0 then
+			contact_id = id
+			log(string.format("911 contact added (id 0x%08X), version %s", id, VERSION))
+		elseif not warned["add"] then
+			warned["add"] = true
+			log("911 contact not added yet: " .. tostring(err))
+		end
+		return
+	end
+	local hit = g.phone_contact_poll(contact_id :: number)
+	if type(hit) == "number" and hit ~= 0 then
+		start_call()
+	end
+end
+
+----------------------------------------------------------------------------
+-- The 911 app: our own drawn call screen (Police, Fire, Ambulance, hang up)
+----------------------------------------------------------------------------
+
+-- The stock Settings-screen trick (text_override / select_watch / label_rows)
+-- was dropped: the hidden plug-in row only shows on some saves. The 911 tile
+-- and the 911 contact both open the drawn call screen (draw_call below).
+
+local tile_id: number? = nil
+local tile_next_try = 0.0
+local settings_tile_id: number? = nil
+local settings_tile_next_try = 0.0
+
+local function app_tick()
+	local g = vise.gameui :: any
+	if type(g) ~= "table" or type(g.phone) ~= "table" then return end
+	local p = g.phone
+	if type(p.app_add) ~= "function" or type(p.app_poll) ~= "function" then return end
+	if tile_id == nil then
+		if C.time.now < tile_next_try then return end
+		tile_next_try = C.time.now + 5
+		local icon: any = nil
+		if type(g.picture_load) == "function" then
+			local key = g.picture_load("@/assets/icon911.png", "shrike_icon")
+			if type(key) == "string" or type(key) == "number" then icon = key end
+		end
+		local id, err = p.app_add("shrike", "911", icon)
+		if type(id) == "number" and id ~= 0 then
+			tile_id = id
+			log(string.format("911 app added (id 0x%08X), version %s", id, VERSION))
+		elseif not warned["app"] then
+			warned["app"] = true
+			log("911 app not added yet: " .. tostring(err))
+		end
+		return
+	end
+	local hit = p.app_poll(tile_id :: number)
+	if type(hit) == "number" and hit > 0 and call_state == "idle" then
+		start_call()
+	end
+	if settings_tile_id == nil then
+		if C.time.now < settings_tile_next_try then return end
+		settings_tile_next_try = C.time.now + 5
+		local icon: any = nil
+		if type(g.picture_load) == "function" then
+			local key = g.picture_load("@/assets/icon911.png", "shrike_icon")
+			if type(key) == "string" or type(key) == "number" then icon = key end
+		end
+		local id, err = p.app_add("shrike_panel", "Shrike", icon)
+		if type(id) == "number" and id ~= 0 then
+			settings_tile_id = id
+			log(string.format("Shrike panel app added (id 0x%08X)", id))
+		elseif not warned["panelapp"] then
+			warned["panelapp"] = true
+			log("Shrike panel app not added yet: " .. tostring(err))
+		end
+		return
+	end
+	local shit = p.app_poll(settings_tile_id :: number)
+	if type(shit) == "number" and shit > 0 and call_state == "idle" then
+		settings_open = not settings_open
+		settings_sel = 1
+	end
+end
+
+-- The "Tow Truck" contact (both ways of calling 911 have Contacts).
+local function tow_contact_tick()
+	if not OPT.tow then return end
+	local g = vise.gameui
+	if type(g) ~= "table" or type(g.phone_contact_add) ~= "function" or type(g.phone_contact_poll) ~= "function" then return end
+	if TOWK.contact == nil then
+		if C.time.now < TOWK.next_try then return end
+		TOWK.next_try = C.time.now + 5
+		local id, err = g.phone_contact_add("Tow Truck", "Roadside recovery")
+		if type(id) == "number" and id ~= 0 then
+			TOWK.contact = id
+			log(string.format("Tow Truck contact added (id 0x%08X)", id))
+		elseif not warned["towadd"] then
+			warned["towadd"] = true
+			log("Tow Truck contact not added yet: " .. tostring(err))
+		end
+		return
+	end
+	local hit = g.phone_contact_poll(TOWK.contact :: number)
+	if type(hit) == "number" and hit ~= 0 then
+		play(if T.call_tow() then "tow" else "busy")
+	end
+end
+
+----------------------------------------------------------------------------
+-- The call screen, drawn onto the phone's own display (as vise-apps does)
+----------------------------------------------------------------------------
+
+local ok_draw, Draw = pcall(require, "ui_kit_draw")
+if not ok_draw or type(Draw) ~= "table" then Draw = nil end
+
+local RT_W, RT_H = 690, 1206 -- the display size the game's phone apps use
+local phone = { ent = nil :: string?, rt = -1, on = nil :: string?, was = -1, fails = 0, warm = 0 }
+local render_default: number? = nil
+
+local function rgb(r: number, g: number, b: number, a: number): { number }
+	return { math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5), a }
+end
+
+local function phone_entity(): string?
+	local ped = me()
+	if ped == nil then return nil end
+	local okm, model = call("MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED", "h->u32", ped)
+	for _, name in { "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND" } do
+		local ok, e = call(name, "h->h", ped)
+		if ok and valid(e) then
+			local ok2, m = call("ENTITY::GET_ENTITY_MODEL", "h->u32", e)
+			if ok2 and okm and type(m) == "number" and m ~= 0 and m == model then
+				return e
+			end
+		end
+	end
+	return nil
+end
+
+local function phone_detach()
+	if phone.on ~= nil and phone.was > 0 and valid(phone.on) then
+		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone.on, 0, phone.was)
+	end
+	if phone.rt >= 0 then
+		call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", phone.rt)
+	end
+	phone.rt, phone.on, phone.was, phone.warm, phone.ent = -1, nil, -1, 0, nil
+end
+
+local function phone_attach(): boolean
+	if phone.rt >= 0 and phone.on ~= nil and valid(phone.on) then return true end
+	if phone.fails >= 3 then return false end
+	local e = phone_entity()
+	if e == nil then
+		if not warned["callphone"] then
+			warned["callphone"] = true
+			log("the phone in the hand was not found: no call screen (the call still works by sound)")
+		end
+		return false
+	end
+	if phone.rt < 0 then
+		local ok, id = call("GRAPHICS::_ALLOCATE_RENDER_TARGET", "i32,i32,i32,b->i32", RT_W, RT_H, 28, false)
+		if not ok or type(id) ~= "number" or id < 0 then
+			phone.fails += 1
+			log("no render target for the phone's display (" .. tostring(id) .. "): no call screen")
+			return false
+		end
+		phone.rt = id
+	end
+	if phone.on ~= e and phone.warm < 3 then
+		phone.ent = e -- draw a few frames first, so the phone never shows an empty display
+		return true
+	end
+	if phone.on ~= e then
+		local ok, was = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", e, 0)
+		phone.was = if ok and type(was) == "number" and was ~= phone.rt then was else -1
+		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", e, 0, phone.rt)
+		phone.on = e
+		log("the call screen is on the phone's display (render target " .. phone.rt .. ")")
+	end
+	phone.ent = e
+	return true
+end
+
+local function draw_call_screen(w: number, h: number)
+	local fade = if call_state == "ended" then math.max(0, 1 - (C.time.now - state_at) / 1.2) else 1
+	Draw.set_alpha(fade)
+	Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
+	Draw.rect(0, 0, w, h * 0.42, rgb(0.12, 0.16, 0.22, 0.6))
+	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
+	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
+	local secs = math.max(0, math.floor(C.time.now - answered_at))
+	local timer = string.format("%d:%02d", secs // 60, secs % 60)
+	if not was_answered then
+		Draw.round_rect(w * 0.5 - 62, 240, 124, 124, 62, rgb(0.80, 0.20, 0.22, 1))
+		Draw.text("911", w * 0.5, 282, { size = 46, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		Draw.text("911", w * 0.5, 400, { size = 36, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		local dots = string.rep(".", 1 + math.floor((C.time.now * 2) % 3))
+		Draw.text(if call_state == "ended" then "Call ended" else "Calling" .. dots, w * 0.5, 452,
+			{ size = 32, color = rgb(0.75, 0.78, 0.85, 1), align = "center" })
+	else
+		Draw.text("911", w * 0.5, 60, { size = 40, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		Draw.text(if call_state == "ended" then "Call ended" else "Connected  " .. timer, w * 0.5, 114,
+			{ size = 30, color = rgb(0.55, 0.85, 0.6, 1), align = "center" })
+		if call_state == "menu" or (call_state == "ended" and sent_svc == nil) then
+			Draw.rect(w * 0.08, 190, w * 0.84, 104, rgb(1, 1, 1, 0.09))
+			Draw.text("911, what's your emergency?", w * 0.5, 212,
+				{ size = 30, color = rgb(1, 1, 1, 0.95), align = "center", wrap = w * 0.78 })
+			local y = 320
+			for i, key in MENU do
+				local svc = service(key)
+				local label = if svc ~= nil then svc.label else "Hang up"
+				local sel = i == selected and call_state == "menu"
+				Draw.round_rect(w * 0.08, y, w * 0.84, 92, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.10))
+				local col = if sel then rgb(0.12, 0.12, 0.14, 1) else rgb(1, 1, 1, 1)
+				local tcol = if svc == nil then (if sel then col else rgb(0.95, 0.35, 0.35, 1)) else col
+				Draw.text(label, w * 0.14, y + 26, { size = 32, color = tcol })
+				if svc ~= nil then
+					Draw.text(svc.detail, w * 0.86, y + 31,
+						{ size = 23, color = if sel then col else rgb(1, 1, 1, 0.6), align = "right" })
+				end
+				y += 106
+			end
+		elseif sent_svc ~= nil then
+			local svc = sent_svc :: Service
+			Draw.round_rect(w * 0.5 - 54, 360, 108, 108, 54, rgb(0.18, 0.55, 0.25, 1))
+			Draw.text("OK", w * 0.5, 390, { size = 38, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+			local u = units[svc.key]
+			local words = if u ~= nil and u.since >= state_at - 0.1 then svc.done
+				else "Those units are already on their way to you."
+			Draw.text(words, w * 0.5, 520,
+				{ size = 30, color = rgb(1, 1, 1, 0.92), align = "center", wrap = w * 0.78 })
+		end
+	end
+	Draw.round_rect(w * 0.5 - 70, h - 230, 140, 108, 54, rgb(0.85, 0.22, 0.22, 1))
+	Draw.text("End", w * 0.5, h - 202, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+	local pad = vise.input.pad_connected()
+	local keys = if call_state == "menu"
+		then (if pad then "A Select   B Hang up" else "Enter Select   R Hang up")
+		else (if pad then "B Hang up" else "R Hang up")
+	Draw.text(keys, w * 0.5, h - 84, { size = 25, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
+	Draw.set_alpha(1)
+end
+
+local function draw_settings_screen(w: number, h: number)
+	Draw.set_alpha(1)
+	Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
+	Draw.rect(0, 0, w, h * 0.34, rgb(0.12, 0.16, 0.22, 0.7))
+	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
+	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
+	Draw.text("SHRIKE", w * 0.5, 82, { size = 44, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+	Draw.text("Dispatch panel", w * 0.5, 134, { size = 25, color = rgb(0.65, 0.72, 0.82, 1), align = "center" })
+	-- Live response status.
+	local active_u, heat, threats = 0, 0.0, 0
+	local lines: { string } = {}
+	for _, u in units do
+		if u.phase ~= "gone" and u.phase ~= "leave" then
+			active_u += 1
+			if u.svc.key == "police" and u.role == nil and u.scene ~= nil then
+				heat = math.max(heat, u.scene.heat or 0.0)
+				for p, at in u.scene.threats do
+					if alive(p) and C.time.now - at <= 20.0 then threats += 1 end
+				end
+			end
+			if #lines < 4 then
+				local s = string.format("%s  %s  %s", u.svc.key, u.who or "", u.doing or u.phase or "")
+				if #s > 46 then s = string.sub(s, 1, 45) .. "." end
+				table.insert(lines, s)
+			end
+		end
+	end
+	Draw.round_rect(w * 0.06, 182, w * 0.88, 174, 18, rgb(1, 1, 1, 0.07))
+	Draw.text("ACTIVE RESPONSE", w * 0.10, 198, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
+	Draw.text(string.format("Units %d   Heat %.0f   Threats %d", active_u, heat, threats), w * 0.10, 230,
+		{ size = 28, face = "bold", color = rgb(1, 1, 1, 0.95) })
+	local sy = 274
+	if #lines == 0 then
+		Draw.text("No units out. Call 911 from the 911 app.", w * 0.10, sy, { size = 22, color = rgb(0.65, 0.68, 0.75, 0.9) })
+	else
+		for _, line in lines do
+			Draw.text(line, w * 0.10, sy, { size = 21, color = rgb(0.85, 0.88, 0.92, 0.9) })
+			sy += 28
+		end
+	end
+	Draw.text("SETTINGS (this session)", w * 0.08, 386, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
+	local y = 422
+	for i, row in SETTINGS_ROWS do
+		local sel = i == settings_sel
+		local on = (OPT :: any)[row.key] == true
+		Draw.round_rect(w * 0.07, y, w * 0.86, 96, 16, if sel then rgb(0.94, 0.94, 0.94, 1) else rgb(1, 1, 1, 0.09))
+		local col = if sel then rgb(0.10, 0.11, 0.13, 1) else rgb(1, 1, 1, 0.95)
+		Draw.text(row.label, w * 0.11, y + 18, { size = 27, color = col })
+		Draw.text(row.detail, w * 0.11, y + 56, { size = 19, color = if sel then rgb(0.25, 0.27, 0.30, 1) else rgb(0.65, 0.68, 0.75, 0.9) })
+		Draw.text(if on then "ON" else "OFF", w * 0.89, y + 30,
+			{ size = 26, face = "bold", color = if on then (if sel then rgb(0.08, 0.45, 0.20, 1) else rgb(0.40, 0.85, 0.50, 1)) else (if sel then rgb(0.55, 0.16, 0.16, 1) else rgb(0.90, 0.40, 0.40, 1)), align = "right" })
+		y += 108
+	end
+	Draw.text("Switches apply now; edit SETTINGS in core.luau to persist them.", w * 0.5, h - 150,
+		{ size = 19, color = rgb(0.62, 0.65, 0.72, 0.85), align = "center", wrap = w * 0.84 })
+	local pad = vise.input.pad_connected()
+	local keys = if pad then "A Toggle   B Close" else "Enter Toggle   R Close"
+	Draw.round_rect(w * 0.5 - 70, h - 116, 140, 56, 20, rgb(0.22, 0.30, 0.42, 1))
+	Draw.text("Close", w * 0.5, h - 104, { size = 25, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+	Draw.text(keys, w * 0.5, h - 44, { size = 23, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
+end
+
+local function call_draw(dt: number)
+	if call_state == "idle" and not settings_open then
+		if phone.on ~= nil or phone.rt >= 0 then phone_detach() end
+		return
+	end
+	if Draw == nil then return end
+	Draw.begin_frame(dt)
+	Draw.set_screen(RT_W, RT_H)
+	if phone_attach() then
+		if render_default == nil then
+			local ok, id = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
+			render_default = if ok and type(id) == "number" then id else 0
+		end
+		call("HUD::SET_TEXT_RENDER_ID", "i32->", phone.rt)
+		local painter = if settings_open and call_state == "idle" then draw_settings_screen else draw_call_screen
+		local ok, err = pcall(painter, Draw.width(), 1080)
+		local rd: number = if render_default ~= nil then render_default else 0
+		call("HUD::SET_TEXT_RENDER_ID", "i32->", rd)
+		if ok and phone.on == nil then phone.warm += 1 end
+		if not ok and not warned["calldraw"] then
+			warned["calldraw"] = true
+			log("drawing the call screen failed: " .. tostring(err))
+		end
+	end
+	Draw.end_frame()
+end
+local function update_game_time()
+	if call_state == "idle" and not settings_open then return end
+	local ok_h, h = call("CLOCK::GET_CLOCK_HOURS", "->i32")
+	local ok_m, m = call("CLOCK::GET_CLOCK_MINUTES", "->i32")
+	game_time = if ok_h and ok_m and type(h) == "number" and type(m) == "number"
+		then string.format("%02d:%02d", h, m) else ""
+end
+
+local function cleanup()
+	settings_open = false
+	local g = vise.gameui
+	if contact_id ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
+		pcall(g.phone_contact_remove, contact_id)
+		contact_id = nil
+	end
+	if TOWK.contact ~= nil and type(g) == "table" and type(g.phone_contact_remove) == "function" then
+		pcall(g.phone_contact_remove, TOWK.contact)
+		TOWK.contact = nil
+	end
+end
+
+
+U.app_tick = app_tick
+U.contact_tick = contact_tick
+U.call_tick = call_tick
+U.tow_contact_tick = tow_contact_tick
+U.call_draw = call_draw
+U.phone_detach = phone_detach
+U.update_game_time = update_game_time
+U.cleanup = cleanup
+U.start_call = start_call
+U.is_calling = function() return call_state ~= "idle" end
+return U

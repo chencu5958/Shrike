@@ -1,0 +1,7 @@
+{
+  "schema": "vise.mod.v1",
+  "id": "shrike",
+  "name": "Shrike",
+  "version": "2.0.0",
+  "entry": "scripts/main.luau"
+}

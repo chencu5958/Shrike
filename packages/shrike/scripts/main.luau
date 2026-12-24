@@ -1,0 +1,539 @@
+-- Shrike for GTA VI (VISE): a "911" app and contact on the phone. Open it and pick
+-- Police, Fire or Ambulance, or call the Tow Truck contact.
+-- Phone call UI draws to the phone's own render target; dispatch, police,
+-- fire/EMS, tow and all other logic live in modules under scripts/lib.
+
+local C = require("@/core")
+local D = require("@/data")
+local M = require("@/dispatch")
+local P = require("@/police")
+local F = require("@/fire_ems")
+local T = require("@/tow")
+local U = require("@/phone_ui")
+type Unit = any
+local TACTICAL_SET, LOADOUT = M.TACTICAL_SET, M.LOADOUT
+local log = C.log
+local VERSION = C.VERSION
+local OPT = C.OPT
+local warned = C.warned
+local call = C.call
+local valid = C.valid
+local play = C.play
+local me = C.me
+local position = C.position
+local dist = C.dist
+local near = C.near
+local find_ped_type = C.find_ped_type
+local finite = C.finite
+local road = C.road
+local pair_of = C.pair_of
+local alive = C.alive
+local crew_of_any = C.crew_of_any
+local people_near = C.people_near
+local health = C.health
+local fires_at = C.fires_at
+local weapon_heat = C.weapon_heat
+local WEAPON_HEAT = C.WEAPON_HEAT
+local units = C.units
+local COUNT = C.COUNT
+local time = C.time
+local ped_type = C.ped_type
+local VEHICLES = C.VEHICLES
+local FIND_M = C.FIND_M
+local SPAWN_M = C.SPAWN_M
+local MIN_SPAWN_M = C.MIN_SPAWN_M
+local SPAWN_RINGS = C.SPAWN_RINGS
+local SNAP_M = C.SNAP_M
+local ARRIVE_M = C.ARRIVE_M
+local STAY_S = C.STAY_S
+local AWAY_M = C.AWAY_M
+local KEEP_S = C.KEEP_S
+local DRIVE_FLAGS = C.DRIVE_FLAGS
+local DRIVE_V = C.DRIVE_V
+local STOP_V = C.STOP_V
+local STUCK_S = C.STUCK_S
+local STUCK_M = C.STUCK_M
+local TOW_V = C.TOW_V
+local WANDER_FLAGS = C.WANDER_FLAGS
+local AGAIN_S = C.AGAIN_S
+local THREAT_M = C.THREAT_M
+local THREAT_FAR_M = C.THREAT_FAR_M
+local THREAT_COOL_S = C.THREAT_COOL_S
+local SEARCH_S = C.SEARCH_S
+local SEARCH_M = C.SEARCH_M
+local SEARCH_TASK_S = C.SEARCH_TASK_S
+local BACKUP_EVERY_S = C.BACKUP_EVERY_S
+local BACKUPS_MAX = C.BACKUPS_MAX
+local HEAT_BACKUP = C.HEAT_BACKUP
+local HEAT_SWAT = C.HEAT_SWAT
+local HEAT_NOOSE = C.HEAT_NOOSE
+local HEAT_ALL = C.HEAT_ALL
+local HEAT_COOL = C.HEAT_COOL
+local ENGAGE_AGAIN_S = C.ENGAGE_AGAIN_S
+local RETARGET_S = C.RETARGET_S
+local STALL_S = C.STALL_S
+local DRAW_M = C.DRAW_M
+local DRAW_AGAIN_S = C.DRAW_AGAIN_S
+local JOIN_M = C.JOIN_M
+local JOIN_AGAIN_S = C.JOIN_AGAIN_S
+local OFFICER_FIGHT = C.OFFICER_FIGHT
+local ALWAYS_FLEE = C.ALWAYS_FLEE
+local NEVER_FLEE = C.NEVER_FLEE
+local USE_COVER = C.USE_COVER
+local FIRE_M = C.FIRE_M
+local HURT_SHARE = C.HURT_SHARE
+local CARE_S = C.CARE_S
+local REACH_M = C.REACH_M
+local NOTHING_S = C.NOTHING_S
+local QUIET_AFTER_S = C.QUIET_AFTER_S
+local MAX_SCENE_S = C.MAX_SCENE_S
+local EMPTY_HANDLE = C.EMPTY_HANDLE
+local GUN = C.GUN
+local SERVICES = D.SERVICES
+local MEDICS = D.MEDICS
+local MECHANIC = D.MECHANIC
+local place_kind = D.place_kind
+
+-- True while the crew has something to do.
+local function scene_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
+	if u.scene == nil then M.scene_start(u, ped, px, py, pz) end
+	local key = u.svc.key
+	if key == "police" then return P.police_poll(u, ped, px, py, pz) end
+	if key == "fire" then return F.fire_poll(u, ped, px, py, pz) end
+	return F.ems_poll(u, ped, px, py, pz)
+end
+
+local function unit_poll(u: Unit, ped: string)
+	u.polls += 1
+	local px, py, pz = position(ped)
+	if px == nil or py == nil or pz == nil then
+		return
+	end
+	local svc = u.svc
+	if u.phase == "load" then
+		local all = true
+		for _, m in { u.car_model, table.unpack(u.crew_models) } do
+			local ok, loaded = call("STREAMING::HAS_MODEL_LOADED", "u64->b", m)
+			all = all and ok and loaded == true
+		end
+		if not all then
+			-- Heavy models that don't come: SWAT models come in their place.
+			if u.polls % 10 == 0 and u.role ~= nil then
+				local alt = if u.role == "noose" then { M.SWAT_MODELS[1], M.SWAT_MODELS[2] }
+					elseif u.role == "air" then { M.SWAT_MODELS[1], M.SWAT_MODELS[2], M.SWAT_MODELS[1] } else nil
+				if alt ~= nil and u.crew_models[1] ~= alt[1] then
+					u.crew_models = alt
+					log(u.role .. " unit: its crew did not load, SWAT models come instead")
+					for _, m in alt do
+						call("STREAMING::REQUEST_MODEL", "u64->", m)
+						if u.requested ~= nil then table.insert(u.requested, m) end
+					end
+				end
+			end
+			local fb = u.fallbacks
+			if u.polls % 10 == 0 and fb ~= nil and #fb > 0 then
+				u.crew_models = table.remove(fb, 1)
+				log(string.format("%s unit: its crew did not load, %s come instead", svc.key,
+					if u.crew_models == MEDICS then "medical staff" elseif u.crew_models == MECHANIC then "a mechanic"
+					else "Vice-Dale's firefighters"))
+				for _, m in u.crew_models do
+					call("STREAMING::REQUEST_MODEL", "u64->", m)
+					if u.requested ~= nil then table.insert(u.requested, m) end
+				end
+			end
+			if u.polls > 40 then M.finish(u, "the models did not load") end
+			return
+		end
+		-- (The helicopter is made on a road like every other unit, then takes off.)
+		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
+		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
+		if u.refused ~= nil and u.polls - u.refused < 4 then return end
+		if not M.spawn_point(u, px, py, pz) then
+			if u.polls > 20 then M.finish(u, "no road found near you") end
+			return
+		end
+		u.before = near(VEHICLES, u.x, u.y, u.z, FIND_M)
+		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, u.z, u.heading)
+		if ok and r == 1 then
+			u.phase, u.polls, u.refused = "car", 0, nil
+			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, px, py)))
+		elseif not ok or u.polls > 90 then
+			M.finish(u, "the game didn't take the car (" .. tostring(r) .. ")")
+		elseif r ~= 0 then
+			if u.refused == nil then
+				log(string.format("%s unit: the game refused the car (%s): asking again at other roads", svc.key, tostring(r)))
+			end
+			u.refused = u.polls
+		end
+	elseif u.phase == "car" then
+		local want = string.upper(u.car_model)
+		for car, model in near(VEHICLES, u.x, u.y, u.z, FIND_M) do
+			if model == want and u.before[car] == nil then
+				u.car = car
+				if u.preset ~= nil then
+					call("VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH", "h,u32->", car, u.preset)
+				end
+				if u.look ~= nil then
+					D.start_look(car, u.look :: { number }) -- the area's livery, after the preset
+				end
+				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car, true, true, false)
+				local kind = C.ped_type
+				u.before = if kind ~= nil then near(kind, u.x, u.y, u.z, FIND_M) else {}
+				local rx, ry = -math.sin(u.heading), math.cos(u.heading) -- the car's way (as road() turns it)
+				for i, m in u.crew_models do
+					local off = 3.0 + (i - 1) * 1.5
+					call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, u.z, u.heading)
+				end
+				u.phase, u.polls = "crew", 0
+				return
+			end
+		end
+		if u.polls > 20 then M.finish(u, "the car did not appear") end
+	elseif u.phase == "crew" then
+		local car = u.car
+		if not valid(car) then M.finish(u, "the car is gone"); return end
+		local kind = C.ped_type
+		if kind == nil then M.finish(u, "no list of people"); return end
+		for p, model in near(kind, u.x, u.y, u.z, FIND_M) do
+			if u.before[p] == nil and table.find(u.crew, p) == nil then
+				for i, m in u.crew_models do
+					if u.crew[i] == nil and string.upper(m) == model and u.crew[i] == nil then
+						u.crew[i] = p
+						M.show_crew(p, svc.key, i)
+						if u.role == "swat" or u.role == "noose" then
+							call("WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED", "h,u32,u32->", p, TACTICAL_SET, LOADOUT)
+						end
+						call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i])
+						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
+						call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
+						break
+					end
+				end
+			end
+		end
+		local n = 0
+		for i = 1, #u.crew_models do
+			if u.crew[i] ~= nil then n += 1 end
+		end
+		if n == #u.crew_models or (u.polls > 20 and u.crew[1] ~= nil) then
+			local driver = u.crew[1]
+			if u.role == "air" then
+				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
+				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
+				-- TASK_HELI_MISSION won't lift off from the road; put the crewed
+				-- helicopter a little way up, then task it to fly to you.
+				call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car,
+					u.x, u.y, u.z + 22.0, false, false, false, 0.0)
+				u.phase, u.polls = "drive", 0
+				P.heli_task(u, px, py, pz + 28.0, 30.0)
+				log(string.format("air unit: crew %d of %d, taking off", n, #u.crew_models))
+			else
+				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
+				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
+				call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
+				if svc.key ~= "tow" then M.lights(car :: string, true, true) end
+				M.drive_to(u, px, py, pz)
+				u.phase, u.polls = "drive", 0
+				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
+			end
+		elseif u.polls > 20 then
+			M.finish(u, "no driver appeared")
+		end
+	elseif u.phase == "drive" then
+		if svc.key == "tow" then
+			T.tow_poll(u, ped, px, py, pz)
+			return
+		end
+		if u.role == "air" then
+			local car = u.car
+			if not valid(car) or not valid(u.crew[1]) then M.finish(u, "lost on the way"); return end
+			local cx, cy = position(car :: string)
+			if cx == nil or cy == nil then return end
+			if dist(cx, cy, px, py) <= 35.0 then
+				log(string.format("air unit: over you after %d s", math.floor(C.time.now - u.since)))
+				u.phase, u.polls, u.since = "out", 0, C.time.now
+				M.scene_start(u, ped, px, py, pz)
+				return
+			end
+			if u.polls % 8 == 0 then
+				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
+				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
+				P.heli_task(u, px, py, pz + 28.0, 30.0)
+			end
+			if u.polls % 40 == 0 then
+				log(string.format("air unit: %.0f m from you, waiting to get overhead", dist(cx, cy, px, py)))
+			end
+			-- The follow mission circles at ~80 m instead of closing in; after a few
+			-- seconds bring it over you so the door gunners can work.
+			if u.polls >= 24 and not u.air_moved then
+				u.air_moved = true
+				call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car :: string,
+					px, py, pz + 28.0, false, false, false, 0.0)
+				log("air unit: coming in overhead")
+			end
+			if u.polls > 360 then M.finish(u, "did not reach you in 3 minutes") end
+			return
+		end
+		local car = u.car
+		if not valid(car) or not valid(u.crew[1]) then M.finish(u, "lost on the way"); return end
+		local cx, cy = position(car :: string)
+		if cx == nil or cy == nil then return end
+		local flat = dist(cx, cy, px, py)
+		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
+		local stopped = type(speed) ~= "number" or speed <= STOP_V
+		-- Close and slowed down before they get out (the handbrake and cleared
+		-- drive task stop the car); a tank only needs to be near enough to fire.
+		-- SWAT/NOOSE vans are tall and get stuck in a fight's traffic: once they
+		-- stop within 70 m, deploy there instead of circling or bailing out.
+		local tactical = u.role == "swat" or u.role == "noose"
+		if (flat <= ARRIVE_M and (stopped or flat <= 14.0)) or (u.role == "tank" and flat <= 65.0)
+			or (tactical and flat <= 70.0 and stopped) then
+			M.lights(car :: string, true, false) -- lights stay on, the siren stops
+			call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true) -- the car stays put
+			-- A fire engine's driver stays at the water cannon (OPT.cannon); a tank's driver stays in it.
+			local gunner = if (svc.key == "fire" and OPT.cannon and OPT.hose and #u.crew > 1) or (u.role == "tank" and #u.crew > 0) then u.crew[1] else nil
+			for i, p in u.crew do
+				if valid(p) and p ~= gunner then
+					if i == 1 then call("TASK::CLEAR_PED_TASKS", "h,b->", p :: string, false) end -- its drive task too
+					M.show_crew(p :: string, svc.key, i) -- again as they get out
+					call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0)
+				end
+			end
+			log(string.format("%s unit (%s): on scene after %d s%s", svc.key, u.who or "",
+				math.floor(C.time.now - u.since), if tactical then string.format(" (%.0f m from you)", flat) else ""))
+			u.phase, u.polls, u.since = "out", 0, C.time.now
+			M.scene_start(u, ped, px, py, pz)
+			if gunner ~= nil then
+				u.scene.gunner = gunner
+				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
+			end
+		else
+			-- The car reached the road nearest you and cannot drive to you (indoors,
+			-- off the road, a yard): they get out here and walk the rest.
+			if flat <= 110.0 and stopped and u.go_x ~= nil and u.go_y ~= nil
+				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
+				M.bail_out(u, ped, px, py, pz, flat, "stopped short")
+				return
+			end
+			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
+				M.drive_to(u, px, py, pz) -- you moved: the new place
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+			end
+			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
+			if u.prog_at == nil then
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+			elseif C.time.now - u.prog_at >= STUCK_S then
+				if dist(cx, cy, u.prog_x :: number, u.prog_y :: number) < STUCK_M then
+					u.stuck_n = (u.stuck_n or 0) + 1
+					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
+					local bail_n = if quick then 1 else 3
+					if u.stuck_n >= bail_n and flat <= 160.0 and u.role ~= "tank" and u.role ~= "air" then
+						M.bail_out(u, ped, px, py, pz, flat, "blocked")
+						return
+					end
+					log(string.format("%s unit (%s): the car is stuck %.0f m from you, sent on again", svc.key, u.who or "", flat))
+					M.drive_to(u, px, py, pz)
+				else
+					u.stuck_n = 0
+				end
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+			end
+			if u.polls > 360 then
+				M.finish(u, "did not reach you in 3 minutes")
+			end
+		end
+	elseif u.phase == "out" then
+		local busy = scene_poll(u, ped, px, py, pz)
+		if not busy and u.role ~= "air" and u.role ~= "tank" and (u.polls == 4 or u.polls % 10 == 0) then
+			for i, p in u.crew do
+				if valid(p) then
+					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 2.5 + i, 1.0)
+				end
+			end
+		end
+		local cx, cy = position(u.car :: string)
+		local far = cx ~= nil and cy ~= nil and dist(cx, cy, px, py) > AWAY_M
+		local sc = u.scene
+		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
+		local done = not busy and C.time.now - sc.quiet_since >= quiet_for
+		-- Don't call time out while the unit is still fighting or clearing suspects.
+		local timed_out = C.time.now - u.since >= MAX_SCENE_S and not busy
+		if done or timed_out or far then
+			log(string.format("%s unit: %s", svc.key, if far then "you left" elseif done then
+				(if sc.acted then "all clear" else "nothing going on") else "time is up"))
+			if done and not sc.acted and svc.key == "ems" then
+				-- Why: who was by you and how hurt (the game's longest near list so far).
+				local seen, worst, share = 0, "", 2.0
+				for _, p in people_near(px, py, pz, FIRE_M, ped) do
+					seen += 1
+					local ph, pm = health(p)
+					if ph ~= nil and pm ~= nil and ph / pm < share then
+						share, worst = ph / pm, string.format("%d of %d", ph, pm)
+					end
+				end
+				log(string.format("ems unit: %d people within %.0f m, the most hurt %s; longest near list %d",
+					seen, FIRE_M, if worst == "" then "none" else worst, COUNT.near_max))
+			end
+			u.doing = if done and not sc.acted then "all quiet" else "all clear"
+			if u.role == "air" then
+				M.finish(u, "flying off")
+				return
+			end
+			M.scene_end(u, ped)
+			if svc.key == "ems" then F.ems_done(u) end
+			if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
+			for i, p in u.crew do
+				if svc.key == "fire" and valid(p) then call("TASK::CLEAR_PED_TASKS", "h,b->", p, false) end -- the hose down
+				if valid(p) and valid(u.car) and u.role ~= "tank" then
+					call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", p, u.car, 20000, svc.seats[i], 1.0, 0)
+				end
+			end
+			u.phase, u.polls = "leave", 0
+			log(svc.key .. " unit: leaving")
+		end
+	elseif u.phase == "leave" then
+		local driver, car = u.crew[1], u.car
+		if not valid(driver) or not valid(car) then M.finish(u, "gone"); return end
+		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
+		if (ok and seated == true) or u.polls > 50 then
+			M.lights(car :: string, false, false)
+			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, car, 14.0, WANDER_FLAGS, false)
+			M.finish(u, "driving off")
+		end
+	end
+end
+
+local poll_left = 0.0
+local police_lock, wanted_base = false, 0
+vise.on_tick(function(dt: number)
+	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
+	U.app_tick()
+	U.contact_tick()
+	U.call_tick()
+	U.tow_contact_tick()
+	poll_left -= dt
+	if poll_left <= 0 then
+		poll_left = 0.5
+		local ped = me()
+		if ped ~= nil then
+			if C.ped_type == nil then find_ped_type(ped) end
+			if OPT.tow then T.watch_your_car(ped) end
+			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
+			local active: { Unit } = {}
+			local drop: { string } = {}
+			for key, u in units do
+				if u.phase ~= "gone" then
+					table.insert(active, u)
+				elseif string.find(key, "#", 1, true) then
+					table.insert(drop, key) -- an earlier call's unit, done
+				end
+			end
+			for _, key in drop do units[key] = nil end
+			for _, u in active do unit_poll(u, ped) end
+			D.fit_looks()
+			if not U.is_calling() then
+				local bx, by, bz = position(ped)
+				if bx ~= nil and by ~= nil and bz ~= nil then P.bystander_tick(ped, bx, by, bz) end
+			end
+			-- While a 911 police response is active, the player is not the suspect:
+			-- police ignore them and no wanted level builds from this fight.
+			local any_police = false
+			for _, u in active do
+				if u.svc.key == "police" then any_police = true end
+			end
+			if any_police then
+				if not police_lock then
+					police_lock = true
+					local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+					wanted_base = if type(w) == "number" then w else 0
+				end
+				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
+				call("PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL", "h,b->", ped, true)
+				local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+				if type(w) == "number" and w > wanted_base then
+					call("PLAYER::CLEAR_PLAYER_WANTED_LEVEL", "h->", ped)
+					if wanted_base > 0 then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, wanted_base) end
+				end
+			elseif police_lock then
+				police_lock = false
+				call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+				call("PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL", "h,b->", ped, false)
+			end
+		end
+		U.update_game_time()
+	end
+end)
+
+if type(vise.on_tick) == "function" then
+	vise.on_tick(function(dt: number)
+		if type(dt) == "number" and dt > 0 and dt < 1 then U.call_draw(dt) else U.call_draw(0.016) end
+	end)
+end
+
+local function service(key: string): any
+	for _, s in SERVICES do
+		if s.key == key then return s end
+	end
+	return nil
+end
+
+-- A test hook for AFK test scripts (not used in play): nothing happens until
+-- another script calls vise.exports "shrike.test". ("call", key) does what
+-- picking that service on the phone does; ("units") tells how the units are
+-- doing; ("where") what kind of place you are in.
+if type(vise.exports) == "table" and type(vise.exports.provide) == "function" then
+	pcall(vise.exports.provide, "shrike.test", function(cmd: any, key: any): any
+		if cmd == "call" and type(key) == "string" then
+			log("a test script calls " .. key)
+			if key == "tow" then
+				local ok = T.call_tow()
+				play(if ok then "tow" else "busy")
+				return ok
+			end
+			local svc = service(key)
+			if svc == nil then return false end
+			local ok = M.send(svc)
+			play(if ok then svc.line else "busy")
+			return ok
+		elseif cmd == "units" then
+			local out = {}
+			for k, u in units do
+				local sc = u.scene or {}
+				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
+					stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
+					hooked = u.tow ~= nil and u.tow.hooked == true, released = u.tow ~= nil and u.tow.released == true, fixed = u.tow ~= nil and u.tow.fixed == true,
+					is_tow = if u.tow ~= nil then tostring(u.tow.is_tow) else "", treated = sc.treated or 0, kneeling = sc.kneeling == true,
+					hosing = sc.said_hose == true, fires_out = sc.fires_out or 0, swept = sc.swept == true,
+					age = math.floor(C.time.now - u.sent_at) }
+				if valid(u.car) then
+					local cx, cy, cz = position(u.car :: string)
+					out[k].x, out[k].y, out[k].z = cx, cy, cz
+				end
+			end
+			return out
+		elseif cmd == "patient" and type(key) == "string" then
+			COUNT.patient = key -- the next ambulance call is about them
+			log("a test script names who the ambulance is for")
+			return valid(key)
+		elseif cmd == "where" then
+			local ped = me()
+			local x, y, z = nil, nil, nil
+			if ped ~= nil then x, y, z = position(ped) end
+			if x == nil or y == nil or z == nil then return nil end
+			return D.place_kind(x, y, z)
+		end
+		return nil
+	end)
+end
+
+vise.on_unload(function()
+	U.phone_detach()
+	local tu = units.tow
+	if tu ~= nil and tu.phase ~= "gone" and tu.tow ~= nil then T.tow_finish(tu, "the script stopped") end
+	for _, u in units do
+		if u ~= tu and u.phase ~= "gone" then M.finish(u, "the script stopped") end
+	end
+	U.cleanup()
+end)
+
+log("loaded, version " .. VERSION)

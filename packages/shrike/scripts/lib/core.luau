@@ -1,0 +1,360 @@
+-- Shrike core: settings, VISE native wrappers, shared state, constants and helpers.
+local C = { warned = {}, time = { now = 0 }, ped_type = nil }
+local units: { [string]: any } = {}
+
+-- tools/make_voice.py makes them).
+--
+-- Change a setting and save the file: VISE reloads the script at once.
+
+local SETTINGS = {
+	-- Medics kneel by the people they treat (false: they treat them standing).
+	medics_kneel = true,
+	-- Firefighters walk up to each fire and hose it down (false: the fires
+	-- near you just go out once they're there).
+	firefighters_hose = true,
+	-- The fire engine's driver stays in it and aims the truck's water cannon
+	-- at each fire while his partner hoses it (the game doesn't let a mod fire
+	-- the cannon yet). false: both firefighters get out and hose on foot.
+	firetruck_cannon = true,
+
+	-- A "Tow Truck" contact in the phone's Contacts.
+	tow_truck = true,
+	-- If the game's tow hook won't take the car, the truck carries it fixed
+	-- behind it (looks like a tow, without the hook's swing). false: it
+	-- leaves without the car.
+	tow_fixed_fallback = true,
+}
+
+local VERSION = "2.0.0"
+local DIR = "@/assets/"
+
+local function log(m: string)
+	vise.log("shrike: " .. m)
+end
+
+local function flag(name: string, default: boolean): boolean
+	local v = (SETTINGS :: any)[name]
+	if type(v) == "boolean" then
+		return v
+	end
+	log("setting " .. name .. " should be true or false: using " .. tostring(default))
+	return default
+end
+
+local OPT = {
+	kneel = flag("medics_kneel", true),
+	hose = flag("firefighters_hose", true),
+	cannon = flag("firetruck_cannon", true),
+	tow = flag("tow_truck", true),
+	tow_fixed = flag("tow_fixed_fallback", true),
+}
+
+local warned = C.warned
+local function call(name: string, sig: string, ...: any): (boolean, any, any, any)
+	local ok, a, b, c = pcall(vise.native.call, name, sig, ...)
+	if not ok then
+		if not warned[name] then
+			warned[name] = true
+			log(name .. " failed: " .. tostring(a))
+		end
+		return false, nil, nil, nil
+	end
+	return true, a, b, c
+end
+
+local function valid(h: any): boolean
+	return type(h) == "string" and vise.native.handle_valid(h)
+end
+
+local function play(name: string)
+	if type(vise.audio) == "table" then
+		pcall(vise.audio.play, DIR .. name .. ".opus")
+	end
+end
+
+local function me(): string?
+	local ok, ped = call("PLAYER::PLAYER_PED_ID", "->h")
+	return if ok and valid(ped) then ped else nil
+end
+
+local function position(e: string): (number?, number?, number?)
+	local ok, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", e, true)
+	if ok and type(x) == "number" then
+		return x, y, z
+	end
+	return nil, nil, nil
+end
+
+local function dist(ax: number, ay: number, bx: number, by: number): number
+	return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2)
+end
+
+local VEHICLES = 2 -- ENTITY::_GET_ENTITIES_NEAR_POINT type for vehicles
+local FIND_M = 12.0 -- a new car or person is looked for this close to where it was asked
+local SPAWN_M = { city = 80.0, town = 110.0, rural = 140.0 } -- units start this far away, on a road, by where you are
+local MIN_SPAWN_M = 50.0
+local SPAWN_RINGS = { 1.0, 0.88, 0.76, 0.65 } -- shares of SPAWN_M tried in turn: the first with a road on it
+local SNAP_M = 45.0 -- a road node further than this from the point asked for is another road
+local ARRIVE_M = 22.0 -- the crew get out this close to you
+local STAY_S = 75.0 -- on scene this long
+local AWAY_M = 140.0 -- you this far away: they leave early
+local KEEP_S = 600.0 -- the game does not clean the crew up for this long
+local DRIVE_FLAGS = 0xC0236 -- viDuty's Code 3 driving
+local DRIVE_V = 30.0
+local STOP_V = 3.0 -- the car has slowed to this before the crew get out
+local STUCK_S = 6.0 -- moved less than STUCK_M in this long: the driver is sent on again
+local STUCK_M = 3.0
+local TOW_V = 16.0 -- the tow truck drives as traffic does
+-- near_max: the longest list the game's near-point lookup gave this session
+-- (logged when a unit finds nothing); older: units from earlier calls.
+local COUNT = { near_max = 0, older = 0, patient = nil :: string? } -- patient: named by a test script
+local WANDER_FLAGS = 0x36
+
+-- C.ped_type is shared on C
+
+-- Entities of a kind within r of a point (the game's list in an itemset made
+-- and destroyed in this call), with their models (upper case). Past 12 m it
+-- also asks at a quarter and half of r: by a busy road the 40 m list left out
+-- a hurt man 6 m away and the burning car (live 2026-12-19; a capped list?).
+local function near(kind: number, x: number, y: number, z: number, r: number, getter_name: string?): { [string]: string }
+	local found: { [string]: string } = {}
+	local getter = getter_name
+		or if kind == VEHICLES then "MISC::_GET_VEHICLE_FROM_INDEXED_ITEM" else "MISC::_GET_PED_FROM_INDEXED_ITEM"
+	for _, rr in (if r > 12 then { r * 0.25, r * 0.5, r } else { r }) do
+	local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
+	if not ok_set then
+		return found
+	end
+	if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", x, y, z, rr, set, kind) then
+		local ok_n, n = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
+		if ok_n and type(n) == "number" and n > COUNT.near_max then COUNT.near_max = n end
+		if ok_n and type(n) == "number" then
+			for i = 0, n - 1 do
+				local ok_i, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
+				if ok_i then
+					local ok_e, e = call(getter, "i32->h", item)
+					if ok_e and valid(e) then
+						local ok_m, model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", e)
+						found[e] = if ok_m and type(model) == "string" then string.upper(model) else "?"
+					end
+				end
+			end
+		end
+	end
+	call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
+	end
+	return found
+end
+
+-- Which entity type lists people: the one whose list by you has you in it.
+local function find_ped_type(ped: string)
+	local x, y, z = position(ped)
+	if x == nil or y == nil or z == nil then
+		return
+	end
+	for _, t in { 1, 3 } do
+		if near(t, x, y, z, 5.0)[ped] ~= nil then
+			C.ped_type = t
+			log("entity type " .. t .. " lists people")
+			return
+		end
+	end
+end
+
+local function finite(v: number): boolean
+	return v == v and math.abs(v) < 1e6
+end
+
+-- A road node by a point, heading turned to face (to_x, to_y).
+local function road(x: number, y: number, z: number, to_x: number, to_y: number): (number?, number?, number?, number?, boolean)
+	local pos, dir = buffer.create(16), buffer.create(4)
+	local ok, found = call("PATH::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING", "v3,buf,buf,u32->b", x, y, z, pos, dir, 1)
+	if not ok or found ~= true then
+		return nil, nil, nil, nil
+	end
+	local nx, ny, nz, h = buffer.readf32(pos, 0), buffer.readf32(pos, 4), buffer.readf32(pos, 8), buffer.readf32(dir, 0)
+	if not (finite(nx) and finite(ny) and finite(nz) and finite(h)) then
+		return nil, nil, nil, nil
+	end
+	local turned = false
+	if (-math.sin(h)) * (to_x - nx) + math.cos(h) * (to_y - ny) < 0 then
+		h += math.pi
+		turned = true -- its traffic heads away: the driver would have to U-turn
+	end
+	return nx, ny, nz, h, turned
+end
+
+local AGAIN_S = 60.0 -- the same service can be called again this long after
+
+-- Two different officers from the area's list when it has more than one.
+local function pair_of(list: { string }): { string }
+	if #list <= 1 then return { list[1], list[1] } end
+	local i = math.random(#list)
+	local j = math.random(#list - 1)
+	if j >= i then j += 1 end
+	return { list[i], list[j] }
+end
+
+local THREAT_M = 70.0
+local THREAT_FAR_M = 130.0
+local THREAT_COOL_S = 20.0 -- a threat that hasn't fought or shot this long is let go (then searched for)
+local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a threat was lost) this long
+local SEARCH_M = 30.0 -- search spots this far around the anchor
+local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
+local BACKUP_EVERY_S = 30.0 -- while the heat is still up, another backup is radioed this often
+local BACKUPS_MAX = 3
+-- The heat of a police scene: what dispatch would weigh. It rises while armed
+-- people are fighting you or the officers (more for heavier weapons, more of
+-- them, officers hurt or down, officers outnumbered, pinned down, civilians
+-- close by) and cools off once it is quiet, so a tier comes only while things
+-- are still getting worse. Weapon categories from VISE's weapon_catalog.hpp.
+local HEAT_BACKUP, HEAT_SWAT, HEAT_NOOSE, HEAT_ALL = 12.0, 45.0, 90.0, 150.0
+local HEAT_COOL = 10.0
+local WEAPON_HEAT: { [number]: number } = {}
+local function weapon_heat(list: { number }, n: number)
+	for _, h in list do WEAPON_HEAT[h] = n end
+end
+weapon_heat({ 0x63701876, 0x29EB8AE0, 0xB46F4EFE, 0x362C337E, 0x5875B5DC, 0x58A6DAA2, 0x9FCAD864, 0xA0F6D6A7, 0x7F0243FE,
+	0x63900E61, 0xB0942FB7, 0x796A1F2A, 0xA96D4140, 0x40C2BFB8 }, 0.2) -- pistols, revolvers
+weapon_heat({ 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x9B877501, 0xEDDA1BF8, 0x241C85A2, 0x817F229B }, 0.7) -- SMGs
+weapon_heat({ 0x73C0E6BD, 0xF238661C, 0x2E40179C, 0xA4C51AAE, 0x218CBD7D, 0x8A47693C, 0x62315124, 0x6EE185AC, 0xDD26FA33,
+	0x3A7F4DE1, 0xF6A49C8C, 0xE33BF980 }, 0.8) -- shotguns
+weapon_heat({ 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB371B958, 0xE685E32F, 0xACBF3E81, 0xCF339C0D,
+	0x77080F3E, 0x5694B416, 0xA13BCF8E }, 1.4) -- rifles
+weapon_heat({ 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }, 1.2) -- snipers
+weapon_heat({ 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }, 2.4) -- heavy, LMGs, launchers
+weapon_heat({ 0x82ACE2D4, 0xC24E18BF, 0x517AB3F0, 0x25EAE03C }, 2.6) -- explosives
+local ENGAGE_AGAIN_S = 4.0
+local RETARGET_S = 10.0 -- an officer gets the nearest threat again this often
+local STALL_S = 6.0 -- an officer who hasn't fired this long is sent in again
+local DRAW_M = 45.0 -- attackers turn on officers this close to them
+local DRAW_AGAIN_S = 8.0
+local JOIN_M = 60.0 -- the game's own police this close to the fight join in
+local JOIN_AGAIN_S = 8.0
+-- As viDuty's backup officers (backup.luau fight_ready): AlwaysFight,
+-- CanChaseTargetOnFoot, CanFightArmedPedsWhenNotArmed, DisableFlee...; no
+-- AlwaysFlee, never flee, use cover, best ability, accuracy 55.
+local OFFICER_FIGHT = { 7, 17, 23, 141 }
+local ALWAYS_FLEE, NEVER_FLEE, USE_COVER = 8, 2, 102
+local FIRE_M = 40.0
+local HURT_SHARE = 0.95 -- people under this share of their health are patients (0.75 missed one at 67 of 150 live)
+local CARE_S = 8.0
+local REACH_M = 2.5
+local NOTHING_S = 20.0 -- nothing to do: they leave after this long
+local QUIET_AFTER_S = 12.0 -- after dealing with it
+local MAX_SCENE_S = 240.0
+local EMPTY_HANDLE = string.rep("\0", 16)
+local GUN = 4 -- IS_PED_ARMED: a gun
+
+local function alive(p: string?): boolean
+	if not valid(p) then return false end
+	local ok, dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", p)
+	return ok and dead == false
+end
+
+local function crew_of_any(p: string): boolean
+	for _, u in units do
+		if table.find(u.crew, p) ~= nil then return true end
+	end
+	return false
+end
+
+local function people_near(x: number, y: number, z: number, r: number, ped: string): { string }
+	local out: { string } = {}
+	local kind = C.ped_type
+	if kind == nil then return out end
+	for p in near(kind, x, y, z, r) do
+		if p ~= ped and not crew_of_any(p) then table.insert(out, p) end
+	end
+	return out
+end
+
+local function health(p: string): (number?, number?)
+	local ok_h, h = call("ENTITY::GET_ENTITY_HEALTH", "h->i32", p)
+	local ok_m, m = call("PED::GET_PED_MAX_HEALTH", "h->i32", p)
+	if ok_h and ok_m and type(h) == "number" and type(m) == "number" and m > 0 then return h, m end
+	return nil, nil
+end
+
+local function fires_at(x: number, y: number, z: number, r: number): number
+	local ok, n = call("FIRE::GET_NUMBER_OF_FIRES_IN_RANGE", "v3,f32->i32", x, y, z, r)
+	return if ok and type(n) == "number" then n else 0
+end
+
+
+C.log = log
+C.VERSION = VERSION
+C.OPT = OPT
+C.warned = warned
+C.call = call
+C.valid = valid
+C.play = play
+C.me = me
+C.position = position
+C.dist = dist
+C.near = near
+C.find_ped_type = find_ped_type
+C.finite = finite
+C.road = road
+C.pair_of = pair_of
+C.alive = alive
+C.crew_of_any = crew_of_any
+C.people_near = people_near
+C.health = health
+C.fires_at = fires_at
+C.weapon_heat = weapon_heat
+C.WEAPON_HEAT = WEAPON_HEAT
+C.units = units
+C.COUNT = COUNT
+C.VEHICLES = VEHICLES
+C.FIND_M = FIND_M
+C.SPAWN_M = SPAWN_M
+C.MIN_SPAWN_M = MIN_SPAWN_M
+C.SPAWN_RINGS = SPAWN_RINGS
+C.SNAP_M = SNAP_M
+C.ARRIVE_M = ARRIVE_M
+C.STAY_S = STAY_S
+C.AWAY_M = AWAY_M
+C.KEEP_S = KEEP_S
+C.DRIVE_FLAGS = DRIVE_FLAGS
+C.DRIVE_V = DRIVE_V
+C.STOP_V = STOP_V
+C.STUCK_S = STUCK_S
+C.STUCK_M = STUCK_M
+C.TOW_V = TOW_V
+C.WANDER_FLAGS = WANDER_FLAGS
+C.AGAIN_S = AGAIN_S
+C.THREAT_M = THREAT_M
+C.THREAT_FAR_M = THREAT_FAR_M
+C.THREAT_COOL_S = THREAT_COOL_S
+C.SEARCH_S = SEARCH_S
+C.SEARCH_M = SEARCH_M
+C.SEARCH_TASK_S = SEARCH_TASK_S
+C.BACKUP_EVERY_S = BACKUP_EVERY_S
+C.BACKUPS_MAX = BACKUPS_MAX
+C.HEAT_BACKUP = HEAT_BACKUP
+C.HEAT_SWAT = HEAT_SWAT
+C.HEAT_NOOSE = HEAT_NOOSE
+C.HEAT_ALL = HEAT_ALL
+C.HEAT_COOL = HEAT_COOL
+C.ENGAGE_AGAIN_S = ENGAGE_AGAIN_S
+C.RETARGET_S = RETARGET_S
+C.STALL_S = STALL_S
+C.DRAW_M = DRAW_M
+C.DRAW_AGAIN_S = DRAW_AGAIN_S
+C.JOIN_M = JOIN_M
+C.JOIN_AGAIN_S = JOIN_AGAIN_S
+C.OFFICER_FIGHT = OFFICER_FIGHT
+C.ALWAYS_FLEE = ALWAYS_FLEE
+C.NEVER_FLEE = NEVER_FLEE
+C.USE_COVER = USE_COVER
+C.FIRE_M = FIRE_M
+C.HURT_SHARE = HURT_SHARE
+C.CARE_S = CARE_S
+C.REACH_M = REACH_M
+C.NOTHING_S = NOTHING_S
+C.QUIET_AFTER_S = QUIET_AFTER_S
+C.MAX_SCENE_S = MAX_SCENE_S
+C.EMPTY_HANDLE = EMPTY_HANDLE
+C.GUN = GUN
+return C
