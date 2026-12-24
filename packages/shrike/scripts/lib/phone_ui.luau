@@ -107,23 +107,35 @@ local settings_open = false
 local settings_sel = 1
 local panel_page = 1 -- 1 = status, 2 = settings
 local unit_page = 1
+local sprite_warn_at: number? = nil -- last time the high sprite-count warning was logged
 local dispatch_prompt = false -- target picker open (only shown when a waypoint is set)
 local dispatch_sel = 1 -- 1 = you, 2 = map waypoint
 local dispatch_note: string? = nil -- result of the last dispatch press on STATUS
 local dispatch_note_ok: boolean? = nil -- true sent, false refused, nil neutral
 local SETTINGS_ROWS = {
-	{ key = "kneel", label = "Medic kneel", detail = "Medics kneel by patients they treat" },
-	{ key = "hose", label = "Fire hose", detail = "Firefighters walk to fires and hose them" },
-	{ key = "cannon", label = "Water cannon", detail = "Engine driver aims the truck water cannon" },
-	{ key = "tow", label = "Tow contact", detail = "Show the Tow Truck phone contact" },
-	{ key = "tow_fixed", label = "Fixed tow", detail = "Tow truck carries the car if the hook fails" },
-	{ key = "auto_ems", label = "Auto EMS", detail = "Ambulance when officers are hurt or down" },
-	{ key = "auto_fire", label = "Auto fire", detail = "Fire dept when something is burning" },
-	{ key = "wanted_punish", label = "Wanted stars", detail = "Stars when you attack responding officers" },
-	{ key = "k9", label = "K9 unit", detail = "Police dog joins SWAT/NOOSE on scene" },
-	{ key = "tank", label = "Tank", detail = "Allow the tank as a last resort" },
+	{ key = "kneel", label = "Medic kneel", detail = "Medics kneel by patients" },
+	{ key = "hose", label = "Fire hose", detail = "Firefighters hose fires on foot" },
+	{ key = "cannon", label = "Water cannon", detail = "Driver aims the water cannon" },
+	{ key = "tow", label = "Tow contact", detail = "Show Tow Truck contact" },
+	{ key = "tow_fixed", label = "Fixed tow", detail = "Carry the car if hook fails" },
+	{ key = "auto_ems", label = "Auto EMS", detail = "Ambulance if officers hurt" },
+	{ key = "auto_fire", label = "Auto fire", detail = "Fire dept for nearby fires" },
+	{ key = "wanted_punish", label = "Wanted stars", detail = "Stars when you attack officers" },
+	{ key = "assault", label = "Waypoint assault", detail = "Waypoint police go in guns out" },
+	{ key = "k9", label = "K9 unit", detail = "Police dog with SWAT/NOOSE" },
+	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
+-- Long "doing" strings shortened for the unit list (each letter is one sprite,
+-- and the kit drops anything past 360 a frame).
+local SHORT_DOING: { [string]: string } = {
+	["to waypoint"] = "to WP",
+	["heading to waypoint"] = "to WP",
+	["walking to the waypoint"] = "walking to WP",
+	["waiting for the scene to be safe"] = "holding back",
+	["warning an armed suspect"] = "warning suspect",
+	["searching from the air"] = "searching (air)",
+}
 
 -- The call screen sits in VISE's calibrated phone screen rectangle
 -- (vise.gameui.phone.screen_rect), a stable screen-space box: no 3D phone
@@ -275,7 +287,12 @@ local function call_tick()
 				panel_page = if panel_page >= 2 then 1 else 2
 			elseif panel_page == 1 then
 				if pressed("UP", "DPAD_UP") and unit_page > 1 then unit_page -= 1
-				elseif pressed("DOWN", "DPAD_DOWN") then unit_page += 1
+				elseif pressed("DOWN", "DPAD_DOWN") then
+					local n = 0
+					for _, u in units do
+						if u.phase ~= "gone" and u.phase ~= "leave" then n += 1 end
+					end
+					if unit_page < math.max(1, math.ceil(n / 4)) then unit_page += 1 end
 				elseif select_pressed() then
 					-- Police to the player by default; a map waypoint is only
 					-- a target when picked in the prompt, never a silent redirect.
@@ -687,9 +704,47 @@ local function draw_settings_screen(w: number, h: number)
 	draw_phone_base(w, h)
 	Draw.text(game_time, 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85) })
 	Draw.text("5G", w - 26, 22, { size = 30, color = rgb(1, 1, 1, 0.85), align = "right" })
+	-- The kit shows at most 360 sprites a frame (every glyph and every rect is
+	-- one), shared with every other script, so the panel stays lean: flat rects,
+	-- short strings, and the target picker replaces the page instead of sitting
+	-- on top of a fully drawn page.
+	if dispatch_prompt then
+		local wp = waypoint_info()
+		Draw.rect(0, 0, w, h, rgb(0.02, 0.03, 0.05, 0.82))
+		Draw.rect(w * 0.08, 310, w * 0.84, 396, rgb(0.13, 0.16, 0.21, 1))
+		Draw.text("Send police to", w * 0.5, 338, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		local rows = {
+			{ label = "Your location", sub = "Come to you and follow you" },
+			{ label = "Map waypoint",
+				sub = if wp == nil then "No waypoint set"
+					elseif wp.reachable then wp.label .. " - search and fight"
+					else wp.label .. " - no road, go on foot" },
+		}
+		local y = 404
+		for i, row in rows do
+			local sel = i == dispatch_sel
+			Draw.rect(w * 0.12, y, w * 0.76, 96, if sel then rgb(0.32, 0.50, 0.72, 0.60) else rgb(1, 1, 1, 0.07))
+			if sel then
+				Draw.rect(w * 0.12, y, 6, 96, rgb(0.55, 0.80, 1.0, 1))
+			end
+			Draw.text(row.label, w * 0.17, y + 16, { size = 27, face = "bold", color = rgb(1, 1, 1, if sel then 1 else 0.92) })
+			Draw.text(row.sub, w * 0.17, y + 56,
+				{ size = 18, color = if sel then rgb(0.82, 0.90, 0.98, 0.98) else rgb(0.72, 0.76, 0.84, 0.95), max_width = w * 0.66 })
+			y += 110
+		end
+		local pad = vise.input.pad_connected()
+		Draw.text(if pad then "DPAD Choose  A Confirm  B Cancel" else "Up/Down  Enter Confirm  R Cancel",
+			w * 0.5, 660, { size = 22, color = rgb(0.72, 0.76, 0.84, 0.95), align = "center" })
+		return
+	end
 	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	Draw.round_rect(w * 0.12, 138, w * 0.36, 44, 12, if panel_page == 1 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
-	Draw.round_rect(w * 0.52, 138, w * 0.36, 44, 12, if panel_page == 2 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+	Draw.rect(w * 0.12, 138, w * 0.36, 44, if panel_page == 1 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+	Draw.rect(w * 0.52, 138, w * 0.36, 44, if panel_page == 2 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+	if panel_page == 1 then
+		Draw.rect(w * 0.12, 178, w * 0.36, 4, rgb(0.55, 0.80, 1.0, 1))
+	else
+		Draw.rect(w * 0.52, 178, w * 0.36, 4, rgb(0.55, 0.80, 1.0, 1))
+	end
 	Draw.text("STATUS", w * 0.30, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
 	Draw.text("SETTINGS", w * 0.70, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
 	if panel_page == 1 then
@@ -708,35 +763,36 @@ local function draw_settings_screen(w: number, h: number)
 				who = string.gsub(who, "^Vice City ", "")
 				who = string.gsub(who, "^the ", "")
 				who = string.gsub(who, "%s+%b()$", "")
-				local tag = if u.distraction then "[WP] " else ""
-				local s = string.format("[%s] %s%s - %s", u.phase or "?", tag, who, u.doing or "")
-				if #s > 50 then s = string.sub(s, 1, 49) .. "." end
+				local doing = u.doing or ""
+				doing = SHORT_DOING[doing] or doing
+				local tag = if u.distraction then "WP " else ""
+				-- No "[out]" / "[drive]" bracket: where a unit is going or what
+				-- it is doing already says it ("WP police - to WP", "- searching").
+				local s = string.format("%s%s - %s", tag, who, doing)
+				if #s > 28 then s = string.sub(s, 1, 26) .. ".." end
 				table.insert(lines, s)
 			end
 		end
-		Draw.round_rect(w * 0.06, 202, w * 0.88, 132, 18, rgb(1, 1, 1, 0.07))
-		Draw.text("ACTIVE RESPONSE", w * 0.10, 216, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
-		Draw.text(string.format("Units %d / %d   Heat %.0f   Threats %d", active_u, #lines, heat, threats), w * 0.10, 250,
+		Draw.rect(w * 0.06, 202, w * 0.88, 132, rgb(1, 1, 1, 0.07))
+		Draw.text("RESPONSE", w * 0.10, 216, { size = 21, color = rgb(0.62, 0.72, 0.86, 1) })
+		Draw.text(string.format("Units %d/%d  Heat %.0f  Threats %d", active_u, #lines, heat, threats), w * 0.10, 250,
 			{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		-- Units card runs down to the DISPATCH card, giving the page the same
-		-- bottom weight as the SETTINGS list: six rows a page, a short list
-		-- centred in it, and a standby block filling it when no unit is out.
+		-- Four rows a page keeps the unit list inside the sprite budget even with
+		-- a full escalation (lead + backup + SWAT + NOOSE + air + tank + autos).
 		local U_TOP, U_BOT = 398, 766
-		Draw.round_rect(w * 0.06, 350, w * 0.88, 430, 18, rgb(1, 1, 1, 0.07))
+		Draw.rect(w * 0.06, 350, w * 0.88, 430, rgb(1, 1, 1, 0.07))
 		Draw.text("UNITS", w * 0.10, 362, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
-		local PER, PITCH = 6, 56
+		local PER, PITCH = 4, 56
 		local pages = math.max(1, math.ceil(#lines / PER))
 		unit_page = math.clamp(unit_page, 1, pages)
 		local first = (unit_page - 1) * PER + 1
-		if pages > 1 then
-			Draw.text(string.format("PAGE %d / %d", unit_page, pages), w * 0.90, 362,
-				{ size = 20, color = rgb(0.62, 0.72, 0.86, 1), align = "right" })
-		end
+		Draw.text(string.format("PAGE %d/%d", unit_page, pages), w * 0.90, 362,
+			{ size = 20, color = rgb(0.62, 0.72, 0.86, if pages > 1 then 1 else 0.7), align = "right" })
 		if #lines == 0 then
 			Draw.text("STANDBY", w * 0.5, 516, { size = 21, face = "bold", color = rgb(0.62, 0.72, 0.86, 1), align = "center" })
 			Draw.text("No units out", w * 0.5, 550, { size = 28, face = "bold", color = rgb(1, 1, 1, 0.95), align = "center" })
-			Draw.text("Listening for local incidents.", w * 0.5, 594, { size = 21, color = rgb(0.72, 0.76, 0.84, 0.92), align = "center" })
-			Draw.text("Call 911 or dispatch police below.", w * 0.5, 626, { size = 19, color = rgb(0.56, 0.61, 0.70, 0.9), align = "center" })
+			Draw.text("Listening for local incidents", w * 0.5, 596, { size = 21, color = rgb(0.72, 0.76, 0.84, 0.92), align = "center" })
+			Draw.text("Call 911 or dispatch below", w * 0.5, 628, { size = 19, color = rgb(0.56, 0.61, 0.70, 0.9), align = "center" })
 		else
 			local last = math.min(first + PER - 1, #lines)
 			local count = last - first + 1
@@ -746,78 +802,53 @@ local function draw_settings_screen(w: number, h: number)
 				y += PITCH
 			end
 		end
-		-- Dispatch: the player is the default target; a map waypoint is an
-		-- explicit second choice, shown with its distance and direction.
 		local wp = waypoint_info()
-		Draw.round_rect(w * 0.06, 796, w * 0.88, 100, 18, rgb(1, 1, 1, 0.07))
+		Draw.rect(w * 0.06, 796, w * 0.88, 100, rgb(1, 1, 1, 0.07))
 		Draw.text("DISPATCH", w * 0.10, 806, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
-		Draw.text(if wp ~= nil then "Enter/A: choose target (you / waypoint)" else "Enter/A: send police to you",
+		Draw.text(if wp ~= nil then "Enter/A: you or waypoint" else "Enter/A: send police to you",
 			w * 0.10, 836, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		Draw.text(if wp ~= nil then "Map waypoint: " .. wp.label .. (if wp.reachable then "" else "  (no road - on foot)") else "No map waypoint set",
+		Draw.text(if wp ~= nil then "Waypoint " .. wp.label .. (if wp.reachable then "" else " (on foot)") else "No waypoint set",
 			w * 0.10, 869, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
 		if dispatch_note ~= nil then
 			local col = if dispatch_note_ok == true then rgb(0.45, 0.88, 0.55, 0.98)
 				elseif dispatch_note_ok == false then rgb(0.98, 0.55, 0.5, 0.98) else rgb(0.75, 0.78, 0.85, 0.95)
-			Draw.text(dispatch_note :: string, w * 0.5, 910, { size = 20, color = col, align = "center", wrap = w * 0.86 })
+			Draw.text(dispatch_note :: string, w * 0.5, 910,
+				{ size = 20, color = col, align = "center", max_width = w * 0.84 })
 		end
 	else
-		-- Compact 10-row layout: short labels plus the selected row's detail keep
-		-- the whole screen inside the game's per-frame sprite budget. Selection is
-		-- a soft blue tint with a slim accent bar, not a bright white slab.
-		local y = 204
+		local ROW_H, ROW_PITCH, TOP = 52, 56, 200
+		local y = TOP
 		for i, row in SETTINGS_ROWS do
 			local sel = i == settings_sel
 			local on = (OPT :: any)[row.key] == true
-			Draw.round_rect(w * 0.07, y, w * 0.86, 58, 14, if sel then rgb(0.32, 0.50, 0.72, 0.50) else rgb(1, 1, 1, 0.055))
+			Draw.rect(w * 0.07, y, w * 0.86, ROW_H, if sel then rgb(0.32, 0.50, 0.72, 0.50) else rgb(1, 1, 1, 0.055))
 			if sel then
-				Draw.rect(w * 0.07 + 8, y + 12, 5, 34, rgb(0.55, 0.80, 1.0, 1))
+				Draw.rect(w * 0.07, y, 5, ROW_H, rgb(0.55, 0.80, 1.0, 1))
 			end
-			Draw.text(row.label, w * 0.11, y + 15, { size = 22, face = if sel then "bold" else nil,
+			Draw.text(row.label, w * 0.11, y + 13, { size = 21, face = if sel then "bold" else nil,
 				color = if sel then rgb(1, 1, 1, 1) else rgb(0.90, 0.93, 0.97, 0.88) })
-			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 15,
-				{ size = 21, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 13,
+				{ size = 20, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
 					else (if sel then rgb(1.0, 0.58, 0.56, 1) else rgb(0.92, 0.48, 0.48, 0.95)), align = "right" })
-			y += 64
+			y += ROW_PITCH
 		end
-		local detail = "Restore every saved setting to default"
+		local detail = "Reset all settings"
 		local sel_row = SETTINGS_ROWS[settings_sel]
 		if sel_row ~= nil then detail = sel_row.detail end
-		Draw.text(detail, w * 0.5, 852, { size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center" })
+		Draw.text(detail, w * 0.5, 834,
+			{ size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center", max_width = w * 0.84 })
 		local sel = settings_sel == SETTINGS_RESET
-		Draw.round_rect(w * 0.07, 892, w * 0.86, 54, 14, if sel then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
+		Draw.rect(w * 0.07, 866, w * 0.86, 52, if sel then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
 		if sel then
-			Draw.rect(w * 0.07 + 8, 892 + 11, 5, 32, rgb(1.0, 0.62, 0.60, 1))
+			Draw.rect(w * 0.07, 866, 5, 52, rgb(1.0, 0.62, 0.60, 1))
 		end
-		Draw.text("Reset to defaults", w * 0.5, 906, { size = 23, face = "bold",
+		Draw.text("Reset all settings", w * 0.5, 879, { size = 22, face = "bold",
 			color = if sel then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
 	end
 	local pad = vise.input.pad_connected()
-	local keys = if panel_page == 1 then (if pad then "DPAD Page   B Close" else "Arrows Page  L/R Tab  R Close")
+	local keys = if panel_page == 1 then (if pad then "DPAD Page  B Close" else "Arrows Page  L/R Tab  R Close")
 		else (if pad then "DPAD Select  A Toggle  B Close" else "Enter Toggle  L/R Tab  R Close")
 	Draw.text(keys, w * 0.5, h - 64, { size = 22, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
-	if dispatch_prompt then
-		local wp = waypoint_info()
-		Draw.rect(0, 0, w, h, rgb(0.02, 0.03, 0.05, 0.72))
-		Draw.round_rect(w * 0.08, 310, w * 0.84, 470, 24, rgb(0.13, 0.16, 0.21, 1))
-		Draw.text("Send police to", w * 0.5, 338, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-		local rows = {
-			{ label = "Your location", sub = "They come to you and follow you." },
-			{ label = "Map waypoint", sub = if wp == nil then "No waypoint set" elseif wp.reachable then wp.label .. " from you - search and fight there" else "No road nearby - officers go in on foot" },
-		}
-		local y = 404
-		for i, row in rows do
-			local sel = i == dispatch_sel
-			Draw.round_rect(w * 0.12, y, w * 0.76, 96, 16, if sel then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
-			if sel then
-				Draw.rect(w * 0.12 + 10, y + 22, 6, 52, rgb(0.55, 0.80, 1.0, 1))
-			end
-			Draw.text(row.label, w * 0.17, y + 16, { size = 27, face = "bold", color = rgb(1, 1, 1, if sel then 1 else 0.92) })
-			Draw.text(row.sub, w * 0.17, y + 54, { size = 18, color = if sel then rgb(0.82, 0.90, 0.98, 0.98) else rgb(0.72, 0.76, 0.84, 0.95) })
-			y += 110
-		end
-		Draw.text(if pad then "DPAD Choose   A Confirm   B Cancel" else "Up/Down Choose   Enter Confirm   R Cancel",
-			w * 0.5, 664, { size = 22, color = rgb(0.72, 0.76, 0.84, 0.95), align = "center" })
-	end
 end
 
 local function call_draw(dt: number)
@@ -836,6 +867,13 @@ local function call_draw(dt: number)
 		call("HUD::SET_TEXT_RENDER_ID", "i32->", phone.rt)
 		local painter = if settings_open and call_state == "idle" then draw_settings_screen else draw_call_screen
 		local ok, err = pcall(painter, Draw.width(), 1080)
+		-- The kit drops sprites past 360 a frame (the game allows 400 for every
+		-- script together): leave a line in the log if the panel gets close.
+		local used = Draw.count()
+		if used >= 320 and (sprite_warn_at == nil or C.time.now - sprite_warn_at >= 10.0) then
+			sprite_warn_at = C.time.now
+			log(string.format("phone UI drew %d sprites this frame (kit limit 360)", used))
+		end
 		local rd: number = if render_default ~= nil then render_default else 0
 		call("HUD::SET_TEXT_RENDER_ID", "i32->", rd)
 		if ok and phone.on == nil then phone.warm += 1 end

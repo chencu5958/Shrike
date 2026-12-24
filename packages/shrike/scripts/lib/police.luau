@@ -278,11 +278,14 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 				end
 				local gidx = base + i
 				local n = math.max(total, 1)
-				local inside = inside_point(ax, ay, az)
+				-- A waypoint crew sweeps the street and the area around the marker,
+				-- never building interiors: door-probing at a waypoint just made
+				-- them pace round a doorway instead of fighting.
+				local inside = u.distraction ~= true and inside_point(ax, ay, az)
 				-- Already in a building while the anchor is outside: keep
 				-- searching this building around where the officer is now,
 				-- instead of turning round and walking back to the street.
-				if inside_entity(o) and not inside then
+				if u.distraction ~= true and inside_entity(o) and not inside then
 					ax, ay, az = ox, oy, oz or az
 					inside = true
 				end
@@ -322,7 +325,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					-- building nearby (interior probes), the rest fan out in
 					-- different directions on the street.
 					local door = nil
-					local doors = nearby_interiors(ax, ay, az)
+					local doors = if u.distraction ~= true then nearby_interiors(ax, ay, az) else ({} :: any)
 					if #doors > 0 and i % 2 == 1 then
 						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
 						for k = 0, #doors - 1 do
@@ -633,51 +636,104 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 			end
 		end
 	end
-	local fresh = 0
-	for p in people_near(px, py, pz, DISTRACTION_M, ped) do
+	-- Everyone in range of the waypoint or of any officer on it: officers that
+	-- walked into a building see the people inside (at their own interior spot),
+	-- and a gang a little off the marker is still caught by the crew next to it.
+	-- Assault mode (option) sweeps a wider circle around the waypoint.
+	local reach = if OPT.assault ~= false then DISTRACTION_M + 15.0 else DISTRACTION_M
+	local near_set: { [string]: boolean } = {}
+	for p in people_near(px, py, pz, reach, ped) do near_set[p] = true end
+	for _, o in officers do
+		local ox, oy, oz = position(o)
+		if ox ~= nil and oy ~= nil then
+			for p in people_near(ox, oy, oz or pz, 25.0, ped) do near_set[p] = true end
+		end
+	end
+	local seen, fresh, targets = 0, 0, 0
+	local why_new: { string } = {}
+	for p in near_set do
 		if alive(p) then
-			local is_new = sc.threats[p] == nil
-			local hit = not is_new
-			if is_new then
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop ~= true then
+			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+			if cop ~= true then
+				seen += 1
+				local is_new = sc.threats[p] == nil
+				local hit = not is_new
+				local how: string? = nil
+				if is_new then
 					local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
-					if armed == true then hit = true end
-					if not hit then
-						local _, grp = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
-						if type(grp) == "number" and faction_group(grp) then hit = true end
+					local _, grp = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
+					local _, rel_you = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, ped)
+					local rel_cop = nil
+					for _, o in officers do
+						local _, r = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, o)
+						if type(r) == "number" and (rel_cop == nil or r > rel_cop) then rel_cop = r end
 					end
-					if not hit then
-						-- Hostile relationship toward the player (4 = dislike, 5 = hate):
-						-- gang members who happen to be unarmed are still targets.
-						local _, rel = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, ped)
-						if type(rel) == "number" and rel >= 4 then hit = true end
+					if armed == true then how = "armed"
+					elseif type(grp) == "number" and faction_group(grp) then how = "faction"
+					-- Hostile toward the player or toward the police (4 = dislike,
+					-- 5 = hate): gang members who happen to be unarmed are still
+					-- targets, and our officers are in the COP group so any gang
+					-- that hates the police shows up here whatever its group name.
+					elseif type(rel_you) == "number" and rel_you >= 4 then how = "hostile to you"
+					elseif type(rel_cop) == "number" and rel_cop >= 4 then how = "hostile to police"
 					end
-					if not hit then
+					if how == nil then
+						local _, sel = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+						if type(sel) == "number" and sel ~= 0 and sel ~= 0xA2719263 then how = "weapon in hand" end
+					end
+					if how == nil then
 						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-						if shooting == true then hit = true end
+						local _, melee = call("PED::IS_PED_IN_MELEE_COMBAT", "h->b", p)
+						if shooting == true then how = "shooting"
+						elseif melee == true then how = "fighting"
+						end
 					end
-					if not hit then
+					if how == nil then
 						for _, o in officers do
 							local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-							if c == true then hit = true; break end
+							if c == true then how = "in combat with police"; break end
+						end
+					end
+					if how ~= nil then hit = true end
+					if not hit and is_lead(u) then
+						-- What the game says about people at the waypoint who were
+						-- not taken as targets (first few a dispatch), so a missed
+						-- gang shows its group hash and relations in the log.
+						sc.dt_seen = sc.dt_seen or {}
+						sc.dt_n = sc.dt_n or 0
+						if sc.dt_seen[p] == nil and sc.dt_n < 8 then
+							sc.dt_seen[p] = true
+							sc.dt_n += 1
+							log(string.format("police unit: waypoint ped skipped: group 0x%X armed=%s relYou=%s relCop=%s",
+								if type(grp) == "number" then grp else 0, tostring(armed), tostring(rel_you), tostring(rel_cop)))
 						end
 					end
 				end
-			end
-			if hit then
-				sc.threats[p] = now
-				if is_new then
-					fresh += 1
-					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					sc.threat_heat[p] = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+				if hit then
+					targets += 1
+					sc.threats[p] = now
+					if is_new then
+						fresh += 1
+						if how ~= nil then table.insert(why_new, how) end
+						local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+						sc.threat_heat[p] = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+					end
 				end
 			end
 		end
 	end
-	if fresh > 0 and is_lead(u) and now - (sc.dt_log_at or -99.0) >= 2.0 then
-		sc.dt_log_at = now
-		log(string.format("police unit: %d armed/gang target(s) at the waypoint, no warning - engaging", fresh))
+	if is_lead(u) then
+		if fresh > 0 and now - (sc.dt_log_at or -99.0) >= 2.0 then
+			sc.dt_log_at = now
+			log(string.format("police unit: %d armed/gang target(s) at the waypoint (%s), no warning - engaging",
+				fresh, if #why_new > 0 then table.concat(why_new, ", ") else "threat"))
+		end
+		-- A summary line every 10 s (and once at the start) so a waypoint with
+		-- nobody to fight, or a missed gang, is clear from the log.
+		if sc.dt_sum_at == nil or now - sc.dt_sum_at >= 10.0 then
+			sc.dt_sum_at = now
+			log(string.format("police unit: waypoint scan: %d person(s) in range, %d target(s)", seen, targets))
+		end
 	end
 end
 
@@ -767,12 +823,41 @@ local function task_self_def(sc: any, o: string, ped: string)
 	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, 0, 0, 0, 0)
 end
 
+local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
+
+-- Take out the best weapon the ped carries (waypoint crews go in hot).
+local function draw_weapon(o: string): boolean
+	local ok, w = call("WEAPON::GET_BEST_PED_WEAPON", "h,b->u32", o, false)
+	if ok and type(w) == "number" and w ~= 0 and w ~= UNARMED_WEAPON then
+		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, w, true, 0, false, false, 0)
+		return true
+	end
+	return false
+end
+
 local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	-- Ready from the start, so they react to being shot at at once (the tank's
 	-- driver stays as he is, in the tank).
 	for _, o in u.crew do
 		if alive(o) and u.role ~= "tank" then police_ready(sc, o :: string) end
+	end
+	-- Waypoint assault (option): the crew gets out with weapons drawn and
+	-- sweeps the area hot, instead of only reacting to what the scan flagged.
+	if u.distraction == true and OPT.assault ~= false and u.role ~= "air" and u.role ~= "tank" then
+		local first = sc.assault_at == nil
+		if first then
+			sc.assault_at = C.time.now
+			if is_lead(u) then log("police unit: weapons out, assaulting the area") end
+		end
+		for _, o in u.crew do
+			if alive(o) then
+				local key = o :: string
+				if first or u.polls % 8 == 0 then
+					draw_weapon(key)
+				end
+			end
+		end
 	end
 	sc.last_pos = sc.last_pos or {}
 	sc.was_alive = sc.was_alive or {}
@@ -960,6 +1045,30 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 			u.doing = "warning an armed suspect"
 			return true
+		end
+		-- Crew that got out of a blocked car and is walking in: keep them walking
+		-- to the scene and only start the search timer once they are there, so a
+		-- long walk never burns the search window and sends them away early.
+		if u.walked == true then
+			local arrived = true
+			sc.walk_task = sc.walk_task or {}
+			for _, o in u.crew do
+				if alive(o) then
+					local ox, oy = position(o :: string)
+					if ox ~= nil and oy ~= nil and dist(ox, oy, px, py) > 25.0 then
+						arrived = false
+						if sc.walk_task[o] == nil or C.time.now - sc.walk_task[o] >= 8.0 then
+							sc.walk_task[o] = C.time.now
+							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o :: string, px, py, pz, 2.0, EMPTY_HANDLE, false, 0, -1.0)
+						end
+					end
+				end
+			end
+			if not arrived then
+				sc.search_from = C.time.now
+				u.doing = if u.distraction then "walking to the waypoint" else "walking to you"
+				return true
+			end
 		end
 		if C.time.now - sc.search_from < SEARCH_S then
 			search_poll(u, px, py, pz)

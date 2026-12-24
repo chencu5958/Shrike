@@ -96,22 +96,30 @@ default) or **Map waypoint**, shown with its distance and direction from you
 (e.g. `240 m NE`). Picking the waypoint anchors a police response there instead
 of on you. Its spawn, drive, scan, building search and retreat check are all
 anchored to the waypoint, so walking away does not pull the officers off it.
-They scan 45 m around the waypoint and go straight into combat (no hands-up
-warning) with anyone there who is armed, in a gang/security relationship group,
-hostile to you, or already shooting or fighting, then escalate through the
-normal backup / SWAT / NOOSE chain. Status rows mark waypoint units with `[WP]`
-and show where a unit is going (`to you` / `to waypoint`), and the dispatch card
-says why a press was refused (for example how many seconds remain on the
-60-second rule). If the car gets blocked on the way (a gate, a fence, a jam),
-the crew gets out and walks the rest when the waypoint is within 280 m; farther
-than that the unit is stood down with a `vise.log` line rather than driving at
-the waypoint until the 3-minute timeout. A waypoint with no road within reach (farther than 160 m from
-a road node, or farther than a unit can spawn from) still gets officers: they
-are spawned on foot at the waypoint itself, with no patrol car, and search and
-fight there like any other waypoint unit. The panel marks such a waypoint
-`(no road - on foot)` and the dispatch note says `on foot`. Switching between
-a normal call and a waypoint distraction is allowed immediately; repeating the
-same kind is still limited by the 60-second rule.
+With the Waypoint assault setting on (default), they get out with weapons drawn
+and sweep 60 m around the waypoint plus 25 m around each officer (so they also
+see people inside a building they have entered). They go straight into combat
+(no hands-up warning) with anyone there who is armed or has a weapon in hand,
+in a gang/security relationship group, hostile to you or to the police
+(Shrike's officers run in the game's COP relationship group), or already
+shooting or fighting, then escalate through the normal backup / SWAT / NOOSE
+chain. Status rows mark waypoint units with `WP` and show where a unit is going
+(`to WP` / `to you`), and the dispatch card says why a press was refused (for
+example how many seconds remain on the 60-second rule). A waypoint unit's car
+drives to the nearest road to the waypoint (up to 280 m away) and the crew
+walks in from there, instead of driving off the road at the waypoint. If the
+car gets blocked on the way (a gate, a fence, a jam) they get out and walk the
+rest; the crew is kept walking to the waypoint before the search clock starts,
+so a long walk never sends them away early. Waypoint crews never probe or
+search building interiors; they sweep the street and the area around the
+marker. A wedged waypoint car gets out and walks on the first stuck check
+(about 6 s) instead of racing its engine. A waypoint with no road within reach (farther than
+160 m from a road node, or farther than a unit can spawn from) still gets
+officers: they are spawned on foot at the waypoint itself, with no patrol car,
+and search and fight there like any other waypoint unit. The panel marks such a
+waypoint `(no road - on foot)` and the dispatch note says `on foot`. Switching
+between a normal call and a waypoint distraction is allowed immediately;
+repeating the same kind is still limited by the 60-second rule.
 
 ## Who comes
 
@@ -194,10 +202,14 @@ them (`vise.storage`); a saved value wins over the file default until reset.
   the stars; the game handles the wanted response itself.
 - `tank_support`: allow the tank as an optional last resort at the highest
   threat level. Off by default.
+- `distraction_assault`: waypoint police get out with weapons drawn and sweep
+  the area hot (60 m around the waypoint plus everyone near each officer)
+  instead of only searching and reacting (`false`: weapons stay holstered
+  until someone armed or hostile is found). On by default.
 
-The Settings page in the Shrike app shows these as: Medics kneel, Firefighter
-hoses, Engine water cannon, Tow Truck contact, Fixed tow fallback, Auto
-ambulance, Auto fire dept, Wanted penalty and Tank support.
+The Settings page in the Shrike app shows these as: Medic kneel, Fire hose,
+Water cannon, Tow contact, Fixed tow, Auto EMS, Auto fire, Wanted stars,
+Waypoint assault, K9 unit and Tank.
 
 ## Notes and limits
 

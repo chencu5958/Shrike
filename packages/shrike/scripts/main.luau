@@ -27,6 +27,7 @@ local find_ped_type = C.find_ped_type
 local finite = C.finite
 local road = C.road
 local STUCK_WALK_M = C.STUCK_WALK_M
+local COP_REL = 0xA49E591C -- joaat("COP"): the game's police relationship group
 local pair_of = C.pair_of
 local alive = C.alive
 local crew_of_any = C.crew_of_any
@@ -359,6 +360,13 @@ local function unit_poll(u: Unit, ped: string)
 					if u.crew[i] == nil and string.upper(m) == model and u.crew[i] == nil then
 						u.crew[i] = p
 						M.show_crew(p, svc.key, i)
+						if svc.key == "police" then
+							-- In the COP relationship group: gangs that hate the police
+							-- react to them, and the waypoint scan can tell who is
+							-- hostile to the police (not only to the player).
+							call("PED::SET_PED_RELATIONSHIP_GROUP_HASH", "h,u32->", p, COP_REL)
+							call("PED::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH", "h,u32->", p, COP_REL)
+						end
 						if u.role == "swat" or u.role == "noose" then
 							call("WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED", "h,u32,u32->", p, TACTICAL_SET, LOADOUT)
 							-- Tactical officers are armoured: they hold a fight
@@ -366,14 +374,24 @@ local function unit_poll(u: Unit, ped: string)
 							call("PED::SET_PED_ARMOUR", "h,i32->", p, 100)
 							call("PED::SET_PED_MAX_HEALTH", "h,i32->", p, 300)
 							call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", p, 300, EMPTY_HANDLE, false, false)
-						elseif (u.role == nil or u.role == "backup") and i == 2 then
-							-- Patrol car's second officer carries the shotgun and a
-							-- light vest, like a real patrol trunk long gun.
-							local okg, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x2E40179C, 1) -- Girardi AZ1200
-							if not okg or given == 0 then
-								log("police unit: the patrol shotgun item was not accepted by the game")
+						elseif svc.key == "police" then
+							if (u.role == nil or u.role == "backup") and i == 2 then
+								-- Patrol car's second officer carries the shotgun and a
+								-- light vest, like a real patrol trunk long gun.
+								local okg, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x2E40179C, 1) -- Girardi AZ1200
+								if not okg or given == 0 then
+									log("police unit: the patrol shotgun item was not accepted by the game")
+								end
+								call("PED::SET_PED_ARMOUR", "h,i32->", p, 50)
+							else
+								-- Sidearm: scripted patrol officers spawn unarmed, so
+								-- without one they show empty hands until an attack
+								-- task makes the game hand them a gun.
+								local okp, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x63701876, 1) -- Duke 1922
+								if not okp or given == 0 then
+									log("police unit: the patrol sidearm item was not accepted by the game")
+								end
 							end
-							call("PED::SET_PED_ARMOUR", "h,i32->", p, 50)
 						end
 						if not foot then call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i]) end
 						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
@@ -503,18 +521,17 @@ local function unit_poll(u: Unit, ped: string)
 			-- walk away, so it allows the full walking distance.
 			local short_m = if u.distraction == true then STUCK_WALK_M else 110.0
 			if flat <= short_m and stopped and u.go_x ~= nil and u.go_y ~= nil
-				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
+				and dist(cx, cy, u.go_x, u.go_y) <= 15.0 and u.role ~= "tank" and u.role ~= "air" then
 				M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
 				return
 			end
 			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
-				and dist(cx, cy, ax, ay) > 55.0 then
+				and dist(cx, cy, ax, ay) > 55.0 and (u.leg_at == nil or C.time.now - u.leg_at >= 3.0) then
+				u.leg_at = C.time.now
 				M.drive_to(u, ax, ay, az) -- the next leg toward you
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, ax, ay) > 20 then
 				M.drive_to(u, ax, ay, az) -- you moved: the new place
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
 			if u.prog_at == nil then
@@ -524,7 +541,7 @@ local function unit_poll(u: Unit, ped: string)
 				-- Below STUCK_M, or wedged against something (a gate, a fence) with
 				-- the engine pushing but barely any ground covered.
 				if moved < STUCK_M or (moved < 8.0 and type(speed) == "number" and speed <= 1.0) then
-					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air" then
+					if u.repos_tried ~= true and u.distraction ~= true and u.role ~= "tank" and u.role ~= "air" then
 						u.repos_tried = true
 						if M.reposition(u, ax, ay, az) then
 							u.stuck_n = 0
@@ -536,7 +553,9 @@ local function unit_poll(u: Unit, ped: string)
 					end
 					u.stuck_n = (u.stuck_n or 0) + 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
-					local bail_n = if quick then 1 else 3
+					-- A waypoint car does not teleport about: once it is wedged the
+					-- crew simply gets out and walks instead of trying again.
+					local bail_n = if u.distraction == true then 1 elseif quick then 1 else 3
 					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
 						if flat <= STUCK_WALK_M then
 							-- Blocked by a gate, fence or jam: get out and walk the rest.

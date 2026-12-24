@@ -37,6 +37,10 @@ local SETTINGS = {
 	tank_support = false,
 	-- Send the scripted K9 dog out with SWAT/NOOSE.
 	k9_support = true,
+	-- Waypoint distraction: the crew gets out with weapons drawn and assaults
+	-- the area (wider scan, guns in hand) instead of only searching. false:
+	-- they search and only fight when they run into armed/hostile people.
+	distraction_assault = true,
 }
 
 local VERSION = "2.0.0"
@@ -66,6 +70,7 @@ local OPT = {
 	wanted_punish = flag("wanted_punishment", true),
 	tank = flag("tank_support", false),
 	k9 = flag("k9_support", true),
+	assault = flag("distraction_assault", true),
 }
 
 local DEFAULT_OPT = table.clone(OPT)

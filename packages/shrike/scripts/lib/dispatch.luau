@@ -570,9 +570,15 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			-- the road a car cannot drive to; aiming there made the driver loop).
 			-- A waypoint goes to its road even when that is a walk away: the crew
 			-- parks on the nearest road and walks in instead of driving at a
-			-- yard, gate or field it cannot cross.
+			-- yard, gate or field it cannot cross. The waypoint's own map height
+			-- can miss the road search, so the robust lookup is used there.
+			local nx, ny, nz
+			if u.distraction == true then
+				nx, ny, nz = nearest_road(x, y, z)
+			else
+				nx, ny, nz = road(x, y, z, x, y)
+			end
 			local snap = if u.distraction == true then STUCK_WALK_M else 60.0
-			local nx, ny, nz = road(x, y, z, x, y)
 			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= snap then
 				tx, ty, tz = nx, ny, nz
 			end
@@ -584,8 +590,10 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			local d = dist(carx, cary, tx, ty)
 			local k = 120.0 / d
 			local ix, iy = carx + (tx - carx) * k, cary + (ty - cary) * k
-			local nx, ny, nz = road(ix, iy, tz, tx, ty)
-			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, ix, iy) <= 35.0 then
+			-- Keep each leg on a road when one is near the 120 m mark: aiming at a
+			-- bare point across a field or a bay made the driver charge at it.
+			local nx, ny, nz = nearest_road(ix, iy, tz)
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, ix, iy) <= 60.0 then
 				tx, ty, tz = nx, ny, nz
 			else
 				tx, ty = ix, iy
@@ -607,7 +615,12 @@ local function reposition(u: Unit, px: number, py: number, pz: number): boolean
 	for _, r in { 55.0, 68.0, 80.0, 48.0 } do
 		for i = 0, 7 do
 			local a = turn + i * math.pi / 4
-			local nx, ny, nz, h = road(px + math.cos(a) * r, py + math.sin(a) * r, pz, px, py)
+			local qx, qy = px + math.cos(a) * r, py + math.sin(a) * r
+			local nx, ny, nz, h = road(qx, qy, pz, px, py)
+			if nx == nil or ny == nil or nz == nil or h == nil then
+				local gz = ground_z(qx, qy)
+				if gz ~= nil then nx, ny, nz, h = road(qx, qy, gz, px, py) end
+			end
 			if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
 				and dist(nx, ny, px, py) >= 40.0 and dist(nx, ny, px, py) <= 90.0 then
 				local clear = true
