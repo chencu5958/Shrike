@@ -400,6 +400,18 @@ local function hot_near(u: Unit, ped: string, px: number, py: number, pz: number
 			end
 		end
 	end
+	-- Threats tracked by any police scene (distraction targets included) count
+	-- for the tank and the helicopter gunships too, within their scan radius.
+	for _, v in units do
+		if v.svc.key == "police" and v.scene ~= nil and not v.scene.ended then
+			for p, at in v.scene.threats do
+				local x, y = position(p)
+				if alive(p) and now - at <= THREAT_COOL_S and x ~= nil and y ~= nil and dist(x, y, px, py) <= radius then
+					u.hot[p] = now
+				end
+			end
+		end
+	end
 	return u.hot
 end
 
@@ -437,8 +449,9 @@ end
 local function heli_task(u: Unit, px: number, py: number, pz: number, speed: number)
 	local pilot, car = u.crew[1], u.car
 	if valid(pilot) and valid(car) then
-		-- Mission 4 follows a target entity: give it the player, or it just hovers.
-		local target = me() or EMPTY_HANDLE
+		-- Mission 4 follows a target entity: give it the player on a normal call;
+		-- a distraction helicopter holds over the waypoint instead.
+		local target = (if u.site ~= nil then EMPTY_HANDLE else (me() or EMPTY_HANDLE))
 		call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
 			pilot, car, EMPTY_HANDLE, target, px, py, pz, 4, speed, 20.0, -1.0, 80.0, 40.0, 10,
 			0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -578,6 +591,96 @@ local function scan_shared_threats(ped: string, px: number, py: number, pz: numb
 	end
 end
 
+-- Waypoint distraction: the officers were told there are armed criminals at
+-- the map waypoint, so they scan a wider 45 m circle around the site and treat
+-- anyone who is armed (even a holstered pistol), in a gang/security group, or
+-- already fighting/shooting as a hostile target immediately - no hands-up
+-- warning. Adding them to sc.threats sends the normal combat loop at them with
+-- TASK_COMBAT_PED, which pulls the whole scene into a firefight and feeds heat.
+local DISTRACTION_M = 45.0
+local faction_groups: { [number]: boolean }? = nil
+local function faction_group(hash: number): boolean
+	if faction_groups == nil then
+		faction_groups = {}
+		local joaat = (vise :: any).joaat
+		if type(joaat) == "function" then
+			local names = {
+				"AMBIENT_GANG_BALLAS", "AMBIENT_GANG_FAMILY", "AMBIENT_GANG_MARABUNTE", "AMBIENT_GANG_SALVA",
+				"AMBIENT_GANG_LOST", "AMBIENT_GANG_MEXICAN", "AMBIENT_GANG_WEICHENG", "AMBIENT_GANG_HILLBILLY",
+				"SECURITY_GUARD", "SECUROBOB",
+				"GANG_1", "GANG_2", "GANG_9", "GANG_10", "GANG_11", "GANG_12", "GANG_13", "GANG_14",
+				"GANG_15", "GANG_16", "GANG_17", "GANG_18", "GANG_19", "GANG_20", "GANG_21", "GANG_22",
+				"GANG_23", "GANG_24", "GANG_25", "GANG_26", "GANG_27", "GANG_28", "GANG_29", "GANG_30",
+				"GANG_31", "GANG_32", "GANG_33", "GANG_34", "GANG_35", "GANG_36", "GANG_37", "GANG_38",
+				"GANG_39", "GANG_40",
+			}
+			for _, n in names do
+				local ok, h = pcall(joaat, n)
+				if ok and type(h) == "number" then faction_groups[h] = true end
+			end
+		end
+	end
+	return faction_groups[hash] == true
+end
+
+local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: number, pz: number)
+	local now = C.time.now
+	local officers: { string } = {}
+	for _, v in units do
+		if v.svc.key == "police" and v.phase == "out" then
+			for _, o in v.crew do
+				if alive(o) then officers[#officers + 1] = o :: string end
+			end
+		end
+	end
+	local fresh = 0
+	for p in people_near(px, py, pz, DISTRACTION_M, ped) do
+		if alive(p) then
+			local is_new = sc.threats[p] == nil
+			local hit = not is_new
+			if is_new then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop ~= true then
+					local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
+					if armed == true then hit = true end
+					if not hit then
+						local _, grp = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
+						if type(grp) == "number" and faction_group(grp) then hit = true end
+					end
+					if not hit then
+						-- Hostile relationship toward the player (4 = dislike, 5 = hate):
+						-- gang members who happen to be unarmed are still targets.
+						local _, rel = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, ped)
+						if type(rel) == "number" and rel >= 4 then hit = true end
+					end
+					if not hit then
+						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+						if shooting == true then hit = true end
+					end
+					if not hit then
+						for _, o in officers do
+							local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
+							if c == true then hit = true; break end
+						end
+					end
+				end
+			end
+			if hit then
+				sc.threats[p] = now
+				if is_new then
+					fresh += 1
+					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+					sc.threat_heat[p] = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+				end
+			end
+		end
+	end
+	if fresh > 0 and is_lead(u) and now - (sc.dt_log_at or -99.0) >= 2.0 then
+		sc.dt_log_at = now
+		log(string.format("police unit: %d armed/gang target(s) at the waypoint, no warning - engaging", fresh))
+	end
+end
+
 -- Off-scene support from the fight: hurt or down officers get an ambulance;
 -- officers, police cars, you or the ground nearby on fire get the fire
 -- department. Each is called once, and again only after the earlier unit left.
@@ -615,7 +718,7 @@ local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number
 	if not burning and fires_at(px, py, pz, 35.0) > 0 then burning = true end
 	if OPT.auto_fire and burning and (sc.fire_at == nil or (now - sc.fire_at >= 60.0 and (units.fire == nil or units.fire.phase == "gone")))
 		and (units.fire == nil or units.fire.phase == "gone") then
-		if M.send_key("fire") then
+		if M.send_key("fire", (if u.distraction then u.site else nil)) then
 			sc.fire_at = now
 			log("police unit: something is on fire, calling the fire department")
 		end
@@ -624,7 +727,7 @@ local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number
 		and (sc.ems_at == nil or (now - sc.ems_at >= 60.0 and (units.ems == nil or units.ems.phase == "gone")))
 		and (units.ems == nil or units.ems.phase == "gone") then
 		COUNT.patient = down_ped or hurt_ped
-		if M.send_key("ems") then
+		if M.send_key("ems", (if u.distraction then u.site else nil)) then
 			sc.ems_at = now
 			log("police unit: an officer is hurt or down, calling an ambulance")
 		else
@@ -685,7 +788,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local lp = sc.last_pos[key]
 				if lp ~= nil then
 					push_lead(lp[1], lp[2], lp[3], "officer down", key)
-					log(string.format("%s unit: an officer is down, last spot shared (%.0f m from you)", u.svc.key, dist(lp[1], lp[2], px, py)))
+					log(string.format("%s unit: an officer is down, last spot shared (%.0f m from %s)", u.svc.key,
+						dist(lp[1], lp[2], px, py), (if u.distraction then "the waypoint" else "you")))
 				end
 			end
 		end
@@ -694,6 +798,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	if u.role == "air" then return air_poll(u, ped, px, py, pz) end
 	auto_support(u, sc, px, py, pz)
 	scan_shared_threats(ped, px, py, pz)
+	-- Self-defence range is measured from the real player even for a unit whose
+	-- scene anchor is a distant waypoint.
+	local spx, spy = px, py
+	if u.distraction == true then
+		local mx, my = position(ped)
+		if mx ~= nil and my ~= nil then spx, spy = mx, my end
+	end
 	for p, at in shared_hot do
 		if sc.threats[p] == nil and is_lead(u)
 			and C.time.now - (sc.threat_log_at or -99) >= 2.5 then
@@ -704,6 +815,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		sc.threats[p] = at
 		local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
 		if type(w) == "number" then sc.threat_heat[p] = WEAPON_HEAT[w] or 0.8 end
+	end
+	if u.distraction == true and u.polls % 2 == 0 then
+		distraction_scan(u, sc, ped, px, py, pz)
 	end
 	-- A threat is kept while alive and near you or any officer of any unit.
 	local function near_unit(x: number, y: number): boolean
@@ -743,7 +857,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	if sc.player_assault == true and #list == 0 then
 		local self_busy = false
 		for _, o in u.crew do
-			if alive(o) and self_target(sc, o :: string, ped, px, py) then
+			if alive(o) and self_target(sc, o :: string, ped, spx, spy) then
 				task_self_def(sc, o :: string, ped)
 				self_busy = true
 			end
@@ -804,7 +918,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
-		if #suspects > 0 then
+		if #suspects > 0 and u.distraction ~= true then
 			if is_lead(u) and (sc.suspect_at == nil or C.time.now - sc.suspect_at >= 10.0) then
 				sc.suspect_at = C.time.now
 				log(string.format("police unit: %d armed suspect(s) near the caller, moving in", #suspects))
@@ -1047,24 +1161,24 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				sc.heavy_role = heavy_role
 				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (ground %d/4, cops %d)",
 					heat, #list, arms, down, if heavy_role == "noose" then "NOOSE heavy unit" else "SWAT", sc.heavy_waves, ground, alive_cops))
-				M.send_extra(heavy_role, tgt)
+				M.send_extra(heavy_role, tgt, u.site, u.distraction)
 				if sc.air_at == nil then
 					sc.air_at = C.time.now
 					log("police unit: air support requested with the heavy unit")
-					M.send_extra("air", tgt)
+					M.send_extra("air", tgt, u.site, u.distraction)
 				end
 			elseif ground < 4 and patrol_cars < patrol_cap and patrol_alive < patrol_cap * 2
 				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
 				sc.backup_at = C.time.now
 				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): a replacement patrol car requested (ground %d/4, cops %d)",
 					heat, #list, arms, down, ground, alive_cops))
-				M.send_extra("backup", tgt)
+				M.send_extra("backup", tgt, u.site, u.distraction)
 			elseif (sc.heavy_waves or 0) > 0 and OPT.tank and sc.tank_at == nil and heat >= HEAT_ALL
 				and (#list >= 3 or arms >= 3.5 or down >= 2) then
 				sc.tank_at = C.time.now
 				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank requested (Tank support is on)",
 					heat, #list, arms, down))
-				M.send_extra("tank", tgt)
+				M.send_extra("tank", tgt, u.site, u.distraction)
 			end
 		end
 		if sc.tank_at ~= nil and C.time.now - sc.tank_at < 6 then
@@ -1090,7 +1204,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", ok, p)
 				if c == true then in_fight = true; break end
 			end
-			local self_now = self_target(sc, ok, ped, px, py)
+			local self_now = self_target(sc, ok, ped, spx, spy)
 			if self_now then
 				task_self_def(sc, ok, ped)
 			elseif i > engage_slots and not in_fight then
@@ -1149,7 +1263,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	end
 	if sc.player_assault == true then
 		for _, o in u.crew do
-			if alive(o) and self_target(sc, o :: string, ped, px, py) then
+			if alive(o) and self_target(sc, o :: string, ped, spx, spy) then
 				task_self_def(sc, o :: string, ped)
 			end
 		end

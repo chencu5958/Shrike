@@ -199,7 +199,16 @@ local function call_tick()
 				panel_page = if panel_page >= 2 then 1 else 2
 			elseif panel_page == 1 then
 				if pressed("UP", "DPAD_UP") and unit_page > 1 then unit_page -= 1
-				elseif pressed("DOWN", "DPAD_DOWN") then unit_page += 1 end
+				elseif pressed("DOWN", "DPAD_DOWN") then unit_page += 1
+				elseif select_pressed() then
+					-- Send a fresh police response to the player's map waypoint
+					-- (distraction); they anchor there and fight aggressively.
+					if M.send_distraction() then
+						play("police")
+					else
+						play("busy")
+					end
+				end
 			else
 				if pressed("UP", "DPAD_UP") then
 					settings_sel = if settings_sel <= 1 then SETTINGS_RESET else settings_sel - 1
@@ -593,7 +602,7 @@ local function draw_settings_screen(w: number, h: number)
 			Draw.text(string.format("Page %d / %d", unit_page, pages), w * 0.5, 676,
 				{ size = 24, color = rgb(0.70, 0.75, 0.82, 1), align = "center" })
 		end
-		Draw.text("UP/DOWN pages   LEFT/RIGHT tab", w * 0.5, h - 126,
+		Draw.text("Enter/A: send police to map waypoint", w * 0.5, h - 126,
 			{ size = 20, color = rgb(0.62, 0.65, 0.72, 0.9), align = "center" })
 	else
 		-- Compact 10-row layout: short labels plus the selected row's detail keep

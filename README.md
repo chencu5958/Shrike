@@ -80,6 +80,20 @@ in the countryside. You can call the same service again 60 seconds after your
 last call, even if the first unit is still out: a second unit comes, and the
 first one finishes its job.
 
+### Waypoint distraction
+
+Set a waypoint on the map, open the **Shrike** app, stay on the **STATUS** page
+and press **Enter / A**. A police response is dispatched to the waypoint instead
+of you. Its spawn, drive, scan, building search and retreat check are all
+anchored to the waypoint, so walking away does not pull the officers off it.
+They scan 45 m around the waypoint and go straight into combat (no hands-up
+warning) with anyone there who is armed, in a gang/security relationship group,
+hostile to you, or already shooting or fighting, then escalate through the
+normal backup / SWAT / NOOSE chain. If no map waypoint is active, the phone
+plays the busy tone and nothing is sent. Switching between a normal call and a
+waypoint distraction is allowed immediately; repeating the same kind is still
+limited by the 60-second rule.
+
 ## Who comes
 
 - **Police**: the police of the area you're in, in their own cars and

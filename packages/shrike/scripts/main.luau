@@ -102,6 +102,72 @@ local EMS_STAGE_M = 105.0
 local EMS_SAFE_R = 50.0
 local EMS_STAGE_TIMEOUT = 120.0
 
+-- Distraction units work around their fixed site (the map waypoint) instead of
+-- the player: drives, scans, searches and the retreat check all use that point.
+local function anchor_of(u: Unit, px: number, py: number, pz: number): (number, number, number)
+	local s = u.site
+	if s ~= nil then return s.x, s.y, s.z end
+	return px, py, pz
+end
+
+local K9_MODEL = "0x9358E3A84ADD3C63" -- Belgian Malinois (VISE ped catalog)
+
+-- Bring out one scripted police dog when SWAT/NOOSE dismounts. The dog spawns
+-- beside the handler (animals do not ride in our Lua cars), then P.police_poll
+-- sends it at live threats or keeps it with the handler.
+local function k9_tick(u: Unit)
+	if OPT.k9 ~= true or (u.role ~= "swat" and u.role ~= "noose") then return end
+	if u.k9_done == true then return end
+	if u.k9 ~= nil then
+		if not valid(u.k9) or not alive(u.k9) then
+			if valid(u.k9) then M.free_script_entity(u.k9) end
+			u.k9 = nil
+			u.k9_done = true
+			log("k9 unit: the police dog is down")
+		end
+		return
+	end
+	local handler = nil
+	for _, o in u.crew do
+		if alive(o) then handler = o :: string; break end
+	end
+	if handler == nil then return end
+	local hx, hy, hz = position(handler)
+	if hx == nil or hy == nil or hz == nil then return end
+	local kind = C.ped_type
+	if kind == nil then return end
+	if u.k9_at == nil then
+		u.k9_hx, u.k9_hy, u.k9_hz = hx, hy, hz
+		u.k9_before = near(kind, hx, hy, hz, FIND_M)
+		u.k9_at = u.polls
+		u.k9_model = K9_MODEL
+		call("STREAMING::REQUEST_MODEL", "u64->", K9_MODEL)
+		call("VISE::_CREATE_PED", "u64,v3,f32->i32", K9_MODEL, hx + 1.4, hy, hz, u.heading)
+		log(string.format("%s unit: a police dog is being brought out", u.role == "noose" and "NOOSE" or "SWAT"))
+		return
+	end
+	for p, model in near(kind, u.k9_hx, u.k9_hy, u.k9_hz, FIND_M) do
+		if u.k9_before[p] == nil and string.upper(model) == string.upper(K9_MODEL) then
+			u.k9 = p
+			u.k9_before = nil
+			M.show_crew(p, "k9", 1)
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
+			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
+			log(string.format("%s unit: K9 police dog on scene with the handler", u.role == "noose" and "NOOSE" or "SWAT"))
+			return
+		end
+	end
+	if u.polls - (u.k9_at or 0) > 20 then
+		u.k9_done = true
+		u.k9_before = nil
+		if u.k9_model ~= nil then
+			call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.k9_model)
+			u.k9_model = nil
+		end
+		log("k9 unit: the police dog did not appear")
+	end
+end
+
 -- True when someone hostile is still shooting or fighting near the scene.
 local function shots_near(x: number, y: number, z: number, exclude: string): boolean
 	-- A live Shrike police incident already tracks its threats: if any scene
@@ -154,12 +220,13 @@ local function unit_poll(u: Unit, ped: string)
 	u.polls += 1
 	if u.delay_backup ~= nil and C.time.now >= u.delay_backup then
 		u.delay_backup = nil
-		if u.svc.key == "police" then M.send_extra("backup") end
+		if u.svc.key == "police" then M.send_extra("backup", nil, u.site, u.distraction) end
 	end
 	local px, py, pz = position(ped)
 	if px == nil or py == nil or pz == nil then
 		return
 	end
+	local ax, ay, az = anchor_of(u, px, py, pz)
 	local svc = u.svc
 	if u.phase == "load" then
 		local all = true
@@ -198,8 +265,8 @@ local function unit_poll(u: Unit, ped: string)
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
 		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
 		if u.refused ~= nil and u.polls - u.refused < 4 then return end
-		if not M.spawn_point(u, px, py, pz) then
-			if u.polls > 20 then M.finish(u, "no road found near you") end
+		if not M.spawn_point(u, ax, ay, az) then
+			if u.polls > 20 then M.finish(u, "no road found near the scene") end
 			return
 		end
 		-- Air support is made in the air above that road, not on it: no ground
@@ -210,7 +277,7 @@ local function unit_poll(u: Unit, ped: string)
 		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, sz, u.heading)
 		if ok and r == 1 then
 			u.phase, u.polls, u.refused = "car", 0, nil
-			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, px, py)))
+			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, ax, ay)))
 		elseif not ok or u.polls > 90 then
 			M.finish(u, "the game didn't take the car (" .. tostring(r) .. ")")
 		elseif r ~= 0 then
@@ -295,8 +362,8 @@ local function unit_poll(u: Unit, ped: string)
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
 				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
 				u.phase, u.polls, u.since = "out", 0, C.time.now
-				M.scene_start(u, ped, px, py, pz)
-				P.heli_task(u, px, py, pz + 28.0, 30.0)
+				M.scene_start(u, ped, ax, ay, az)
+				P.heli_task(u, ax, ay, az + 28.0, 30.0)
 				u.doing = "heading to you"
 				log(string.format("air unit: crew %d of %d, airborne and heading to you", n, #u.crew_models))
 			else
@@ -304,7 +371,7 @@ local function unit_poll(u: Unit, ped: string)
 				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
 				if svc.key ~= "tow" then M.lights(car :: string, true, true) end
-				M.drive_to(u, px, py, pz)
+				M.drive_to(u, ax, ay, az)
 				u.phase, u.polls = "drive", 0
 				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
 			end
@@ -314,7 +381,7 @@ local function unit_poll(u: Unit, ped: string)
 	elseif u.phase == "stage" then
 		local car = u.car
 		if not valid(car) then M.finish(u, "lost while staging"); return end
-		if u.polls % 4 == 0 then u.zone_unsafe = shots_near(px, py, pz, ped) end
+		if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped) end
 		local waited = C.time.now - (u.stage_at or C.time.now)
 		if u.zone_unsafe ~= true or waited >= EMS_STAGE_TIMEOUT then
 			log(string.format("%s unit: %s, moving in", svc.key,
@@ -322,7 +389,7 @@ local function unit_poll(u: Unit, ped: string)
 			u.phase, u.polls = "drive", 0
 			u.stuck_n, u.prog_at = 0, nil
 			if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
-			M.drive_to(u, px, py, pz)
+			M.drive_to(u, ax, ay, az)
 		else
 			u.doing = "waiting for the scene to be safe"
 		end
@@ -335,12 +402,12 @@ local function unit_poll(u: Unit, ped: string)
 		if not valid(car) or not valid(u.crew[1]) then M.finish(u, "lost on the way"); return end
 		local cx, cy = position(car :: string)
 		if cx == nil or cy == nil then return end
-		local flat = dist(cx, cy, px, py)
+		local flat = dist(cx, cy, ax, ay)
 		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
 		local stopped = type(speed) ~= "number" or speed <= STOP_V
 		-- Fire / EMS stage outside the gunfire until the scene is safe.
 		if svc.key == "ems" or svc.key == "fire" then
-			if u.polls % 4 == 0 then u.zone_unsafe = shots_near(px, py, pz, ped) end
+			if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped) end
 			if u.zone_unsafe == true and flat <= EMS_STAGE_M then
 				call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true)
 				if valid(u.crew[1]) then call("TASK::CLEAR_PED_TASKS", "h,b->", u.crew[1] :: string, false) end
@@ -387,7 +454,7 @@ local function unit_poll(u: Unit, ped: string)
 			log(string.format("%s unit (%s): on scene after %d s%s", svc.key, u.who or "",
 				math.floor(C.time.now - u.since), if tactical then string.format(" (%.0f m from you)", flat) else ""))
 			u.phase, u.polls, u.since = "out", 0, C.time.now
-			M.scene_start(u, ped, px, py, pz)
+			M.scene_start(u, ped, ax, ay, az)
 			if gunner ~= nil then
 				u.scene.gunner = gunner
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
@@ -397,16 +464,16 @@ local function unit_poll(u: Unit, ped: string)
 			-- off the road, a yard): they get out here and walk the rest.
 			if flat <= 110.0 and stopped and u.go_x ~= nil and u.go_y ~= nil
 				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
-				M.bail_out(u, ped, px, py, pz, flat, "stopped short")
+				M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
 				return
 			end
 			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
-				and dist(cx, cy, px, py) > 55.0 then
-				M.drive_to(u, px, py, pz) -- the next leg toward you
+				and dist(cx, cy, ax, ay) > 55.0 then
+				M.drive_to(u, ax, ay, az) -- the next leg toward you
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
-			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
-				M.drive_to(u, px, py, pz) -- you moved: the new place
+			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, ax, ay) > 20 then
+				M.drive_to(u, ax, ay, az) -- you moved: the new place
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
@@ -416,10 +483,10 @@ local function unit_poll(u: Unit, ped: string)
 				if dist(cx, cy, u.prog_x :: number, u.prog_y :: number) < STUCK_M then
 					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air" then
 						u.repos_tried = true
-						if M.reposition(u, px, py, pz) then
+						if M.reposition(u, ax, ay, az) then
 							u.stuck_n = 0
 							u.prog_x, u.prog_y, u.prog_at = nil, nil, nil
-							log(string.format("%s unit (%s): stuck %.0f m from you, moved to another street once",
+							log(string.format("%s unit (%s): stuck %.0f m from the scene, moved to another street once",
 								svc.key, u.who or "", flat))
 							return
 						end
@@ -428,39 +495,47 @@ local function unit_poll(u: Unit, ped: string)
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local bail_n = if quick then 1 else 3
 					if u.stuck_n >= bail_n and flat <= 160.0 and u.role ~= "tank" and u.role ~= "air" then
-						M.bail_out(u, ped, px, py, pz, flat, "blocked")
+						M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 						return
 					end
-					log(string.format("%s unit (%s): the car is stuck %.0f m from you, sent on again", svc.key, u.who or "", flat))
-					M.drive_to(u, px, py, pz)
+					log(string.format("%s unit (%s): the car is stuck %.0f m from the scene, sent on again", svc.key, u.who or "", flat))
+					M.drive_to(u, ax, ay, az)
 				else
 					u.stuck_n = 0
 				end
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			if u.polls > 360 then
-				M.finish(u, "did not reach you in 3 minutes")
+				M.finish(u, if u.distraction then "did not reach the waypoint in 3 minutes" else "did not reach you in 3 minutes")
 			end
 		end
 	elseif u.phase == "out" then
 		k9_tick(u)
-		local busy = scene_poll(u, ped, px, py, pz)
+		local busy = scene_poll(u, ped, ax, ay, az)
 		if not busy and u.role ~= "air" and u.role ~= "tank" and (u.polls == 4 or u.polls % 10 == 0) then
 			for i, p in u.crew do
 				if valid(p) then
-					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 2.5 + i, 1.0)
+					if u.distraction then
+						-- Distraction crews stay at the waypoint and walk back to
+						-- their car when it is quiet, never following the player.
+						if valid(u.car) then
+							call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, u.car, -1, 2.5 + i, 1.0)
+						end
+					else
+						call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 2.5 + i, 1.0)
+					end
 				end
 			end
 		end
 		local cx, cy = position(u.car :: string)
-		local far = cx ~= nil and cy ~= nil and dist(cx, cy, px, py) > AWAY_M
+		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > AWAY_M
 		local sc = u.scene
 		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
 		local done = not busy and C.time.now - sc.quiet_since >= quiet_for
 		-- Don't call time out while the unit is still fighting or clearing suspects.
 		local timed_out = C.time.now - u.since >= MAX_SCENE_S and not busy
 		if done or timed_out or far then
-			log(string.format("%s unit: %s", svc.key, if far then "you left" elseif done then
+			log(string.format("%s unit: %s", svc.key, if far then (if u.distraction then "left the waypoint" else "you left") elseif done then
 				(if sc.acted then "all clear" else "nothing going on") else "time is up"))
 			if done and not sc.acted and svc.key == "ems" then
 				-- Why: who was by you and how hurt (the game's longest near list so far).
@@ -501,64 +576,6 @@ local function unit_poll(u: Unit, ped: string)
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, car, 14.0, WANDER_FLAGS, false)
 			M.finish(u, "driving off")
 		end
-	end
-end
-
-local K9_MODEL = "0x9358E3A84ADD3C63" -- Belgian Malinois (VISE ped catalog)
-
--- Bring out one scripted police dog when SWAT/NOOSE dismounts. The dog spawns
--- beside the handler (animals do not ride in our Lua cars), then P.police_poll
--- sends it at live threats or keeps it with the handler.
-local function k9_tick(u: Unit)
-	if OPT.k9 ~= true or (u.role ~= "swat" and u.role ~= "noose") then return end
-	if u.k9_done == true then return end
-	if u.k9 ~= nil then
-		if not valid(u.k9) or not alive(u.k9) then
-			if valid(u.k9) then M.free_script_entity(u.k9) end
-			u.k9 = nil
-			u.k9_done = true
-			log("k9 unit: the police dog is down")
-		end
-		return
-	end
-	local handler = nil
-	for _, o in u.crew do
-		if alive(o) then handler = o :: string; break end
-	end
-	if handler == nil then return end
-	local hx, hy, hz = position(handler)
-	if hx == nil or hy == nil or hz == nil then return end
-	local kind = C.ped_type
-	if kind == nil then return end
-	if u.k9_at == nil then
-		u.k9_hx, u.k9_hy, u.k9_hz = hx, hy, hz
-		u.k9_before = near(kind, hx, hy, hz, FIND_M)
-		u.k9_at = u.polls
-		u.k9_model = K9_MODEL
-		call("STREAMING::REQUEST_MODEL", "u64->", K9_MODEL)
-		call("VISE::_CREATE_PED", "u64,v3,f32->i32", K9_MODEL, hx + 1.4, hy, hz, u.heading)
-		log(string.format("%s unit: a police dog is being brought out", u.role == "noose" and "NOOSE" or "SWAT"))
-		return
-	end
-	for p, model in near(kind, u.k9_hx, u.k9_hy, u.k9_hz, FIND_M) do
-		if u.k9_before[p] == nil and string.upper(model) == string.upper(K9_MODEL) then
-			u.k9 = p
-			u.k9_before = nil
-			M.show_crew(p, "k9", 1)
-			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
-			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
-			log(string.format("%s unit: K9 police dog on scene with the handler", u.role == "noose" and "NOOSE" or "SWAT"))
-			return
-		end
-	end
-	if u.polls - (u.k9_at or 0) > 20 then
-		u.k9_done = true
-		u.k9_before = nil
-		if u.k9_model ~= nil then
-			call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.k9_model)
-			u.k9_model = nil
-		end
-		log("k9 unit: the police dog did not appear")
 	end
 end
 

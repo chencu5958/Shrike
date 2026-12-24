@@ -288,7 +288,7 @@ end
 
 local function crew_of_any(p: string): boolean
 	for _, u in units do
-		if table.find(u.crew, p) ~= nil then return true end
+		if table.find(u.crew, p) ~= nil or u.k9 == p then return true end
 	end
 	return false
 end
