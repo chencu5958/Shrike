@@ -17,6 +17,8 @@ local near = C.near
 local find_ped_type = C.find_ped_type
 local finite = C.finite
 local road = C.road
+local ground_z = C.ground_z
+local STUCK_WALK_M = C.STUCK_WALK_M
 local pair_of = C.pair_of
 local alive = C.alive
 local crew_of_any = C.crew_of_any
@@ -167,12 +169,11 @@ local function finish(u: Unit, why: string)
 	if u.k9_model ~= nil then
 		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", u.k9_model)
 	end
-	if valid(u.car) then
-		for _, p in u.crew do
-			if valid(p) then free_script_entity(p) end
-		end
-		free_script_entity(u.car)
+	-- Foot units have no car; free whoever is left either way.
+	for _, p in u.crew do
+		if valid(p) then free_script_entity(p) end
 	end
+	if valid(u.car) then free_script_entity(u.car) end
 	for _, m in u.requested or u.crew_models do
 		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", m)
 	end
@@ -190,6 +191,7 @@ local function pair_of(list: { string }): { string }
 end
 
 local lua_send_extra: (string, any, any, boolean) -> ()
+local waypoint_survey: (number, number, number) -> any
 
 local function send(svc: Service, target: { number }?, opts: any): (boolean, string?, number?)
 	local cur = units[svc.key]
@@ -223,6 +225,9 @@ local function send(svc: Service, target: { number }?, opts: any): (boolean, str
 		site = { x = target[1], y = target[2], z = target[3] }
 	end
 	local distraction = opts ~= nil and opts.distraction == true
+	-- Foot units walk in at the site with no car: used when the waypoint has no
+	-- road within reach for a patrol car to start on.
+	local foot = opts ~= nil and opts.foot == true
 	local sx, sy, sz = px, py, pz
 	if site ~= nil then sx, sy, sz = site.x, site.y, site.z end
 	local kind = "?"
@@ -253,7 +258,8 @@ local function send(svc: Service, target: { number }?, opts: any): (boolean, str
 			who = AGENCIES[area].name .. " tow"
 		end
 	end
-	local requested = { car_model }
+	local requested = {}
+	if not foot then table.insert(requested, car_model) end
 	for _, m in crew do table.insert(requested, m) end
 	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
@@ -264,12 +270,13 @@ local function send(svc: Service, target: { number }?, opts: any): (boolean, str
 		-- do not spawn on top of each other and race for the same lane.
 		delay_backup = if svc.key == "police" then C.time.now + 3.5 else nil,
 		call_at = if px ~= nil and py ~= nil and pz ~= nil then { px, py, pz } else nil,
-		site = site, distraction = distraction }
+		site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil }
 	if svc.key == "ems" then COUNT.patient = nil end -- one call's
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	log(string.format("sending %s%s: %s (%s area)", svc.key, (if distraction then " to waypoint" else ""), who, kind))
+	log(string.format("sending %s%s%s: %s (%s area)", svc.key, (if distraction then " to waypoint" else ""),
+		(if foot then " on foot" else ""), who, kind))
 	return true
 end
 
@@ -322,16 +329,31 @@ lua_send_extra = function(role: string, _target: any?, site: any?, distraction: 
 		end
 	end
 	COUNT.older += 1
-	local requested = { car_model }
+	-- Ground backups to a roadless waypoint walk in there too (like the lead
+	-- foot unit); air and tank have nowhere to start and are skipped.
+	local foot = false
+	if site ~= nil and distraction == true and waypoint_survey ~= nil then
+		local s = waypoint_survey(site.x, site.y, site.z)
+		if not s.reachable then
+			if role == "swat" or role == "noose" or role == "backup" then
+				foot = true
+			else
+				log(string.format("%s: no road within reach of the waypoint, not sent", if role == "air" then "air support" else "tank"))
+				return
+			end
+		end
+	end
+	local requested = {}
+	if not foot then table.insert(requested, car_model) end
 	for _, m in crew do table.insert(requested, m) end
 	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0, role = role, requested = requested,
-		kind = kind, site = site, distraction = distraction }
+		kind = kind, site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil }
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	log("sending " .. role .. ": " .. who .. (if distraction then " (to waypoint)" else ""))
+	log("sending " .. role .. ": " .. who .. (if distraction then " (to waypoint)" else "") .. (if foot then " on foot" else ""))
 end
 
 local function clear_wanted_guard(ped: string?)
@@ -367,17 +389,72 @@ local function waypoint(): (number?, number?, number?)
 	return x, y, z
 end
 
--- Whether a car can get near a point: a road node within the distance a crew
--- will still walk (WALK_M), and within the spawn search reach for the area
--- kind (a unit needs a road to start on there too). Returns that check and
--- the point's distance to its nearest road.
-local function waypoint_reachable(wx: number, wy: number, wz: number): (boolean, number)
-	local nx, ny = road(wx, wy, wz, wx, wy)
-	if nx == nil or ny == nil then return false, math.huge end
-	local d = dist(wx, wy, nx, ny)
-	local kind = place_kind(wx, wy, wz)
+-- A road node for a point: a map waypoint's height can be off the road data
+-- (the node search then finds nothing at all), so the point's terrain height
+-- and the native's own ground-height fallback (any z <= -200) are tried, and
+-- the neighbourhood is probed in rings: a point off the road graph still
+-- gets the road near it.
+local function nearest_road(x: number, y: number, z: number): (number?, number?, number?, number)
+	local best_x, best_y, best_z, best_d = nil, nil, nil, math.huge
+	local function probe(qx: number, qy: number, qz: number)
+		local nx, ny, nz = road(qx, qy, qz, x, y)
+		if nx == nil or ny == nil or nz == nil then return end
+		local d = dist(x, y, nx, ny)
+		if d < best_d then best_x, best_y, best_z, best_d = nx, ny, nz, d end
+	end
+	probe(x, y, z)
+	if best_x == nil then
+		local gz = ground_z(x, y)
+		if gz ~= nil then probe(x, y, gz) end
+		if best_x == nil then probe(x, y, -500.0) end
+	end
+	if best_x == nil then
+		for _, r in { 30.0, 60.0, 90.0, 120.0, 150.0 } do
+			for i = 0, 7 do
+				local a = i * math.pi / 4
+				local qx, qy = x + math.cos(a) * r, y + math.sin(a) * r
+				probe(qx, qy, ground_z(qx, qy) or z)
+			end
+			if best_x ~= nil then break end
+		end
+	end
+	return best_x, best_y, best_z, best_d
+end
+
+-- A dispatch check of the map waypoint: whether a patrol car can reach it (a
+-- road within the distance a crew still walks, WALK_M, and within the spawn
+-- search reach for the area kind), its distance to the nearest road, and the
+-- height to anchor the unit at (terrain height when the map's height found no
+-- road node). Cached per waypoint: asked every frame while the panel is open
+-- and only redone when the waypoint moves.
+local survey_cache: any = nil
+waypoint_survey = function(wx: number, wy: number, wz: number): any
+	local key = string.format("%.1f,%.1f,%.1f", wx, wy, wz)
+	if survey_cache ~= nil and survey_cache.key == key then return survey_cache end
+	local nx, _, nz, d = nearest_road(wx, wy, wz)
+	local ground = ground_z(wx, wy)
+	local kind = place_kind(wx, wy, ground or wz)
 	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
-	return d <= math.min(WALK_M, spawn + SNAP_M), d
+	local z = wz
+	if ground ~= nil then
+		-- The map height found no road node, or is well off the terrain: anchor
+		-- on the terrain instead.
+		if nx == nil or math.abs(ground - wz) > 12.0 then z = ground + 0.5 end
+	elseif nz ~= nil then
+		z = nz
+	end
+	survey_cache = {
+		key = key,
+		reachable = nx ~= nil and d <= math.min(WALK_M, spawn + SNAP_M),
+		road_d = d,
+		z = z,
+	}
+	return survey_cache
+end
+
+local function waypoint_reachable(wx: number, wy: number, wz: number): (boolean, number)
+	local s = waypoint_survey(wx, wy, wz)
+	return s.reachable, s.road_d
 end
 
 -- Waypoint distraction: send police to the player's map waypoint instead of
@@ -385,22 +462,21 @@ end
 -- engage armed/gang peds around it (P.police_poll), so the player can draw
 -- guards away or start a fight elsewhere. Only called once the player has
 -- picked the waypoint as the target; never falls back to a stale waypoint.
--- A waypoint with no road within reach is refused before any unit is sent.
+-- A waypoint with no road within reach still gets officers: they go in on
+-- foot at the waypoint instead of a patrol car.
 local function send_distraction(): (boolean, string?, number?)
 	local wx, wy, wz = waypoint()
 	if wx == nil then
 		log("distraction cancelled: no active map waypoint")
 		return false, "no_waypoint"
 	end
-	local reachable, road_d = waypoint_reachable(wx, wy, wz)
-	if not reachable then
-		local nearest = if road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", road_d)
-		log("distraction cancelled: no road within reach of the waypoint (" .. nearest .. ")")
-		return false, "no_road", road_d
-	end
-	local ok, why, wait = send(SERVICES[1], { wx, wy, wz }, { distraction = true })
+	local s = waypoint_survey(wx, wy, wz)
+	local foot = not s.reachable
+	local nearest = if s.road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", s.road_d)
+	local ok, why, wait = send(SERVICES[1], { wx, wy, s.z }, { distraction = true, foot = foot })
 	if ok then
-		log(string.format("distraction: police dispatched to the map waypoint (%.0f, %.0f)", wx, wy))
+		log(string.format("distraction: police dispatched to the map waypoint (%.1f, %.1f, %.1f; %s)%s",
+			wx, wy, wz, nearest, if foot then ", officers go in on foot" else ""))
 	end
 	return ok, why, wait
 end
@@ -438,6 +514,12 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 				local a = turn + i * math.pi / 4
 				local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
 				local nx, ny, nz, h, turned = road(tx, ty, pz, px, py)
+				if (nx == nil or ny == nil or nz == nil) then
+					-- A map waypoint's height can be off the road data: retry at
+					-- the probe point's terrain height.
+					local gz = ground_z(tx, ty)
+					if gz ~= nil then nx, ny, nz, h, turned = road(tx, ty, gz, px, py) end
+				end
 				if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
 					and (pass == 1 or turned ~= true)
 					and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
@@ -486,8 +568,12 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 		if not tow then
 			-- Aim at the nearest road to you, not the exact spot (indoors or off
 			-- the road a car cannot drive to; aiming there made the driver loop).
+			-- A waypoint goes to its road even when that is a walk away: the crew
+			-- parks on the nearest road and walks in instead of driving at a
+			-- yard, gate or field it cannot cross.
+			local snap = if u.distraction == true then STUCK_WALK_M else 60.0
 			local nx, ny, nz = road(x, y, z, x, y)
-			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= 60.0 then
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= snap then
 				tx, ty, tz = nx, ny, nz
 			end
 		end
@@ -560,6 +646,7 @@ local function bail_out(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	log(string.format("%s unit (%s): %s %.0f m from %s: getting out on foot", svc.key, u.who or "", why, flat,
 		(if u.distraction then "the waypoint" else "you")))
+	u.walked = true -- the "left" check follows the crew, not the abandoned car
 	u.phase, u.polls, u.since = "out", 0, C.time.now
 	scene_start(u, ped, px, py, pz)
 	if stay_fire then u.scene.gunner = u.crew[1] end

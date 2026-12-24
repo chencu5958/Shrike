@@ -102,15 +102,16 @@ hostile to you, or already shooting or fighting, then escalate through the
 normal backup / SWAT / NOOSE chain. Status rows mark waypoint units with `[WP]`
 and show where a unit is going (`to you` / `to waypoint`), and the dispatch card
 says why a press was refused (for example how many seconds remain on the
-60-second rule). A waypoint with no road within reach (farther than a crew will
-walk from a road, or farther than a unit can spawn from) is shown as
-`(no road within reach)` and refused with `Not sent: no road within reach of
-the waypoint.` instead of being dispatched. If the car gets blocked on the way,
-the crew gets out and walks the rest when the waypoint is within 160 m; farther
+60-second rule). If the car gets blocked on the way (a gate, a fence, a jam),
+the crew gets out and walks the rest when the waypoint is within 280 m; farther
 than that the unit is stood down with a `vise.log` line rather than driving at
-the waypoint until the 3-minute timeout. Switching between a normal call and a
-waypoint distraction is allowed immediately; repeating the same kind is still
-limited by the 60-second rule.
+the waypoint until the 3-minute timeout. A waypoint with no road within reach (farther than 160 m from
+a road node, or farther than a unit can spawn from) still gets officers: they
+are spawned on foot at the waypoint itself, with no patrol car, and search and
+fight there like any other waypoint unit. The panel marks such a waypoint
+`(no road - on foot)` and the dispatch note says `on foot`. Switching between
+a normal call and a waypoint distraction is allowed immediately; repeating the
+same kind is still limited by the 60-second rule.
 
 ## Who comes
 

@@ -193,7 +193,7 @@ end
 
 -- The map waypoint as a short label for the panel: distance and compass
 -- direction from the player ("240 m NE"), plus whether a car can get near it
--- (a waypoint with no road within reach is refused when picked), or nil when
+-- (when no road is within reach the officers go in on foot), or nil when
 -- there is no waypoint.
 local function waypoint_info(): { label: string, reachable: boolean }?
 	local wx, wy, wz = M.waypoint()
@@ -215,8 +215,6 @@ local function dispatch_refused(why: string?, wait: number?, to_waypoint: boolea
 	dispatch_note_ok = false
 	if why == "no_waypoint" then
 		dispatch_note = "Not sent: no map waypoint set."
-	elseif why == "no_road" then
-		dispatch_note = "Not sent: no road within reach of the waypoint."
 	elseif why == "busy" and type(wait) == "number" then
 		dispatch_note = string.format("Not sent: police already on the way%s (%d s).",
 			if to_waypoint then " to the waypoint" else "", math.ceil(wait))
@@ -242,8 +240,9 @@ local function dispatch_to_waypoint()
 	local ok, why, wait = M.send_distraction()
 	if ok then
 		play("police")
-		dispatch_note = string.format("Police are on the way to the waypoint (%s).",
-			if wp ~= nil then wp.label else "map waypoint")
+		dispatch_note = string.format("Police are on the way to the waypoint (%s)%s.",
+			if wp ~= nil then wp.label else "map waypoint",
+			if wp ~= nil and not wp.reachable then " on foot" else "")
 		dispatch_note_ok = true
 	else
 		dispatch_refused(why, wait, true)
@@ -554,7 +553,9 @@ local function draw_phone_base(w: number, h: number)
 	local bg = panel_background()
 	if bg ~= nil then
 		Draw.image(bg, 0, 0, w, h, rgb(1, 1, 1, 1))
-		Draw.rect(0, 0, w, h, rgb(0.05, 0.07, 0.10, 0.72))
+		-- Pure black at partial alpha only scales the picture down towards
+		-- black; a tinted scrim lifted the blacks and turned it milky grey.
+		Draw.rect(0, 0, w, h, rgb(0, 0, 0, 0.38))
 	else
 		Draw.rect(0, 0, w, h, rgb(0.07, 0.09, 0.12, 1))
 	end
@@ -717,34 +718,47 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.text("ACTIVE RESPONSE", w * 0.10, 216, { size = 22, color = rgb(0.62, 0.72, 0.86, 1) })
 		Draw.text(string.format("Units %d / %d   Heat %.0f   Threats %d", active_u, #lines, heat, threats), w * 0.10, 250,
 			{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		local PER = 5
+		-- Units card runs down to the DISPATCH card, giving the page the same
+		-- bottom weight as the SETTINGS list: six rows a page, a short list
+		-- centred in it, and a standby block filling it when no unit is out.
+		local U_TOP, U_BOT = 398, 766
+		Draw.round_rect(w * 0.06, 350, w * 0.88, 430, 18, rgb(1, 1, 1, 0.07))
+		Draw.text("UNITS", w * 0.10, 362, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
+		local PER, PITCH = 6, 56
 		local pages = math.max(1, math.ceil(#lines / PER))
 		unit_page = math.clamp(unit_page, 1, pages)
 		local first = (unit_page - 1) * PER + 1
-		local y = 356
+		if pages > 1 then
+			Draw.text(string.format("PAGE %d / %d", unit_page, pages), w * 0.90, 362,
+				{ size = 20, color = rgb(0.62, 0.72, 0.86, 1), align = "right" })
+		end
 		if #lines == 0 then
-			Draw.text("No units out. Call 911 from the 911 app.", w * 0.10, y, { size = 24, color = rgb(0.65, 0.68, 0.75, 0.9) })
+			Draw.text("STANDBY", w * 0.5, 516, { size = 21, face = "bold", color = rgb(0.62, 0.72, 0.86, 1), align = "center" })
+			Draw.text("No units out", w * 0.5, 550, { size = 28, face = "bold", color = rgb(1, 1, 1, 0.95), align = "center" })
+			Draw.text("Listening for local incidents.", w * 0.5, 594, { size = 21, color = rgb(0.72, 0.76, 0.84, 0.92), align = "center" })
+			Draw.text("Call 911 or dispatch police below.", w * 0.5, 626, { size = 19, color = rgb(0.56, 0.61, 0.70, 0.9), align = "center" })
 		else
-			for i = first, math.min(first + PER - 1, #lines) do
-				Draw.text(lines[i], w * 0.07, y, { size = 20, color = rgb(0.88, 0.91, 0.95, 0.95) })
-				y += 54
+			local last = math.min(first + PER - 1, #lines)
+			local count = last - first + 1
+			local y = U_TOP + math.floor(((U_BOT - U_TOP) - ((count - 1) * PITCH + 24)) / 2)
+			for i = first, last do
+				Draw.text(lines[i], w * 0.09, y, { size = 20, color = rgb(0.88, 0.91, 0.95, 0.95) })
+				y += PITCH
 			end
-			Draw.text(string.format("Page %d / %d", unit_page, pages), w * 0.5, 676,
-				{ size = 24, color = rgb(0.70, 0.75, 0.82, 1), align = "center" })
 		end
 		-- Dispatch: the player is the default target; a map waypoint is an
 		-- explicit second choice, shown with its distance and direction.
 		local wp = waypoint_info()
-		Draw.round_rect(w * 0.06, 712, w * 0.88, 100, 18, rgb(1, 1, 1, 0.07))
-		Draw.text("DISPATCH", w * 0.10, 722, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
+		Draw.round_rect(w * 0.06, 796, w * 0.88, 100, 18, rgb(1, 1, 1, 0.07))
+		Draw.text("DISPATCH", w * 0.10, 806, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
 		Draw.text(if wp ~= nil then "Enter/A: choose target (you / waypoint)" else "Enter/A: send police to you",
-			w * 0.10, 752, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		Draw.text(if wp ~= nil then "Map waypoint: " .. wp.label .. (if wp.reachable then "" else "  (no road within reach)") else "No map waypoint set",
-			w * 0.10, 785, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
+			w * 0.10, 836, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
+		Draw.text(if wp ~= nil then "Map waypoint: " .. wp.label .. (if wp.reachable then "" else "  (no road - on foot)") else "No map waypoint set",
+			w * 0.10, 869, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
 		if dispatch_note ~= nil then
 			local col = if dispatch_note_ok == true then rgb(0.45, 0.88, 0.55, 0.98)
 				elseif dispatch_note_ok == false then rgb(0.98, 0.55, 0.5, 0.98) else rgb(0.75, 0.78, 0.85, 0.95)
-			Draw.text(dispatch_note :: string, w * 0.5, 826, { size = 20, color = col, align = "center", wrap = w * 0.86 })
+			Draw.text(dispatch_note :: string, w * 0.5, 910, { size = 20, color = col, align = "center", wrap = w * 0.86 })
 		end
 	else
 		-- Compact 10-row layout: short labels plus the selected row's detail keep
@@ -788,7 +802,7 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.text("Send police to", w * 0.5, 338, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
 		local rows = {
 			{ label = "Your location", sub = "They come to you and follow you." },
-			{ label = "Map waypoint", sub = if wp == nil then "No waypoint set" elseif wp.reachable then wp.label .. " from you - search and fight there" else "No road within reach - police cannot drive there" },
+			{ label = "Map waypoint", sub = if wp == nil then "No waypoint set" elseif wp.reachable then wp.label .. " from you - search and fight there" else "No road nearby - officers go in on foot" },
 		}
 		local y = 404
 		for i, row in rows do

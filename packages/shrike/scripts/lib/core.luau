@@ -139,7 +139,8 @@ local DRIVE_V = 30.0
 local STOP_V = 3.0 -- the car has slowed to this before the crew get out
 local STUCK_S = 6.0 -- moved less than STUCK_M in this long: the driver is sent on again
 local STUCK_M = 3.0
-local WALK_M = 160.0 -- a blocked crew gets out and walks the rest up to this far; past it the car cannot help
+local WALK_M = 160.0 -- a blocked crew gets out and walks the rest up to this far; past it the waypoint cannot be walked to
+local STUCK_WALK_M = 280.0 -- a car blocked on the way (gate, fence, jam): the crew gets out and walks the rest up to this far
 local TOW_V = 16.0 -- the tow truck drives as traffic does
 -- near_max: the longest list the game's near-point lookup gave this session
 -- (logged when a unit finds nothing); older: units from earlier calls.
@@ -218,6 +219,15 @@ local function road(x: number, y: number, z: number, to_x: number, to_y: number)
 		turned = true -- its traffic heads away: the driver would have to U-turn
 	end
 	return nx, ny, nz, h, turned
+end
+
+-- Approximate ground height at a point (nil when the query has no answer).
+local function ground_z(x: number, y: number): number?
+	local ok, gz = call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", x, y)
+	if ok and type(gz) == "number" and finite(gz) and gz > -100.0 and gz < 2000.0 then
+		return gz
+	end
+	return nil
 end
 
 local AGAIN_S = 60.0 -- the same service can be called again this long after
@@ -340,6 +350,7 @@ C.near = near
 C.find_ped_type = find_ped_type
 C.finite = finite
 C.road = road
+C.ground_z = ground_z
 C.pair_of = pair_of
 C.alive = alive
 C.crew_of_any = crew_of_any
@@ -366,6 +377,7 @@ C.STOP_V = STOP_V
 C.STUCK_S = STUCK_S
 C.STUCK_M = STUCK_M
 C.WALK_M = WALK_M
+C.STUCK_WALK_M = STUCK_WALK_M
 C.TOW_V = TOW_V
 C.WANDER_FLAGS = WANDER_FLAGS
 C.AGAIN_S = AGAIN_S

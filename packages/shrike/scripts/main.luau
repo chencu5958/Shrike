@@ -26,6 +26,7 @@ local near = C.near
 local find_ped_type = C.find_ped_type
 local finite = C.finite
 local road = C.road
+local STUCK_WALK_M = C.STUCK_WALK_M
 local pair_of = C.pair_of
 local alive = C.alive
 local crew_of_any = C.crew_of_any
@@ -221,7 +222,8 @@ local function unit_poll(u: Unit, ped: string)
 	u.polls += 1
 	if u.delay_backup ~= nil and C.time.now >= u.delay_backup then
 		u.delay_backup = nil
-		if u.svc.key == "police" then M.send_extra("backup", nil, u.site, u.distraction) end
+		-- Foot units at a roadless waypoint do not call a car backup that cannot spawn.
+		if u.svc.key == "police" and u.foot ~= true then M.send_extra("backup", nil, u.site, u.distraction) end
 	end
 	local px, py, pz = position(ped)
 	if px == nil or py == nil or pz == nil then
@@ -231,7 +233,11 @@ local function unit_poll(u: Unit, ped: string)
 	local svc = u.svc
 	if u.phase == "load" then
 		local all = true
-		for _, m in { u.car_model, table.unpack(u.crew_models) } do
+		if u.foot ~= true then
+			local ok, loaded = call("STREAMING::HAS_MODEL_LOADED", "u64->b", u.car_model)
+			all = all and ok and loaded == true
+		end
+		for _, m in u.crew_models do
 			local ok, loaded = call("STREAMING::HAS_MODEL_LOADED", "u64->b", m)
 			all = all and ok and loaded == true
 		end
@@ -261,6 +267,30 @@ local function unit_poll(u: Unit, ped: string)
 				end
 			end
 			if u.polls > 40 then M.finish(u, "the models did not load") end
+			return
+		end
+		-- Foot units (a waypoint with no road within reach): the officers walk in
+		-- at the site itself, with no patrol car.
+		if u.foot == true then
+			local kind = C.ped_type
+			if kind == nil then M.finish(u, "no list of people"); return end
+			local sx, sy, sz = ax, ay, az
+			local gz = C.ground_z(sx, sy)
+			if gz ~= nil then
+				sz = gz
+				-- The scene anchors on the waypoint's own height; put it on the terrain.
+				if u.site ~= nil then u.site.z = gz + 0.5 end
+			end
+			u.x, u.y, u.z, u.spawn_z, u.heading = sx, sy, sz + 0.5, sz + 0.5, math.random() * math.pi * 2
+			u.before = near(kind, sx, sy, u.spawn_z, FIND_M)
+			for i, m in u.crew_models do
+				local a = u.heading + i * 2.1
+				local ox, oy = sx + math.cos(a) * (5.0 + i * 1.8), sy + math.sin(a) * (5.0 + i * 1.8)
+				local oz = C.ground_z(ox, oy)
+				call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, ox, oy, (if oz ~= nil then oz else sz) + 0.5, u.heading)
+			end
+			u.phase, u.polls = "crew", 0
+			log(string.format("police unit: no road within reach of the waypoint, %d officers go in on foot", #u.crew_models))
 			return
 		end
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
@@ -317,8 +347,9 @@ local function unit_poll(u: Unit, ped: string)
 		end
 		if u.polls > 20 then M.finish(u, "the car did not appear") end
 	elseif u.phase == "crew" then
+		local foot = u.foot == true
 		local car = u.car
-		if not valid(car) then M.finish(u, "the car is gone"); return end
+		if not foot and not valid(car) then M.finish(u, "the car is gone"); return end
 		local kind = C.ped_type
 		if kind == nil then M.finish(u, "no list of people"); return end
 		local sz = u.spawn_z or u.z
@@ -344,7 +375,7 @@ local function unit_poll(u: Unit, ped: string)
 							end
 							call("PED::SET_PED_ARMOUR", "h,i32->", p, 50)
 						end
-						call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i])
+						if not foot then call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", p, car, svc.seats[i]) end
 						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
 						call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
 						break
@@ -358,7 +389,11 @@ local function unit_poll(u: Unit, ped: string)
 		end
 		if n == #u.crew_models or (u.polls > 20 and u.crew[1] ~= nil) then
 			local driver = u.crew[1]
-			if u.role == "air" then
+			if foot then
+				u.phase, u.polls, u.since = "out", 0, C.time.now
+				M.scene_start(u, ped, ax, ay, az)
+				log(string.format("police unit: crew %d of %d on foot at the waypoint", n, #u.crew_models))
+			elseif u.role == "air" then
 				call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", car :: string, false)
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
 				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
@@ -462,9 +497,12 @@ local function unit_poll(u: Unit, ped: string)
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
 			end
 		else
-			-- The car reached the road nearest you and cannot drive to you (indoors,
-			-- off the road, a yard): they get out here and walk the rest.
-			if flat <= 110.0 and stopped and u.go_x ~= nil and u.go_y ~= nil
+			-- The car reached the road nearest its target and cannot drive further
+			-- (indoors, off the road, a yard, or the waypoint's own road): they
+			-- get out here and walk the rest. A waypoint's road may be a long
+			-- walk away, so it allows the full walking distance.
+			local short_m = if u.distraction == true then STUCK_WALK_M else 110.0
+			if flat <= short_m and stopped and u.go_x ~= nil and u.go_y ~= nil
 				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
 				M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
 				return
@@ -482,7 +520,10 @@ local function unit_poll(u: Unit, ped: string)
 			if u.prog_at == nil then
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			elseif C.time.now - u.prog_at >= STUCK_S then
-				if dist(cx, cy, u.prog_x :: number, u.prog_y :: number) < STUCK_M then
+				local moved = dist(cx, cy, u.prog_x :: number, u.prog_y :: number)
+				-- Below STUCK_M, or wedged against something (a gate, a fence) with
+				-- the engine pushing but barely any ground covered.
+				if moved < STUCK_M or (moved < 8.0 and type(speed) == "number" and speed <= 1.0) then
 					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air" then
 						u.repos_tried = true
 						if M.reposition(u, ax, ay, az) then
@@ -497,7 +538,8 @@ local function unit_poll(u: Unit, ped: string)
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local bail_n = if quick then 1 else 3
 					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
-						if flat <= WALK_M then
+						if flat <= STUCK_WALK_M then
+							-- Blocked by a gate, fence or jam: get out and walk the rest.
 							M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 							return
 						elseif u.distraction == true then
@@ -536,10 +578,23 @@ local function unit_poll(u: Unit, ped: string)
 				end
 			end
 		end
-		local cx, cy = position(u.car :: string)
-		-- A distraction crew that got out up to WALK_M from the waypoint must
+		local cx, cy = nil, nil
+		if u.walked == true then
+			-- Crew on foot after leaving a blocked car: their own place counts,
+			-- not the car parked far back.
+			for _, p in u.crew do
+				if valid(p) then
+					cx, cy = position(p)
+					if cx ~= nil then break end
+				end
+			end
+		elseif valid(u.car) then
+			cx, cy = position(u.car :: string)
+		end
+		-- A crew on foot after leaving a blocked car is still on its way in;
+		-- a distraction crew that got out up to WALK_M from the waypoint must
 		-- not count as having left it the moment the car stops there.
-		local away_m = if u.distraction then WALK_M + 10.0 else AWAY_M
+		local away_m = if u.walked == true then STUCK_WALK_M + 10.0 else if u.distraction then WALK_M + 10.0 else AWAY_M
 		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > away_m
 		local sc = u.scene
 		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
