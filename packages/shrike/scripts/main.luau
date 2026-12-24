@@ -400,6 +400,11 @@ local function unit_poll(u: Unit, ped: string)
 				M.bail_out(u, ped, px, py, pz, flat, "stopped short")
 				return
 			end
+			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
+				and dist(cx, cy, px, py) > 55.0 then
+				M.drive_to(u, px, py, pz) -- the next leg toward you
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+			end
 			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, px, py) > 20 then
 				M.drive_to(u, px, py, pz) -- you moved: the new place
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
@@ -409,6 +414,16 @@ local function unit_poll(u: Unit, ped: string)
 				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			elseif C.time.now - u.prog_at >= STUCK_S then
 				if dist(cx, cy, u.prog_x :: number, u.prog_y :: number) < STUCK_M then
+					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air" then
+						u.repos_tried = true
+						if M.reposition(u, px, py, pz) then
+							u.stuck_n = 0
+							u.prog_x, u.prog_y, u.prog_at = nil, nil, nil
+							log(string.format("%s unit (%s): stuck %.0f m from you, moved to another street once",
+								svc.key, u.who or "", flat))
+							return
+						end
+					end
 					u.stuck_n = (u.stuck_n or 0) + 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local bail_n = if quick then 1 else 3

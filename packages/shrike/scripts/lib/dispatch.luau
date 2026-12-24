@@ -414,11 +414,59 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 				tx, ty, tz = nx, ny, nz
 			end
 		end
+		-- The game's drive task can ignore far targets (>150 m), so drive in
+		-- legs of about 120 m; the next leg is issued when the car gets there.
+		local carx, cary = position(car)
+		if carx ~= nil and cary ~= nil and dist(carx, cary, tx, ty) > 130.0 then
+			local d = dist(carx, cary, tx, ty)
+			local k = 120.0 / d
+			local ix, iy = carx + (tx - carx) * k, cary + (ty - cary) * k
+			local nx, ny, nz = road(ix, iy, tz, tx, ty)
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, ix, iy) <= 35.0 then
+				tx, ty, tz = nx, ny, nz
+			else
+				tx, ty = ix, iy
+			end
+		end
 		u.go_x, u.go_y = tx, ty
 		call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, tx, ty, tz,
 			if tow then TOW_V else DRIVE_V, 0, 0, if tow then WANDER_FLAGS else DRIVE_FLAGS, 8.0, 0.0)
 		u.aim_x, u.aim_y = x, y
 	end
+end
+
+-- Move a stuck script car once to another street 40-90 m from the caller (and
+-- more than 35 m away, out of the player's immediate view), then drive on.
+local function reposition(u: Unit, px: number, py: number, pz: number): boolean
+	local car, driver = u.car, u.crew[1]
+	if not valid(car) or not valid(driver) then return false end
+	local turn = math.random() * math.pi * 2
+	for _, r in { 55.0, 68.0, 80.0, 48.0 } do
+		for i = 0, 7 do
+			local a = turn + i * math.pi / 4
+			local nx, ny, nz, h = road(px + math.cos(a) * r, py + math.sin(a) * r, pz, px, py)
+			if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
+				and dist(nx, ny, px, py) >= 40.0 and dist(nx, ny, px, py) <= 90.0 then
+				local clear = true
+				for _, v in units do
+					if v ~= u and v.phase ~= "gone" and v.x ~= 0 and v.y ~= 0
+						and dist(nx, ny, v.x, v.y) < 25.0 then
+						clear = false
+						break
+					end
+				end
+				if clear then
+					call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", car :: string, nx, ny, nz + 0.5, false, false, true, 0.0)
+					call("ENTITY::SET_ENTITY_HEADING", "h,f32->", car :: string, h)
+					call("ENTITY::SET_ENTITY_VELOCITY", "h,v3->", car :: string, 0.0, 0.0, 0.0)
+					u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
+					drive_to(u, px, py, pz)
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 -- Close to you but the car cannot get closer: the crew get out and go on foot.
@@ -452,6 +500,7 @@ M.scene_start = scene_start
 M.scene_end = scene_end
 M.drive_to = drive_to
 M.bail_out = bail_out
+M.reposition = reposition
 M.SWAT_MODELS = SWAT_MODELS
 M.TACTICAL_SET = TACTICAL_SET
 M.LOADOUT = LOADOUT
