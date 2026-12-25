@@ -26,15 +26,19 @@ def lua_string(value: str) -> str:
     return f'"{escaped}"'
 
 
-def render(meta: dict) -> str:
+def render(data: dict) -> str:
+    meta = data.get("meta", {})
     lines = [
-        "-- About page data, generated from the custom \"meta\" block in",
-        "-- vise.mod.json by tools/sync_about.py. VISE exposes only",
-        "-- { id, name, version, entry } on vise.mod at runtime and Luau has no",
-        "-- file read, so edit vise.mod.json and re-run the tool instead of",
-        "-- editing this file by hand.",
+        "-- About page data, generated from vise.mod.json by tools/sync_about.py.",
+        "-- VISE exposes only { id, name, version, entry } on vise.mod at runtime",
+        "-- and Luau has no file read, so this module carries the manifest",
+        "-- version and the custom \"meta\" block for the UI; edit vise.mod.json",
+        "-- and re-run the tool instead of editing this file by hand.",
         "local A = {}",
     ]
+    version = data.get("version")
+    if version is not None:
+        lines.append(f"A.version = {lua_string(str(version))}")
     for key in FIELDS:
         value = meta.get(key)
         if value is not None:
@@ -46,7 +50,7 @@ def render(meta: dict) -> str:
 def main() -> int:
     check = "--check" in sys.argv[1:]
     data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    out = render(data.get("meta", {}))
+    out = render(data)
     current = TARGET.read_text(encoding="utf-8") if TARGET.exists() else ""
     if check:
         if current != out:

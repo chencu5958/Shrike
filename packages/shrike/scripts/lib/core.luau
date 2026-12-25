@@ -1,4 +1,5 @@
 -- Shrike core: settings, VISE native wrappers, shared state, constants and helpers.
+local About = require("@/about")
 local C = { warned = {}, time = { now = 0 }, ped_type = nil }
 local units: { [string]: any } = {}
 
@@ -52,10 +53,10 @@ local SETTINGS = {
 	coast_guard = true,
 }
 
--- The package manifest is the source of truth for the version
--- (vise.mod.version); the literal is the fallback for flat/test runs and
--- mirrors vise.mod.json.
-local VERSION = "2.1.0"
+-- The package manifest is the single source of truth for the version:
+-- vise.mod.version at runtime, and about.luau (generated from the same
+-- manifest by tools/sync_about.py) as the fallback for flat/test runs.
+local VERSION = if type(About.version) == "string" and About.version ~= "" then About.version else "0.0.0"
 if type(vise.mod) == "table" and type(vise.mod.version) == "string" and vise.mod.version ~= "" then
 	VERSION = vise.mod.version
 end

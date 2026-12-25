@@ -23,9 +23,10 @@
 > helicopter and tank sized to the fight), waypoint dispatch and assault,
 > active searching (including enterable buildings and a handover when the lead
 > unit is wiped out), suspect pursuit on foot, in cars, by air and on water,
-> automatic ambulance/fire support, Coast Guard boats (BETA) and a self-drawn
-> phone UI. It is an independent branch and does not track the upstream
-> project.
+> bystander reports with suspect arrest for bad crashes and carjackings, a
+> player crash exemption switch, automatic ambulance/fire support, Coast Guard
+> boats (BETA) and a self-drawn phone UI. It is an independent branch and does
+> not track the upstream project.
 
 A **911** app sits on your phone's home screen. Open it and an operator
 answers: pick **Police**, **Fire** or **Ambulance** on the call screen.
@@ -38,14 +39,16 @@ A **Shrike** app on the same phone opens the response panel with three tabs:
 **Status**, **Settings** and **Beta**. Status shows one scene at a time (its
 label `YOU` or `WP <distance>`, the director's response tier as five blocks,
 the shooter count, a paged list of that scene's units and the dispatch card).
-Settings holds the toggles below (saved with `vise.storage`), **Reset all
-settings** and **About Shrike**. Beta holds experimental features that can
+Settings holds the toggles below (saved with `vise.storage`), paged 6 rows a
+page with a `PAGE 1/2` counter, plus **Reset all settings** and **About
+Shrike** pinned below the list. Beta holds experimental features that can
 misbehave (currently Coast Guard). The version is shown at the bottom of the
 panel.
 
 Controls: Left/Right (D-pad) switches scenes on Status and tabs on the other
-pages; Up/Down pages the unit list or moves the selection; Enter/A dispatches,
-toggles or opens About; R/B closes the panel (or returns from About).
+pages; Up/Down pages the unit list, pages the Settings list or moves the
+selection; Enter/A dispatches, toggles or opens About; R/B closes the panel (or
+returns from About).
 
 Both the panel and the 911 call screen use `packages/shrike/assets/bg-shrike.jpg`
 (or `bg-shrike.png`) as their background. Replace that file to change it: either
@@ -77,20 +80,36 @@ library (present since v0.4.0); the phone Contacts integration needs v0.9.0.
    package root.
 3. Start the game. VISE discovers packages at startup.
 
-### Upgrading from 2.0.0
+### Upgrading from 2.1.0
 
-2.1.0 keeps the same one-folder package layout and the same requirements
+2.2.0 keeps the same one-folder package layout and the same requirements
 (VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1), so it is an in-place swap:
 
 1. Close the game.
 2. Replace `packages/shrike/` with the `shrike` folder from
-   `Shrike-2.1.0.zip` (delete the old folder first, or unzip over it).
-3. Start the game. `vise.log` should show `shrike: loaded, version 2.1.0` and
-   the panel footer should read `v2.1.0`.
+   `Shrike-2.2.0.zip` (delete the old folder first, or unzip over it).
+3. Start the game. `vise.log` should show `shrike: loaded, version 2.2.0` and
+   the panel footer should read `v2.2.0`.
 
-Saved settings carry over. One setting is added: `coast_guard` (default on,
-shown on the **Beta** tab of the Shrike app). No setting was renamed or
-removed; **Reset all settings** also resets the BETA options.
+Saved settings carry over. One setting is added: `player_crash_exempt` (default
+on, shown as **Crash exempt** in Settings). No setting was renamed or removed.
+The Settings page is now paged (6 rows a page with a `PAGE` counter).
+
+### Upgrading from 2.0.0
+
+2.0.0 and later keep the same one-folder package layout and the same
+requirements, so it is an in-place swap:
+
+1. Close the game.
+2. Replace `packages/shrike/` with the `shrike` folder from
+   `Shrike-2.2.0.zip` (delete the old folder first, or unzip over it).
+3. Start the game. `vise.log` should show `shrike: loaded, version 2.2.0` and
+   the panel footer should read `v2.2.0`.
+
+Saved settings carry over. Two settings are added since 2.0.0: `coast_guard`
+(default on, shown on the **Beta** tab) and `player_crash_exempt` (default on,
+**Crash exempt** in Settings). No setting was renamed or removed; **Reset all
+settings** also resets the BETA options.
 
 ### Upgrading from 1.0.0
 
@@ -100,7 +119,7 @@ place loads a second copy of the mod.
 
 1. Update VISE to v0.9.1 or newer, then close the game.
 2. Delete `scripts/shrike.luau` and `scripts/shrike/` from the VISE install.
-3. Unzip `Shrike-2.1.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
+3. Unzip `Shrike-2.2.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
    exists, and start the game.
 4. Re-apply your settings: edits in the old `SETTINGS` block at the top of
    `scripts/shrike.luau` are not migrated. Use the **Settings** page in the new
@@ -108,13 +127,13 @@ place loads a second copy of the mod.
    `packages/shrike/scripts/lib/core.luau`.
 
 Settings that are new or changed since 1.0.0: `tank_support` is off by default,
-`k9_support`, `distraction_assault` and `coast_guard` are on by default,
-`native_dispatch` is removed, and `auto_ambulance`, `auto_fire_department` and
-`wanted_punishment` are added (all on by default).
+`k9_support`, `distraction_assault`, `coast_guard` and `player_crash_exempt`
+are on by default, `native_dispatch` is removed, and `auto_ambulance`,
+`auto_fire_department` and `wanted_punishment` are added (all on by default).
 
 ### Upgrading from Help Me!
 
-Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.1.0, so
+Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.2.0, so
 Help Me! and Shrike do not load together.
 
 Full steps, path map, settings table, rollback and troubleshooting:
@@ -251,6 +270,19 @@ director's tier as five blocks: `QUIET`, `PATROL`, `BACKUP`, `SWAT`, `NOOSE`,
   wanted stars clears the ignore flag first, so the game's police respond
   again. Hurt or dead medics and firefighters count as heavy pressure and
   raise the wanted level just like attacking officers.
+- **Bystander reports**: when nothing else is going on near you, a passer-by
+  reports a burning car (fire department), an NPC-on-NPC carjacking (police),
+  a bad crash with a dead or badly hurt civilian beside a car (police + EMS) or
+  an unarmed passer-by beating you up (police). For a bad crash the other
+  driver is named as the suspect when the game shows that vehicle damaged the
+  victim or it was moving fast; for a carjacking it is the driver who took the
+  car. The victim's own car, police and the player are never named. Officers
+  move in and try to arrest the suspect - driving after their car, ordering a
+  stopped driver out, or running them down on foot - while the normal pursuit
+  code follows them by car, helicopter or boat (with line of sight, never
+  shooting a wanted suspect); once they are cuffed the scene winds down. With
+  **Crash exempt** on (default), a crash caused by your own vehicle is not
+  reported at all, so reckless driving does not bring the police to you.
 - **K9**: SWAT/NOOSE units are joined by a scripted police dog (Settings: K9
   unit). It is brought out on dry ground beside the handler, follows the
   handler, and charges live threats near them; boats never carry a dog.
@@ -346,23 +378,29 @@ including the BETA ones). Experimental options live on the **Beta** tab.
   the area hot (60 m around the waypoint plus everyone near each officer)
   instead of only searching and reacting (`false`: weapons stay holstered
   until someone armed or hostile is found). On by default.
+- `player_crash_exempt`: a bad crash caused by your own vehicle is not reported
+  by bystanders (no police, no EMS, nobody named). On by default. With it off,
+  the crash is reported like any other; you are still never named as the
+  suspect, and the game's own wanted rules decide your stars.
 - `coast_guard` (BETA): Coast Guard boats for water calls and water waypoints,
   patrolling and landing on dry ground. On by default; shown on the **Beta**
   tab.
 
 The Settings page in the Shrike app shows these as: Medic kneel, Fire hose,
 Water cannon, Tow contact, Fixed tow, Auto EMS, Auto fire, Wanted stars,
-Waypoint assault, K9 unit and Tank, plus **Reset all settings** and **About
-Shrike**. The Beta tab shows: Coast Guard.
+Waypoint assault, Crash exempt, K9 unit and Tank (6 rows a page), plus **Reset
+all settings** and **About Shrike** pinned below the list. The Beta tab shows:
+Coast Guard.
 
 ## Version, manifest and About
 
 The version comes from `packages/shrike/vise.mod.json` (`version`, currently
-`2.1.0`): `core.luau` reads `vise.mod.version` at runtime, and the panel
-footer, startup log and About page all follow it. The manifest also carries a
-custom `meta` block (`author`, `license`, `source`, `upstream`, `tagline`,
-`note`); VISE ignores unknown manifest fields, and Luau cannot read package
-files at runtime, so the same data is generated into
+`2.2.0`): `core.luau` reads `vise.mod.version` at runtime (falling back to the
+generated `about.luau`), and the panel footer, startup log and About page all
+follow it. The manifest also carries a custom `meta` block (`author`,
+`license`, `source`, `upstream`, `tagline`, `note`); VISE ignores unknown
+manifest fields, and Luau cannot read package files at runtime, so both the
+version and the meta block are generated into
 `packages/shrike/scripts/lib/about.luau` by `tools/sync_about.py`:
 
     python tools/sync_about.py          # regenerate about.luau from meta
@@ -439,7 +477,7 @@ are logged with their saved value.
 
 Shrike is based on [Help Me!](https://github.com/keiranross/HelpMe) by
 keiranross (GPL-3.0), with dispatch, response, director, scene system,
-escalation and call-screen changes by the Shrike fork.
+escalation, bystander reports and call-screen changes by the Shrike fork.
 
 The operator's voice is Microsoft Edge's *Ava* neural voice
 (`en-US-AvaMultilingualNeural`) through
