@@ -2,7 +2,7 @@
   "schema": "vise.mod.v1",
   "id": "shrike",
   "name": "Shrike",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "entry": "scripts/main.luau",
   "meta": {
     "author": "chencu5958",

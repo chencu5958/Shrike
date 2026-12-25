@@ -196,6 +196,9 @@ end
 
 local lua_send_extra: (string, any, any) -> ()
 local waypoint_survey: (number, number, number) -> any
+-- Declared ahead of send(): the water check for a 911 call from the water runs
+-- before the helper definitions further down in this file.
+local water_z: (number, number, number?) -> number?
 
 -- Coast Guard: the game's coastguard boat model and two SWAT-capable crew (the
 -- same verified tactical models SWAT/NOOSE fall back to), from the asset list.
@@ -546,7 +549,7 @@ end
 -- itself, so one probe above the ground misses the sea entirely. Probing just
 -- below it catches open water; probing deeper catches water under a pier or a
 -- low deck. Dry land has no water at any of these heights.
-local function water_z(x: number, y: number, gz: number?): number?
+water_z = function(x: number, y: number, gz: number?): number?
 	local base = gz or 0.0
 	for _, dz in { -2.0, 1.0, -8.0 } do
 		local wh = water_at(x, y, base + dz)
