@@ -212,6 +212,38 @@ local function shots_near(x: number, y: number, z: number, exclude: string, inc:
 	return false
 end
 
+-- Another scene still in a fight: the nearest other incident whose police
+-- scene has live threats right now. Used when this unit's own scene is cleared,
+-- so its crew drives over to help there instead of leaving. Returns the
+-- incident, its live threat count and the distance from (px, py) to the fight.
+local function support_target(u: Unit, px: number, py: number): (any?, number, number)
+	local now = C.time.now
+	local best, best_d, best_n = nil, math.huge, 0
+	for _, inc in C.incidents do
+		if inc ~= u.incident then
+			for _, v in C.units_in(inc, "police") do
+				if v.phase == "out" and v.scene ~= nil and not v.scene.ended then
+					local n, lx, ly = 0, nil, nil
+					for p, at in v.scene.threats do
+						if now - at <= 8.0 and alive(p) then
+							local x, y = position(p)
+							if x ~= nil and y ~= nil then
+								n += 1
+								lx, ly = x, y
+							end
+						end
+					end
+					if n > 0 and lx ~= nil then
+						local d = dist(px, py, lx :: number, ly :: number)
+						if d < best_d then best, best_d, best_n = inc, d, n end
+					end
+				end
+			end
+		end
+	end
+	return best, best_n, best_d
+end
+
 -- True while the crew has something to do.
 local function scene_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	if u.scene == nil then M.scene_start(u, ped, px, py, pz) end
@@ -571,8 +603,9 @@ local function unit_poll(u: Unit, ped: string)
 				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
 				-- Assault waypoint: the car reached the road node nearest the
 				-- marker and the marker is still a short walk/drive away. Try
-				-- the short final straight leg to it once before getting out.
-				if u.distraction == true and OPT.assault ~= false and flat > 25.0
+				-- the short final straight leg to it once before getting out;
+				-- from a road farther than that, park and walk instead.
+				if u.distraction == true and OPT.assault ~= false and flat > 25.0 and flat <= 45.0
 					and u.node_done ~= true then
 					u.node_done = true
 					M.drive_to(u, ax, ay, az)
@@ -710,6 +743,52 @@ local function unit_poll(u: Unit, ped: string)
 				log(string.format("ems unit: %d people within %.0f m, the most hurt %s; longest near list %d",
 					seen, FIRE_M, if worst == "" then "none" else worst, COUNT.near_max))
 			end
+			-- Mutual support: this scene is cleared but another one is still in a
+			-- fight. A police crew whose car is close enough gets back in and
+			-- drives over to join that scene as a backup unit instead of leaving.
+			-- The other scene keeps its own lead, heat and calls; this crew just
+			-- fights there (and shows under that scene in the panel).
+			if svc.key == "police" and done and u.role ~= "air" and u.role ~= "tank" and valid(u.car) then
+				local ccx, ccy = position(u.car :: string)
+				local crew_near = false
+				for _, p in u.crew do
+					if valid(p) and ccx ~= nil and ccy ~= nil then
+						local ox, oy = position(p)
+						if ox ~= nil and oy ~= nil and dist(ox, oy, ccx :: number, ccy :: number) <= 90.0 then
+							crew_near = true
+							break
+						end
+					end
+				end
+				local tinc, tn, td = nil, 0, 0.0
+				if crew_near then tinc, tn, td = support_target(u, ax, ay) end
+				if tinc ~= nil then
+					local old_inc = u.incident
+					M.scene_end(u, ped)
+					if old_inc ~= nil and old_inc.lead == u then old_inc.lead = nil end
+					u.lead = false
+					if u.role == nil or u.role == "earlier" then u.role = "backup" end
+					u.incident = tinc
+					u.site = tinc.site
+					u.distraction = tinc.distraction == true
+					u.walked = false
+					u.go_x, u.go_y = nil, nil
+					u.stuck_n, u.slow_n, u.node_done, u.repos_tried = 0, 0, nil, nil
+					u.prog_at, u.aim_x, u.aim_y = nil, nil, nil
+					u.scene = nil
+					u.doing = "helping at another scene"
+					if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
+					for i, p in u.crew do
+						if valid(p) and valid(u.car) then
+							call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", p, u.car, 20000, svc.seats[i], 1.0, 0)
+						end
+					end
+					u.phase, u.polls = "redeploy", 0
+					log(string.format("police unit: %s cleared - going over to help at the other scene (%d threats, %.0f m away)",
+						u.who or "crew", tn, td))
+					return
+				end
+			end
 			u.doing = if done and not sc.acted then "all quiet" else "all clear"
 			if u.role == "air" then
 				M.finish(u, "flying off")
@@ -735,6 +814,17 @@ local function unit_poll(u: Unit, ped: string)
 			M.lights(car :: string, false, false)
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, car, 14.0, WANDER_FLAGS, false)
 			M.finish(u, "driving off")
+		end
+	elseif u.phase == "redeploy" then
+		-- Back in the car after its own scene cleared: drive to the other scene
+		-- it is going to help at (its anchor is the new incident's site, or you).
+		local driver, car = u.crew[1], u.car
+		if not valid(driver) or not valid(car) then M.finish(u, "gone"); return end
+		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
+		if (ok and seated == true) or u.polls > 60 then
+			M.drive_to(u, ax, ay, az)
+			u.phase, u.polls, u.since = "drive", 0, C.time.now
+			u.doing = "helping at another scene"
 		end
 	end
 end

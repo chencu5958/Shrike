@@ -1075,6 +1075,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- dealt by the player. When the wanted level is gone, or the evidence is
 	-- stale (6 s), stop fighting the player and go back to the unit's job.
 	if sc.player_assault == true then
+		-- Fighting the player for real: the engine's own reactions are wanted.
+		if sc.calm == true then
+			sc.calm = nil
+			for _, o in u.crew do
+				if alive(o) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o :: string, false) end
+			end
+		end
 		local _, wl = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 		local wl_now = if type(wl) == "number" then wl else 0
 		local attacking = false
@@ -1095,8 +1102,16 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			sc.self_task = {}
 			sc.tasked = {}
 			sc.task_target = {}
+			sc.calm = true
 			for _, o in u.crew do
-				if alive(o) then call("TASK::CLEAR_PED_TASKS", "h,b->", o :: string, false) end
+				if alive(o) then
+					local os = o :: string
+					call("TASK::CLEAR_PED_TASKS", "h,b->", os, false)
+					-- Blocking non-temporary events: the engine's cop AI stops
+					-- re-issuing a fight against the player from damage memory
+					-- after the stars are gone. Script tasks still run.
+					call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", os, true)
+				end
 			end
 			if is_lead(u) then
 				local why_msg = if wl_now == 0 then "police unit: wanted cleared, back to the job"
@@ -1116,6 +1131,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			for _, o in u.crew do
 				if alive(o) then
 					local os = o :: string
+					if sc.calm ~= true then
+						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", os, true)
+					end
 					local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", os, ped)
 					if c == true then
 						call("TASK::CLEAR_PED_TASKS", "h,b->", os, false)
@@ -1125,7 +1143,16 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					end
 				end
 			end
-			if off_n > 0 and is_lead(u) then log("police unit: no wanted level - officers pulled off the player") end
+			sc.calm = true
+			if off_n > 0 and is_lead(u) and C.time.now - (sc.pull_log_at or -99) >= 5.0 then
+				sc.pull_log_at = C.time.now
+				log("police unit: no wanted level - officers pulled off the player")
+			end
+		elseif sc.calm == true then
+			sc.calm = nil
+			for _, o in u.crew do
+				if alive(o) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o :: string, false) end
+			end
 		end
 	end
 	-- This scene's shared threat and suspect lists (per incident, so another

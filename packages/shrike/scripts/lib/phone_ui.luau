@@ -108,6 +108,7 @@ local settings_open = false
 local settings_sel = 1
 local panel_page = 1 -- 1 = status, 2 = settings
 local unit_page = 1
+local scene_sel = 1 -- which scene the status page shows (player's first)
 local sprite_warn_at: number? = nil -- last time the high sprite-count warning was logged
 local dispatch_prompt = false -- target picker open (only shown when a waypoint is set)
 local dispatch_sel = 1 -- 1 = you, 2 = map waypoint
@@ -136,6 +137,7 @@ local SHORT_DOING: { [string]: string } = {
 	["waiting for the scene to be safe"] = "holding back",
 	["warning an armed suspect"] = "warning suspect",
 	["searching from the air"] = "searching (air)",
+	["helping at another scene"] = "to help",
 }
 
 -- The call screen sits in VISE's calibrated phone screen rectangle
@@ -214,6 +216,12 @@ local function choose(key: string)
 	set_state("sent")
 end
 
+local COMPASS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+local function compass_of(dx: number, dy: number): string
+	local i = (math.floor((math.atan2(dx, dy) * 180 / math.pi + 22.5) / 45) % 8) + 1
+	return COMPASS[i]
+end
+
 -- The map waypoint as a short label for the panel: distance and compass
 -- direction from the player ("240 m NE"), plus whether a car can get near it
 -- (when no road is within reach the officers go in on foot), or nil when
@@ -225,11 +233,83 @@ local function waypoint_info(): { label: string, reachable: boolean }?
 	if ped == nil then return nil end
 	local px, py = position(ped)
 	if px == nil or py == nil then return nil end
-	local dx, dy = wx - px, wy - py
-	local COMPASS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
-	local i = (math.floor((math.atan2(dx, dy) * 180 / math.pi + 22.5) / 45) % 8) + 1
 	local reachable = M.waypoint_reachable(wx, wy, wz)
-	return { label = string.format("%d m %s", math.floor(dist(px, py, wx, wy) + 0.5), COMPASS[i]), reachable = reachable }
+	return { label = string.format("%d m %s", math.floor(dist(px, py, wx, wy) + 0.5), compass_of(wx - px, wy - py)), reachable = reachable }
+end
+
+-- The active scene at the map waypoint, if police were already sent there.
+local function waypoint_scene(): any?
+	local wx, wy, wz = M.waypoint()
+	if wx == nil or wy == nil or wz == nil then return nil end
+	return C.find_incident({ x = wx, y = wy, z = wz })
+end
+
+-- STATUS page rows: one header per scene (a call to the player, or a fixed
+-- waypoint site) with that scene's own heat and threat count, then the units
+-- of that scene. Scenes in different areas stay separate instead of being
+-- summed into one number; a scene's units are never mixed under another.
+-- The panel shows one scene at a time (switched with LEFT/RIGHT, paged with
+-- UP/DOWN): the player's own scene first, then waypoint scenes by distance.
+type ScenePage = { inc: any, label: string, heat: number, threats: number, lines: { string } }
+local function status_rows(): ({ ScenePage }, number)
+	local now = C.time.now
+	local ped = me()
+	local px, py = nil, nil
+	if ped ~= nil then px, py = position(ped) end
+	local scenes: { ScenePage } = {}
+	for _, inc in C.incidents do
+		local us: { any } = {}
+		local heat, threats = 0.0, 0
+		for _, u in units do
+			if u.incident == inc and u.phase ~= "gone" and u.phase ~= "leave" then
+				table.insert(us, u)
+				if u.svc.key == "police" and u.lead == true and u.scene ~= nil then
+					heat = math.max(heat, u.scene.heat or 0.0)
+					for p, at in u.scene.threats do
+						if alive(p) and now - at <= 20.0 then threats += 1 end
+					end
+				end
+			end
+		end
+		if #us > 0 then
+			local label = "YOU"
+			if inc.site ~= nil then
+				if px ~= nil and py ~= nil then
+					label = string.format("WP %d m %s", math.floor(dist(px, py, inc.site.x, inc.site.y) + 0.5),
+						compass_of(inc.site.x - px, inc.site.y - py))
+				else
+					label = "WAYPOINT"
+				end
+			end
+			table.sort(us, function(a: any, b: any): boolean
+				if (a.lead == true) ~= (b.lead == true) then return a.lead == true end
+				return (a.sent_at or 0) < (b.sent_at or 0)
+			end)
+			local lines: { string } = {}
+			for _, u in us do
+				local who = u.who or u.role or u.svc.key
+				who = string.gsub(who, "^Vice City ", "")
+				who = string.gsub(who, "^the ", "")
+				who = string.gsub(who, "%s+%b()$", "")
+				local doing = u.doing or ""
+				doing = SHORT_DOING[doing] or doing
+				local s = string.format("%s - %s", who, doing)
+				if #s > 28 then s = string.sub(s, 1, 26) .. ".." end
+				table.insert(lines, s)
+			end
+			table.insert(scenes, { inc = inc, label = label, heat = heat, threats = threats, lines = lines })
+		end
+	end
+	table.sort(scenes, function(a: ScenePage, b: ScenePage): boolean
+		if (a.inc.site == nil) ~= (b.inc.site == nil) then return a.inc.site == nil end
+		if a.inc.site ~= nil and b.inc.site ~= nil and px ~= nil and py ~= nil then
+			return dist(px, py, a.inc.site.x, a.inc.site.y) < dist(px, py, b.inc.site.x, b.inc.site.y)
+		end
+		return a.inc.id < b.inc.id
+	end)
+	local units_n = 0
+	for _, sc in scenes do units_n += #sc.lines end
+	return scenes, units_n
 end
 
 -- Sound and panel note for a refused dispatch press.
@@ -292,18 +372,32 @@ local function call_tick()
 				end
 				return
 			end
-			if pressed("LEFT", "DPAD_LEFT") then
-				panel_page = if panel_page <= 1 then 2 else 1
-			elseif pressed("RIGHT", "DPAD_RIGHT") then
-				panel_page = if panel_page >= 2 then 1 else 2
-			elseif panel_page == 1 then
-				if pressed("UP", "DPAD_UP") and unit_page > 1 then unit_page -= 1
-				elseif pressed("DOWN", "DPAD_DOWN") then
-					local n = 0
-					for _, u in units do
-						if u.phase ~= "gone" and u.phase ~= "leave" then n += 1 end
+			if panel_page == 1 then
+				-- STATUS: LEFT/RIGHT switches scenes (past the last scene:
+				-- SETTINGS), UP/DOWN pages this scene's units.
+				local scenes = status_rows()
+				local n = #scenes
+				scene_sel = math.clamp(scene_sel, 1, math.max(1, n))
+				if pressed("LEFT", "DPAD_LEFT") then
+					if scene_sel > 1 then
+						scene_sel -= 1
+						unit_page = 1
+					else
+						panel_page = 2
 					end
-					if unit_page < math.max(1, math.ceil(n / 4)) then unit_page += 1 end
+				elseif pressed("RIGHT", "DPAD_RIGHT") then
+					if scene_sel < n then
+						scene_sel += 1
+						unit_page = 1
+					else
+						panel_page = 2
+					end
+				elseif pressed("UP", "DPAD_UP") then
+					if unit_page > 1 then unit_page -= 1 end
+				elseif pressed("DOWN", "DPAD_DOWN") then
+					local lines = if n > 0 then scenes[scene_sel].lines else {}
+					local pages = math.max(1, math.ceil(#lines / 4))
+					if unit_page < pages then unit_page += 1 end
 				elseif select_pressed() then
 					-- Police to the player by default; a map waypoint is only
 					-- a target when picked in the prompt, never a silent redirect.
@@ -316,7 +410,9 @@ local function call_tick()
 					end
 				end
 			else
-				if pressed("UP", "DPAD_UP") then
+				if pressed("LEFT", "DPAD_LEFT") or pressed("RIGHT", "DPAD_RIGHT") then
+					panel_page = 1
+				elseif pressed("UP", "DPAD_UP") then
 					settings_sel = if settings_sel <= 1 then SETTINGS_RESET else settings_sel - 1
 				elseif pressed("DOWN", "DPAD_DOWN") then
 					settings_sel = if settings_sel >= SETTINGS_RESET then 1 else settings_sel + 1
@@ -490,6 +586,7 @@ local function app_tick()
 		settings_sel = 1
 		panel_page = 1
 		unit_page = 1
+		scene_sel = 1
 		dispatch_prompt = false
 		dispatch_note = nil
 	end
@@ -719,10 +816,12 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.rect(0, 0, w, h, rgb(0.02, 0.03, 0.05, 0.82))
 		Draw.rect(w * 0.08, 310, w * 0.84, 396, rgb(0.13, 0.16, 0.21, 1))
 		Draw.text("Send police to", w * 0.5, 338, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		local wp_scene = waypoint_scene()
 		local rows = {
 			{ label = "Your location", sub = "Come to you and follow you" },
 			{ label = "Map waypoint",
 				sub = if wp == nil then "No waypoint set"
+					elseif wp_scene ~= nil then wp.label .. " - scene already active"
 					elseif wp.reachable then wp.label .. " - search and fight"
 					else wp.label .. " - no road, go on foot" },
 		}
@@ -751,41 +850,33 @@ local function draw_settings_screen(w: number, h: number)
 	Draw.text("STATUS", w * 0.30, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
 	Draw.text("SETTINGS", w * 0.70, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
 	if panel_page == 1 then
-		local active_u, heat, threats = 0, 0.0, 0
-		local lines: { string } = {}
-		for _, u in units do
-			if u.phase ~= "gone" and u.phase ~= "leave" then
-				active_u += 1
-				if u.svc.key == "police" and u.lead == true and u.scene ~= nil then
-					heat = math.max(heat, u.scene.heat or 0.0)
-					for p, at in u.scene.threats do
-						if alive(p) and C.time.now - at <= 20.0 then threats += 1 end
-					end
-				end
-				local who = u.who or u.role or u.svc.key
-				who = string.gsub(who, "^Vice City ", "")
-				who = string.gsub(who, "^the ", "")
-				who = string.gsub(who, "%s+%b()$", "")
-				local doing = u.doing or ""
-				doing = SHORT_DOING[doing] or doing
-				local tag = if u.distraction then "WP " else ""
-				-- No "[out]" / "[drive]" bracket: where a unit is going or what
-				-- it is doing already says it ("WP police - to WP", "- searching").
-				local s = string.format("%s%s - %s", tag, who, doing)
-				if #s > 28 then s = string.sub(s, 1, 26) .. ".." end
-				table.insert(lines, s)
-			end
-		end
+		local scenes, units_total = status_rows()
+		local n = #scenes
+		scene_sel = math.clamp(scene_sel, 1, math.max(1, n))
+		local sc = if n > 0 then scenes[scene_sel] else nil
 		Draw.rect(w * 0.06, 202, w * 0.88, 132, rgb(1, 1, 1, 0.07))
 		Draw.text("RESPONSE", w * 0.10, 216, { size = 21, color = rgb(0.62, 0.72, 0.86, 1) })
-		Draw.text(string.format("Units %d/%d  Heat %.0f  Threats %d", active_u, #lines, heat, threats), w * 0.10, 250,
-			{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		-- Four rows a page keeps the unit list inside the sprite budget even with
-		-- a full escalation (lead + backup + SWAT + NOOSE + air + tank + autos).
+		Draw.text(string.format("%d SCENES   %d UNITS", n, units_total), w * 0.90, 216,
+			{ size = 18, color = rgb(0.62, 0.72, 0.86, 1), align = "right" })
+		if sc ~= nil then
+			-- Scene switcher: LEFT/RIGHT moves between scenes, one scene's
+			-- numbers and units are shown at a time.
+			Draw.text("<", w * 0.10, 250, { size = 25, face = "bold", color = rgb(0.62, 0.78, 0.96, if n > 1 then 1 else 0.3) })
+			Draw.text(string.format("%d/%d  %s", scene_sel, n, sc.label), w * 0.5, 250,
+				{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95), align = "center" })
+			Draw.text(">", w * 0.90, 250, { size = 25, face = "bold", color = rgb(0.62, 0.78, 0.96, if n > 1 then 1 else 0.3), align = "right" })
+			Draw.text(string.format("Heat %.0f   Threats %d   Units %d", sc.heat, sc.threats, #sc.lines), w * 0.10, 288,
+				{ size = 20, color = rgb(0.75, 0.82, 0.92, 0.95) })
+		else
+			Draw.text("No active scene", w * 0.5, 262, { size = 24, face = "bold", color = rgb(1, 1, 1, 0.85), align = "center" })
+		end
+		-- Four rows a page keeps the list inside the sprite budget even with a
+		-- full escalation (lead + backup + SWAT + NOOSE + air + tank + autos).
 		local U_TOP, U_BOT = 398, 766
 		Draw.rect(w * 0.06, 350, w * 0.88, 430, rgb(1, 1, 1, 0.07))
 		Draw.text("UNITS", w * 0.10, 362, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
 		local PER, PITCH = 4, 56
+		local lines = if sc ~= nil then sc.lines else {}
 		local pages = math.max(1, math.ceil(#lines / PER))
 		unit_page = math.clamp(unit_page, 1, pages)
 		local first = (unit_page - 1) * PER + 1
@@ -801,17 +892,18 @@ local function draw_settings_screen(w: number, h: number)
 			local count = last - first + 1
 			local y = U_TOP + math.floor(((U_BOT - U_TOP) - ((count - 1) * PITCH + 24)) / 2)
 			for i = first, last do
-				Draw.text(lines[i], w * 0.09, y, { size = 20, color = rgb(0.88, 0.91, 0.95, 0.95) })
+				Draw.text(lines[i], w * 0.10, y, { size = 20, color = rgb(0.88, 0.91, 0.95, 0.95) })
 				y += PITCH
 			end
 		end
 		local wp = waypoint_info()
+		local wp_scene = waypoint_scene()
 		Draw.rect(w * 0.06, 796, w * 0.88, 100, rgb(1, 1, 1, 0.07))
 		Draw.text("DISPATCH", w * 0.10, 806, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
 		Draw.text(if wp ~= nil then "Send to you or waypoint" else "Send police to you",
 			w * 0.10, 836, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
-		Draw.text(if wp ~= nil then "Waypoint " .. wp.label .. (if wp.reachable then "" else " (on foot)") else "No waypoint set",
-			w * 0.10, 869, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
+		Draw.text(if wp ~= nil then "Waypoint " .. wp.label .. (if wp_scene ~= nil then " (active)" elseif wp.reachable then "" else " (on foot)") else "No waypoint set",
+			w * 0.10, 869, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp_scene ~= nil then rgb(0.62, 0.92, 0.72, 0.98) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
 		if dispatch_note ~= nil then
 			local col = if dispatch_note_ok == true then rgb(0.45, 0.88, 0.55, 0.98)
 				elseif dispatch_note_ok == false then rgb(0.98, 0.55, 0.5, 0.98) else rgb(0.75, 0.78, 0.85, 0.95)

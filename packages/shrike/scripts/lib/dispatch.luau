@@ -476,14 +476,22 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 	if hit ~= nil then return hit end
 	local ground = ground_z(wx, wy)
 	local z = wz
-	if ground ~= nil then
-		-- The map height is well off the terrain (indoors, upstairs, or a bad
-		-- marker height): anchor on the terrain instead.
-		if math.abs(ground - wz) > 12.0 then z = ground + 0.5 end
+	-- Search from the marker height first, preferring a node on that same
+	-- level: the closest node by flat distance may be an overpass or ramp
+	-- beside it. When the marker sits on a street, its own height is the right
+	-- anchor even if the terrain query disagrees: under an overpass the ground
+	-- height is the deck above (e.g. 22 for a 5.5 street), and anchoring there
+	-- put the whole scene - spawn, road search, same-level checks - up on the
+	-- overpass while a 911 call, anchored on the player, stayed correct.
+	local nx, _, nz, d = nearest_road(wx, wy, wz)
+	local on_level = nx ~= nil and nz ~= nil and math.abs(nz - wz) <= LEVEL_M
+	if not on_level and ground ~= nil and math.abs(ground - wz) > 12.0 then
+		-- No road runs at the marker's height and the map height is well off
+		-- the terrain (indoors, upstairs, or a bad marker height): anchor on
+		-- the terrain instead and search from there.
+		z = ground + 0.5
+		nx, _, _, d = nearest_road(wx, wy, z)
 	end
-	-- Search from the anchor height, and prefer a node on that same level: the
-	-- closest node by flat distance may be an overpass or ramp beside it.
-	local nx, _, _, d = nearest_road(wx, wy, z)
 	local kind = place_kind(wx, wy, ground or wz)
 	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
 	if survey_cache_n >= 24 then
@@ -532,8 +540,8 @@ local function send_distraction(): (boolean, string?, number?)
 			table.insert(alerts, { x = wx, y = wy, z = s.z, at = C.time.now })
 			if #alerts > 4 then table.remove(alerts, 1) end
 		end
-		log(string.format("distraction: police dispatched to the map waypoint (%.1f, %.1f, %.1f; %s)%s",
-			wx, wy, wz, nearest, if foot then ", officers go in on foot" else ""))
+		log(string.format("distraction: police dispatched to the map waypoint (%.1f, %.1f, %.1f; anchor z %.1f; %s)%s",
+			wx, wy, wz, s.z, nearest, if foot then ", officers go in on foot" else ""))
 	end
 	return ok, why, wait
 end
@@ -559,6 +567,11 @@ local function show_crew(ped: string, key: string, i: number)
 	end
 end
 
+-- A road node this far off the scene's height is another level: an overpass
+-- deck is typically 6-8 m above the road under it, so 12 m let the car spawn
+-- on the overpass while the street was right there.
+local SPAWN_LEVEL_M = 5.0
+
 spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 	local base = if u.kind == "town" then SPAWN_M.town elseif u.kind == "rural" then SPAWN_M.rural else SPAWN_M.city
 	local turn = math.random() * math.pi * 2
@@ -573,14 +586,23 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 					local a = turn + i * math.pi / 4
 					local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
 					local nx, ny, nz, h, turned = road(tx, ty, pz, px, py)
-					if (nx == nil or ny == nil or nz == nil) then
-						-- A map waypoint's height can be off the road data: retry at
-						-- the probe point's terrain height.
+					if nx == nil or ny == nil or nz == nil or math.abs(nz - pz) > SPAWN_LEVEL_M then
+						-- No node there, or the nearest one is on another level (an
+						-- overpass or a ramp above/below the scene): ask again from the
+						-- probe point's terrain height, which finds the road on the
+						-- ground instead. Keep it when it is closer to the scene's
+						-- height than what the first query gave.
 						local gz = ground_z(tx, ty)
-						if gz ~= nil then nx, ny, nz, h, turned = road(tx, ty, gz, px, py) end
+						if gz ~= nil then
+							local sx, sy, sz, sh, st = road(tx, ty, gz, px, py)
+							if sx ~= nil and sy ~= nil and sz ~= nil and sh ~= nil
+								and (nz == nil or math.abs(sz - pz) < math.abs(nz - pz)) then
+								nx, ny, nz, h, turned = sx, sy, sz, sh, st
+							end
+						end
 					end
 					if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
-						and (level == 1 or math.abs(nz - pz) <= 12.0)
+						and (level == 1 or math.abs(nz - pz) <= SPAWN_LEVEL_M)
 						and (pass == 1 or turned ~= true)
 						and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
 						local clear = true
@@ -688,7 +710,12 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 		local target_off = nx == nil or ny == nil or dist(nx, ny, x, y) > 12.0
 		local at_node = nx ~= nil and ny ~= nil and carx ~= nil and cary ~= nil
 			and dist(carx, cary, nx, ny) <= 18.0
-		if u.distraction == true and not tow and carx ~= nil and cary ~= nil and dist(carx, cary, x, y) <= 130.0
+		-- Straight at the marker only when the car is already close to it (a
+		-- yard, gate or courtyard opening). A marker whose same-level road is
+		-- far away is reached by parking at that road and walking in: driving
+		-- straight at it from 100+ m only rams the blocks in between.
+		if u.distraction == true and not tow and carx ~= nil and cary ~= nil
+			and dist(carx, cary, x, y) <= 45.0
 			and target_off
 			and (nx == nil or ny == nil or at_node or dist(carx, cary, x, y) <= 45.0) then
 			local gz = ground_z(x, y)
