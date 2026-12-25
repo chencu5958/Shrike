@@ -477,6 +477,14 @@ local function send_distraction(): (boolean, string?, number?)
 	local nearest = if s.road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", s.road_d)
 	local ok, why, wait = send(SERVICES[1], { wx, wy, s.z }, { distraction = true, foot = foot })
 	if ok then
+		-- Assault mode: a waypoint call is treated as a disturbance in progress
+		-- at that point (shared alert queue read by every police unit), so the
+		-- crews attack whoever is around it instead of waiting for a fight.
+		if OPT.assault ~= false then
+			C.assault_alerts = C.assault_alerts or {}
+			table.insert(C.assault_alerts, { x = wx, y = wy, z = s.z, at = C.time.now })
+			if #C.assault_alerts > 4 then table.remove(C.assault_alerts, 1) end
+		end
 		log(string.format("distraction: police dispatched to the map waypoint (%.1f, %.1f, %.1f; %s)%s",
 			wx, wy, wz, nearest, if foot then ", officers go in on foot" else ""))
 	end
@@ -560,7 +568,7 @@ scene_end = function(u: Unit, ped: string?)
 	local sc = u.scene
 	if sc == nil or sc.ended then return end
 	sc.ended = true
-	for p in sc.drawn do
+	for p, _v in sc.drawn do
 		if valid(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
 	end
 	table.clear(sc.drawn)
@@ -575,13 +583,14 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 	if valid(driver) and valid(car) then
 		local tow = u.svc.key == "tow" -- no lights: it drives as traffic does
 		local tx, ty, tz = x, y, z
+		local nx, ny, nz = nil, nil, nil
 		if not tow then
 			-- Aim at the nearest road to you, not the exact spot (indoors or off
 			-- the road a car cannot drive to; aiming there made the driver loop).
 			-- A waypoint goes to its road even when that is a walk away: the crew
 			-- parks on the nearest road and walks in instead of driving at a
 			-- yard, gate or field it cannot cross.
-			local nx, ny, nz = road(x, y, z, x, y)
+			nx, ny, nz = road(x, y, z, x, y)
 			-- A node on another level (an overpass above, a tunnel below) is not
 			-- the road to the target: retry at the terrain height and keep the
 			-- node that sits closest to the target's own level.
@@ -594,13 +603,53 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 					end
 				end
 			end
+			-- A waypoint deep off the road (a yard, a field): road() finds no node
+			-- right at the point, so survey the rings around it. Without this the
+			-- car had no node to drive to and went straight at the marker from
+			-- far away, ignoring the bends of the route.
+			if (nx == nil or ny == nil or nz == nil) and u.distraction == true then
+				local rx, ry, rz = nearest_road(x, y, z)
+				if rx ~= nil and ry ~= nil and rz ~= nil then nx, ny, nz = rx, ry, rz end
+			end
 			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= (if u.distraction == true then STUCK_WALK_M else 60.0) then
 				tx, ty, tz = nx, ny, nz
 			end
 		end
+		local carx, cary, carz = position(car)
+		-- A target off the road network (a yard, a gate, a courtyard reachable
+		-- through a wide physical opening) is driven straight at once close:
+		-- the road task would follow the map route to a node on the wrong side
+		-- of the wall. TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT really drives at
+		-- the point (throttle and steering, verified in game on 1.0.2.1).
+		-- Waypoint units only: a normal call to a player who happens to stand
+		-- off the road still goes to the nearest road, so the car does not drive
+		-- straight at a building and get stuck.
+		-- The route to the waypoint can bend: driving straight from far away
+		-- ignores the bends and rams walls/fences/kerbs (cars were getting
+		-- "blocked" 45-90 m out). When a road node exists, follow the map route
+		-- (with its turns) to that node first, and only take the short final
+		-- straight leg to the marker once the car is actually at the node.
+		local target_off = nx == nil or ny == nil or dist(nx, ny, x, y) > 12.0
+		local at_node = nx ~= nil and ny ~= nil and carx ~= nil and cary ~= nil
+			and dist(carx, cary, nx, ny) <= 18.0
+		if u.distraction == true and not tow and carx ~= nil and cary ~= nil and dist(carx, cary, x, y) <= 130.0
+			and target_off
+			and (nx == nil or ny == nil or at_node or dist(carx, cary, x, y) <= 45.0) then
+			local gz = ground_z(x, y)
+			local sz = if gz ~= nil then gz else z
+			if not u.straight_logged then
+				u.straight_logged = true
+				log(string.format("%s unit: no road at the target, driving straight at it from %.0f m",
+					u.svc.key, dist(carx, cary, x, y)))
+			end
+			u.go_x, u.go_y = x, y
+			u.aim_x, u.aim_y = x, y
+			call("TASK::TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT", "h,h,v3,f32,f32,u32,b->",
+				driver, car, x, y, sz, 13.0, 3.0, 0, false)
+			return
+		end
 		-- The game's drive task can ignore far targets (>150 m), so drive in
 		-- legs of about 120 m; the next leg is issued when the car gets there.
-		local carx, cary, carz = position(car)
 		if carx ~= nil and cary ~= nil then
 			local far = dist(carx, cary, tx, ty)
 			if far <= 130.0 then

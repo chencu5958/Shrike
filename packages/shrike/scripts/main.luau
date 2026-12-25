@@ -182,7 +182,7 @@ local function shots_near(x: number, y: number, z: number, exclude: string): boo
 			if v.scene.had_threat == true or next(v.scene.threats) ~= nil then return true end
 		end
 	end
-	for p in people_near(x, y, z, EMS_SAFE_R, exclude) do
+	for _, p in people_near(x, y, z, EMS_SAFE_R, exclude) do
 		if alive(p) then
 			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
 			if cop ~= true then
@@ -495,7 +495,11 @@ local function unit_poll(u: Unit, ped: string)
 		-- slamming the handbrake while the car is still racing in.
 		local tactical = u.role == "swat" or u.role == "noose"
 		local stop_for_police = svc.key == "police" and u.role ~= "air" and u.role ~= "tank"
-		local stop_m = if svc.key == "police" then (if tactical then SWAT_STOP_M else POLICE_STOP_M) else ARRIVE_M
+		-- Waypoint assault: drive right up to the marker (cars used to stop up to
+		-- 50 m out and the crew then had to jog in for half a minute).
+		local wp_close_stop = u.distraction == true and OPT.assault ~= false
+		local stop_m = if wp_close_stop then 14.0
+			elseif svc.key == "police" then (if tactical then SWAT_STOP_M else POLICE_STOP_M) else ARRIVE_M
 		local slow_now = type(speed) ~= "number" or speed <= 6.0
 		if stop_for_police and flat <= stop_m + 10.0 and (type(speed) == "number" and speed > 6.0) and u.polls % 2 == 0 then
 			if valid(u.crew[1]) then
@@ -503,9 +507,12 @@ local function unit_poll(u: Unit, ped: string)
 			end
 		end
 		local police_stop = stop_for_police and (
-			(flat <= stop_m and (stopped or slow_now))
-			or (flat <= 35.0 and (type(speed) ~= "number" or speed <= 8.0))
-			or (stopped and flat <= stop_m + 10.0)
+			(wp_close_stop and flat <= stop_m and (stopped or flat <= 8.0))
+			or (not wp_close_stop and (
+				(flat <= stop_m and (stopped or slow_now))
+				or (flat <= 35.0 and (type(speed) ~= "number" or speed <= 8.0))
+				or (stopped and flat <= stop_m + 10.0)
+			))
 		)
 		local other_stop = not stop_for_police and flat <= stop_m and (stopped or flat <= 14.0)
 		if (police_stop or other_stop or (u.role == "tank" and flat <= 65.0)) and same_level then
@@ -537,8 +544,14 @@ local function unit_poll(u: Unit, ped: string)
 			if u.distraction == true and OPT.assault ~= false and u.polls > 12
 				and flat <= 120.0 and type(speed) == "number" and speed <= 1.0
 				and u.role ~= "tank" and u.role ~= "air" then
+				-- Regular doors (door registry props): ask the shared door pool
+				-- about the doors right around the stopped car and give it a few
+				-- seconds to unlock and swing open before getting out on foot.
+				-- A door the pool does not recognise (e.g. a sliding track gate)
+				-- is simply left to the crew's own navigation once on foot.
+				Doors.request(cx, cy, cz, 18.0)
 				u.slow_n = (u.slow_n or 0) + 1
-				if u.slow_n >= 4 and same_level then
+				if u.slow_n >= 14 and same_level then
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
@@ -552,8 +565,18 @@ local function unit_poll(u: Unit, ped: string)
 			local short_m = if u.distraction == true then STUCK_WALK_M else 110.0
 			if same_level and flat <= short_m and stopped and u.go_x ~= nil and u.go_y ~= nil
 				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
-				M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
-				return
+				-- Assault waypoint: the car reached the road node nearest the
+				-- marker and the marker is still a short walk/drive away. Try
+				-- the short final straight leg to it once before getting out.
+				if u.distraction == true and OPT.assault ~= false and flat > 25.0
+					and u.node_done ~= true then
+					u.node_done = true
+					M.drive_to(u, ax, ay, az)
+					u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+				else
+					M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
+					return
+				end
 			end
 			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
 				and dist(cx, cy, ax, ay) > 55.0 then
@@ -716,11 +739,11 @@ local officer_hits_at: { [string]: number } = {}
 local officer_hits: { [string]: number } = {}
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
-	Doors.tick()
 	U.app_tick()
 	U.contact_tick()
 	U.call_tick()
 	U.tow_contact_tick()
+	Doors.tick()
 	poll_left -= dt
 	if poll_left <= 0 then
 		poll_left = 0.5
@@ -822,19 +845,28 @@ vise.on_tick(function(dt: number)
 									local hits = officer_hits[hs] or 0
 									local heavy = not alive(o) or dmg >= 20.0 or hits >= 2
 									if heavy then
-										for _, v in active do
-											if v.svc.key == "police" and v.scene ~= nil then
-												v.scene.player_assault = true
-												v.scene.player_attacked_at = now
-											end
-										end
+										-- Only a real wanted level (stars from attacking the
+										-- officers) lets them turn on the player.
+										local wanted_ok = false
 										if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 											last_assault_at = now
 											local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 											local cur = if type(w) == "number" then w else 0
 											local lvl = math.max(cur, 2)
 											if lvl > cur then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl) end
+											wanted_ok = lvl >= 1
 											log(string.format("player attacked the responding officers: wanted level %d", lvl))
+										else
+											local _, w2 = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+											wanted_ok = type(w2) == "number" and w2 >= 1
+										end
+										if wanted_ok then
+											for _, v in active do
+												if v.svc.key == "police" and v.scene ~= nil then
+													v.scene.player_assault = true
+													v.scene.player_attacked_at = now
+												end
+											end
 										end
 									else
 										log(string.format("player grazed an officer (%.0f damage, hit %d): warning only", dmg, hits))

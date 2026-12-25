@@ -104,11 +104,22 @@ the area - and otherwise with anyone who is armed or has a weapon in hand, in a
 gang/security relationship group, hostile to you or to the police (Shrike's
 officers run in the game's COP relationship group), or already shooting or
 fighting; they then escalate through the normal backup / SWAT / NOOSE chain.
-With the setting off, only the armed/gang/hostile checks flag targets. A shared
-door pool (two object checks per script tick at most) walks the object list
-around the waypoint or the building a crew is searching, unlocks and opens
-closed doors, and keeps the result in one map shared by every unit, so on-foot
-crews are not stopped by a shut gate or a locked door. Status rows mark waypoint units with `WP` and show where a unit is going
+With the setting off, only the armed/gang/hostile checks flag targets. When the waypoint is off
+the road network (a yard, a gate, a courtyard), the car drives straight at the
+opening once it is close instead of following the map route to a node on the
+other side of a wall; a non-police ped seen aiming a weapon at the waypoint
+counts as a target too. Targets inside a building are reached with the game's
+own navigation (TASK_GO_TO_COORD_ANY_MEANS to the target's 3D position - the
+engine handles doors, gates and stairs), and the fight task takes over once the
+officer is close; if an officer still cannot get into a fight, it falls back to
+the search pass (interior spots, doorways). Regular doors are still handled by
+a shared door pool (a couple of object checks per script tick, unlocks and opens
+closed doors); doors it does not recognise (e.g. sliding track gates) are left
+to the engine's navigation. In assault mode the waypoint call also puts a shared alert (a disturbance
+in progress at the waypoint) into the alert queue every police unit reads, so
+anyone near the waypoint is put into the shared hot list at once - not only
+after a fight starts; the alert stays fresh while the assault crew is there and
+expires 30 s after it is gone. Status rows mark waypoint units with `WP` and show where a unit is going
 (`to WP` / `to you`), and the dispatch card says why a press was refused (for
 example how many seconds remain on the 60-second rule). A waypoint unit's car
 drives to the nearest road to the waypoint (up to 280 m away) and the crew

@@ -19,10 +19,11 @@ local valid = C.valid
 -- Entity list types to look through for objects (the list type that returns
 -- items through MISC::_GET_OBJECT_FROM_INDEXED_ITEM is found on first use).
 local OBJECT_KINDS = { 3, 4 }
-local CHECK_PER_TICK = 2 -- objects looked at per script tick at most
+local CHECK_PER_TICK = 8 -- objects looked at per script tick at most
 local QUEUE_MAX = 8
-local RESCAN_S = 5.0
+local RESCAN_S = 30.0
 local CACHE_MAX = 512
+local NEAR_JOB_M = 12.0 -- a request this close to one already queued/running is the same job
 
 type DoorState = { id: string?, closed: boolean?, opened: boolean?, at: number }
 local map: { [string]: DoorState } = {}
@@ -31,6 +32,7 @@ local queue: { { x: number, y: number, z: number, r: number } } = {}
 local job_at: { [string]: number } = {}
 local active: any = nil -- current area scan: { x, y, z, items, i, seen, doors, closed, opened_n }
 local kind_logged = false
+local area_log_at = -99.0
 
 local function itemset_objects(kind: number, x: number, y: number, z: number, r: number): { string }
 	local out: { string } = {}
@@ -54,11 +56,16 @@ local function itemset_objects(kind: number, x: number, y: number, z: number, r:
 end
 
 -- Ask for the doors around a point (shared by every AI; the same cell is
--- re-queued only once every RESCAN_S and the queue holds a few areas).
+-- re-queued only once every RESCAN_S, a request next to one already queued
+-- or running is skipped, and the queue holds a few areas).
 function D.request(x: number, y: number, z: number, r: number)
 	local key = string.format("%d:%d:%d", math.floor(x / 10.0), math.floor(y / 10.0), math.floor(z / 4.0))
 	local last = job_at[key]
 	if last ~= nil and C.time.now - last < RESCAN_S then return end
+	if active ~= nil and math.abs(active.x - x) <= NEAR_JOB_M and math.abs(active.y - y) <= NEAR_JOB_M then return end
+	for _, q in queue do
+		if math.abs(q.x - x) <= NEAR_JOB_M and math.abs(q.y - y) <= NEAR_JOB_M then return end
+	end
 	if #queue >= QUEUE_MAX then return end
 	job_at[key] = C.time.now
 	table.insert(queue, { x = x, y = y, z = z, r = r })
@@ -73,24 +80,37 @@ function D.tick()
 	end
 	if active == nil then
 		if #queue == 0 then return end
-		-- Start the next queued area: one entity query, then the per-object door
+		-- Start the most specific queued area first (a small door spot before a
+		-- wide waypoint sweep): one entity query, then the per-object door
 		-- checks are spread over the next ticks.
-		local q = table.remove(queue, 1)
+		local bi = 1
+		for i = 2, #queue do
+			if queue[i].r < queue[bi].r then bi = i end
+		end
+		local q = table.remove(queue, bi)
 		local items: { string }? = nil
+		local kind_used = 0
 		for _, k in OBJECT_KINDS do
 			local list = itemset_objects(k, q.x, q.y, q.z, q.r)
 			if not kind_logged then
-				log(string.format("doors: area scan kind %d -> %d object(s)", k, #list))
+				log(string.format("doors: area scan kind %d -> %d object(s) within %.0f m", k, #list, q.r))
 			end
-			if #list > 0 then items = list; break end
+			if #list > 0 then items = list; kind_used = k; break end
 		end
 		kind_logged = true
 		if items == nil then return end
-		active = { x = q.x, y = q.y, z = q.z, items = items, i = 1, seen = 0, doors = 0, closed = 0, opened_n = 0 }
+		if now - area_log_at >= 5.0 then
+			area_log_at = now
+			log(string.format("doors: scanning %d object(s) near (%.0f, %.0f) within %.0f m (kind %d)",
+				#items, q.x, q.y, q.r, kind_used))
+		end
+		active = { x = q.x, y = q.y, z = q.z, r = q.r, items = items, i = 1, seen = 0, doors = 0, closed = 0, opened_n = 0 }
 		return
 	end
 	local a = active
-	local budget = CHECK_PER_TICK
+	-- A small area (the car blocked at a gate) finishes quickly; wide sweeps
+	-- stay gentle on the frame.
+	local budget = if a.r ~= nil and a.r <= 25.0 then 24 else CHECK_PER_TICK
 	while budget > 0 and a.i <= #a.items do
 		local h = a.items[a.i]
 		a.i += 1
@@ -124,6 +144,9 @@ function D.tick()
 						call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", id, 1.0, false, 2)
 						st.opened = true
 						a.opened_n += 1
+						if a.opened_n == 1 or a.opened_n % 5 == 0 then
+							log(string.format("doors: unlocking and opening a closed door near (%.0f, %.0f)", a.x, a.y))
+						end
 					end
 				end
 			end)
