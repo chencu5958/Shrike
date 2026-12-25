@@ -55,10 +55,10 @@ operator's voice and phone sounds in `packages/shrike/assets/`.
 ## Install
 
 You need GTA VI **1.0.2.1** on PC and
-[VISE](https://github.com/letilav0/VISE) **v0.9.0** or newer (developed and
-tested against **v0.9.10**). The 911 call screen draws through VISE's bundled
-`ui_kit_draw` library (present since v0.4.0); the phone Contacts integration
-needs v0.9.0.
+[VISE](https://github.com/letilav0/VISE) **v0.9.1** or newer (developed and
+tested against **v0.9.10**). The one-folder package layout (`packages/`) needs
+VISE v0.9.1; the 911 call screen draws through VISE's bundled `ui_kit_draw`
+library (present since v0.4.0); the phone Contacts integration needs v0.9.0.
 
 1. Install VISE into your game folder by following its README.
 2. Download the latest `Shrike-*.zip` from this repository's releases and
@@ -66,8 +66,8 @@ needs v0.9.0.
    `scripts/`), so that `packages/shrike/vise.mod.json` sits inside the
    package root.
 3. Start the game. VISE discovers packages at startup; if upgrading from an
-   older flat install, delete the old `scripts/shrike.luau` and
-   `scripts/shrike` folder first.
+   older flat install, see [UPGRADING.md](UPGRADING.md) and delete the old
+   `scripts/shrike.luau` and `scripts/shrike` folder first.
 
 To take it out again, delete the `packages/shrike` folder (or move it to
 `packages/.disabled/shrike`).
