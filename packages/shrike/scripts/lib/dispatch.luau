@@ -209,6 +209,12 @@ local function send(svc: Service, target: any?, opts: any): (boolean, string?, n
 	local foot = opts ~= nil and opts.foot == true
 	-- Coast Guard boat unit: used when the waypoint is across or on water.
 	local boat = opts ~= nil and opts.boat == true
+	-- Coast Guard is a BETA feature (unstable): when its switch is off the boat
+	-- is never sent.
+	if boat and OPT.coast_guard ~= true then
+		log(string.format("%s: Coast Guard is off in BETA settings, not sent", svc.key))
+		return false, "no_coast", nil, nil
+	end
 	-- A target fixes the scene's anchor there (waypoint distraction or a remote
 	-- auto-support scene); a normal call keeps following the player.
 	local site: any = nil
@@ -266,7 +272,8 @@ local function send(svc: Service, target: any?, opts: any): (boolean, string?, n
 	-- answers instead of a patrol car that would drive into the sea. Only when
 	-- the caller is really at the water surface (within 4 m of it), so a call
 	-- from a bridge or a pier deck still gets a normal patrol car.
-	if not boat and not foot and site == nil and svc.key == "police" and px ~= nil and py ~= nil and pz ~= nil then
+	if not boat and not foot and site == nil and svc.key == "police" and OPT.coast_guard == true
+		and px ~= nil and py ~= nil and pz ~= nil then
 		local gz = ground_z(px, py)
 		local wh = water_z(px, py, gz or pz)
 		if wh ~= nil and math.abs(pz - wh) <= 4.0 then
@@ -406,6 +413,10 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 	if site ~= nil and distraction == true and waypoint_survey ~= nil then
 		local s = waypoint_survey(site.x, site.y, site.z)
 		if s.water == true then
+			if OPT.coast_guard ~= true then
+				log(string.format("%s: the waypoint is on water and Coast Guard is off in BETA settings, not sent", role))
+				return
+			end
 			if role == "swat" or role == "noose" or role == "backup" then
 				boat = true
 			else
@@ -671,6 +682,10 @@ local function send_distraction(): (boolean, string?, number?)
 	-- Water (an island, a far bank, or the waypoint itself on the water): the
 	-- Coast Guard boat goes in instead of a patrol car or officers on foot.
 	local boat = s.water == true
+	if boat and OPT.coast_guard ~= true then
+		log("distraction cancelled: the waypoint is on water and Coast Guard is off in BETA settings")
+		return false, "no_coast"
+	end
 	local foot = not boat and not s.reachable
 	local nearest = if s.road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", s.road_d)
 	local ok, why, wait, u = send(SERVICES[1], { x = wx, y = wy, z = s.z }, { distraction = true, foot = foot, boat = boat })

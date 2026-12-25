@@ -41,9 +41,19 @@ local SETTINGS = {
 	-- the area (wider scan, guns in hand) instead of only searching. false:
 	-- they search and only fight when they run into armed/hostile people.
 	distraction_assault = true,
+
+	-- BETA (unstable features page): Coast Guard boats for water calls and
+	-- water waypoints. false: never send the boat (land police only).
+	coast_guard = true,
 }
 
-local VERSION = "2.0.0"
+-- The package manifest is the source of truth for the version
+-- (vise.mod.version); the literal is the fallback for flat/test runs and
+-- mirrors vise.mod.json.
+local VERSION = "2.1.0"
+if type(vise.mod) == "table" and type(vise.mod.version) == "string" and vise.mod.version ~= "" then
+	VERSION = vise.mod.version
+end
 local DIR = "@/assets/"
 
 local function log(m: string)
@@ -71,6 +81,7 @@ local OPT = {
 	tank = flag("tank_support", false),
 	k9 = flag("k9_support", true),
 	assault = flag("distraction_assault", true),
+	coast_guard = flag("coast_guard", true),
 }
 
 local DEFAULT_OPT = table.clone(OPT)

@@ -801,6 +801,12 @@ local function unit_poll(u: Unit, ped: string)
 					u.go_x, u.go_y = nil, nil
 					u.stuck_n, u.slow_n, u.node_done, u.repos_tried = 0, 0, nil, nil
 					u.prog_at, u.aim_x, u.aim_y = nil, nil, nil
+					-- The new scene is not a chase: a leftover pursuit or its
+					-- 30 s hold would exempt this crew from the far/left check
+					-- right after arriving.
+					u.pursuit, u.pursuit_hold = nil, nil
+					-- Fresh drive leg: relay/log state from the old one does not carry.
+					u.blind_n, u.straight_logged, u.blind_cap_logged = 0, nil, nil
 					u.scene = nil
 					u.doing = "helping at another scene"
 					if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end

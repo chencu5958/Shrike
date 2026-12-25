@@ -3,5 +3,13 @@
   "id": "shrike",
   "name": "Shrike",
   "version": "2.1.0",
-  "entry": "scripts/main.luau"
+  "entry": "scripts/main.luau",
+  "meta": {
+    "author": "chencu5958",
+    "license": "GPL-3.0",
+    "source": "https://github.com/chencu5958/Shrike",
+    "upstream": "https://github.com/keiranross/HelpMe",
+    "tagline": "Emergency response overhaul for GTA VI on VISE",
+    "note": "Fork of Help Me! by keiranross (GPL-3.0). Independent branch."
+  }
 }

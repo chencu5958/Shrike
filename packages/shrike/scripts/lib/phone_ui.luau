@@ -1,6 +1,7 @@
 local U = {}
 -- Shrike phone UI: the 911 call state, input, 911/Tow contacts and the call screen drawn to the phone display.
 local C = require("@/core")
+local About = require("@/about")
 local D = require("@/data")
 local Dir = require("@/director")
 local M = require("@/dispatch")
@@ -107,8 +108,9 @@ local MENU = { "police", "fire", "ems", "hangup" }
 -- The self-drawn Shrike panel: live response status + live settings toggles.
 local settings_open = false
 local settings_sel = 1
-local panel_page = 1 -- 1 = status, 2 = settings
+local panel_page = 1 -- 1 = status, 2 = settings, 3 = beta
 local unit_page = 1
+local beta_sel = 1
 local scene_sel = 1 -- which scene the status page shows (player's first)
 local sprite_warn_at: number? = nil -- last time the high sprite-count warning was logged
 local dispatch_prompt = false -- target picker open (only shown when a waypoint is set)
@@ -129,6 +131,12 @@ local SETTINGS_ROWS = {
 	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
+local SETTINGS_ABOUT = SETTINGS_RESET + 1
+-- BETA page: experimental / unstable features only, kept apart from the
+-- ordinary settings so they are easy to switch off when they misbehave.
+local BETA_ROWS = {
+	{ key = "coast_guard", label = "Coast Guard", detail = "Boats for water calls and water waypoints" },
+}
 -- Long "doing" strings shortened for the unit list (each letter is one sprite,
 -- and the kit drops anything past 360 a frame).
 local SHORT_DOING: { [string]: string } = {
@@ -410,17 +418,21 @@ local function call_tick()
 						dispatch_to_player()
 					end
 				end
-			else
-				if pressed("LEFT", "DPAD_LEFT") or pressed("RIGHT", "DPAD_RIGHT") then
+			elseif panel_page == 2 then
+				if pressed("LEFT", "DPAD_LEFT") then
 					panel_page = 1
+				elseif pressed("RIGHT", "DPAD_RIGHT") then
+					panel_page = 3
 				elseif pressed("UP", "DPAD_UP") then
-					settings_sel = if settings_sel <= 1 then SETTINGS_RESET else settings_sel - 1
+					settings_sel = if settings_sel <= 1 then SETTINGS_ABOUT else settings_sel - 1
 				elseif pressed("DOWN", "DPAD_DOWN") then
-					settings_sel = if settings_sel >= SETTINGS_RESET then 1 else settings_sel + 1
+					settings_sel = if settings_sel >= SETTINGS_ABOUT then 1 else settings_sel + 1
 				elseif select_pressed() then
 					if settings_sel == SETTINGS_RESET then
 						C.reset_settings()
 						log("settings reset to defaults")
+					elseif settings_sel == SETTINGS_ABOUT then
+						panel_page = 4
 					else
 						local row = SETTINGS_ROWS[settings_sel]
 						if row ~= nil then
@@ -429,6 +441,30 @@ local function call_tick()
 							log(string.format("setting %s = %s (saved)", row.key, tostring((OPT :: any)[row.key])))
 						end
 					end
+				end
+			elseif panel_page == 3 then
+				-- BETA page: unstable features only.
+				if pressed("LEFT", "DPAD_LEFT") then
+					panel_page = 2
+				elseif pressed("RIGHT", "DPAD_RIGHT") then
+					panel_page = 1
+				elseif pressed("UP", "DPAD_UP") then
+					beta_sel = if beta_sel <= 1 then #BETA_ROWS else beta_sel - 1
+				elseif pressed("DOWN", "DPAD_DOWN") then
+					beta_sel = if beta_sel >= #BETA_ROWS then 1 else beta_sel + 1
+				elseif select_pressed() then
+					local row = BETA_ROWS[beta_sel]
+					if row ~= nil then
+						(OPT :: any)[row.key] = not (OPT :: any)[row.key]
+						C.save_setting(row.key, (OPT :: any)[row.key])
+						log(string.format("setting %s = %s (saved)", row.key, tostring((OPT :: any)[row.key])))
+					end
+				end
+			else
+				-- ABOUT page (opened from SETTINGS): BACK or LEFT/RIGHT returns
+				-- to SETTINGS instead of closing the panel.
+				if back_pressed() or pressed("LEFT", "DPAD_LEFT") or pressed("RIGHT", "DPAD_RIGHT") then
+					panel_page = 2
 				end
 			end
 			if back_pressed() then
@@ -840,16 +876,48 @@ local function draw_settings_screen(w: number, h: number)
 		end
 		return
 	end
-	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	Draw.rect(w * 0.12, 138, w * 0.36, 44, if panel_page == 1 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
-	Draw.rect(w * 0.52, 138, w * 0.36, 44, if panel_page == 2 then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
-	if panel_page == 1 then
-		Draw.rect(w * 0.12, 178, w * 0.36, 4, rgb(0.55, 0.80, 1.0, 1))
-	else
-		Draw.rect(w * 0.52, 178, w * 0.36, 4, rgb(0.55, 0.80, 1.0, 1))
+	if panel_page == 4 then
+		-- ABOUT page (opened from SETTINGS): package meta, no tabs so the top
+		-- stays at three tabs.
+		Draw.text("ABOUT SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+		Draw.text(About.tagline, w * 0.5, 150, { size = 21, color = rgb(0.80, 0.86, 0.94, 0.95), align = "center", wrap = w * 0.82 })
+		Draw.rect(w * 0.06, 230, w * 0.88, 336, rgb(1, 1, 1, 0.07))
+		-- Links are stored as full URLs in the manifest; the card shows them
+		-- without the scheme so they fit the row width.
+		local function link(s: string): string
+			return (s:gsub("^https?://", ""))
+		end
+		local rows = {
+			{ "VERSION", "v" .. VERSION },
+			{ "AUTHOR", About.author },
+			{ "LICENSE", About.license },
+			{ "SOURCE", link(About.source or "") },
+			{ "UPSTREAM", link(About.upstream or "") },
+		}
+		local y = 252
+		for _, row in rows do
+			Draw.text(row[1], w * 0.10, y, { size = 17, color = rgb(0.62, 0.72, 0.86, 1) })
+			Draw.text(row[2], w * 0.10, y + 22, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
+			y += 62
+		end
+		Draw.rect(w * 0.06, 584, w * 0.88, 130, rgb(1, 1, 1, 0.05))
+		Draw.text(About.note, w * 0.10, 604, { size = 19, color = rgb(0.82, 0.86, 0.93, 0.95), wrap = w * 0.80 })
+		Draw.text("BACK to return", w * 0.5, 880, { size = 18, color = rgb(1, 1, 1, 0.42), align = "center" })
+		Draw.text("v" .. VERSION, w * 0.5, 1024, { size = 18, color = rgb(1, 1, 1, 0.38), align = "center" })
+		return
 	end
-	Draw.text("STATUS", w * 0.30, 149, { size = 22, face = "bold", color = if panel_page == 1 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
-	Draw.text("SETTINGS", w * 0.70, 149, { size = 22, face = "bold", color = if panel_page == 2 then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
+	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
+	-- Three tabs: STATUS | SETTINGS | BETA (unstable features).
+	for i, name in { "STATUS", "SETTINGS", "BETA" } do
+		local x = w * (0.06 + (i - 1) * 0.30)
+		local on = panel_page == i
+		Draw.rect(x, 138, w * 0.28, 44, if on then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+		if on then
+			Draw.rect(x, 178, w * 0.28, 4, rgb(0.55, 0.80, 1.0, 1))
+		end
+		Draw.text(name, x + w * 0.14, 149, { size = 22, face = "bold",
+			color = if on then rgb(0.82, 0.93, 1, 1) else rgb(1, 1, 1, 0.58), align = "center" })
+	end
 	if panel_page == 1 then
 		local scenes, units_total = status_rows()
 		local n = #scenes
@@ -926,7 +994,7 @@ local function draw_settings_screen(w: number, h: number)
 			Draw.text(dispatch_note :: string, w * 0.5, 910,
 				{ size = 20, color = col, align = "center", max_width = w * 0.84 })
 		end
-	else
+	elseif panel_page == 2 then
 		local ROW_H, ROW_PITCH, TOP = 52, 56, 200
 		local y = TOP
 		for i, row in SETTINGS_ROWS do
@@ -945,17 +1013,52 @@ local function draw_settings_screen(w: number, h: number)
 		end
 		local detail = "Reset all settings"
 		local sel_row = SETTINGS_ROWS[settings_sel]
-		if sel_row ~= nil then detail = sel_row.detail end
+		if sel_row ~= nil then detail = sel_row.detail
+		elseif settings_sel == SETTINGS_ABOUT then detail = "About Shrike - version, author, license, source" end
 		Draw.text(detail, w * 0.5, 834,
 			{ size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center", max_width = w * 0.84 })
-		local sel = settings_sel == SETTINGS_RESET
-		Draw.rect(w * 0.07, 866, w * 0.86, 52, if sel then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
-		if sel then
+		local sel_reset = settings_sel == SETTINGS_RESET
+		local sel_about = settings_sel == SETTINGS_ABOUT
+		Draw.rect(w * 0.07, 866, w * 0.41, 52, if sel_reset then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
+		if sel_reset then
 			Draw.rect(w * 0.07, 866, 5, 52, rgb(1.0, 0.62, 0.60, 1))
 		end
-		Draw.text("Reset all settings", w * 0.5, 879, { size = 22, face = "bold",
-			color = if sel then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
+		Draw.text("Reset all settings", w * 0.275, 879, { size = 20, face = "bold",
+			color = if sel_reset then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
+		Draw.rect(w * 0.52, 866, w * 0.41, 52, if sel_about then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+		if sel_about then
+			Draw.rect(w * 0.52, 866, 5, 52, rgb(0.55, 0.80, 1.0, 1))
+		end
+		Draw.text("About Shrike", w * 0.725, 879, { size = 21, face = "bold",
+			color = if sel_about then rgb(1, 1, 1, 1) else rgb(0.86, 0.92, 0.98, 0.92), align = "center" })
+	else
+		-- BETA page: unstable features only.
+		local ROW_H, ROW_PITCH, TOP = 52, 56, 232
+		Draw.text("EXPERIMENTAL - MAY BE UNSTABLE", w * 0.5, 200,
+			{ size = 18, color = rgb(0.98, 0.78, 0.35, 0.95), align = "center" })
+		local y = TOP
+		for i, row in BETA_ROWS do
+			local sel = i == beta_sel
+			local on = (OPT :: any)[row.key] == true
+			Draw.rect(w * 0.07, y, w * 0.86, ROW_H, if sel then rgb(0.32, 0.50, 0.72, 0.50) else rgb(1, 1, 1, 0.055))
+			if sel then
+				Draw.rect(w * 0.07, y, 5, ROW_H, rgb(0.55, 0.80, 1.0, 1))
+			end
+			Draw.text(row.label, w * 0.11, y + 13, { size = 21, face = if sel then "bold" else nil,
+				color = if sel then rgb(1, 1, 1, 1) else rgb(0.90, 0.93, 0.97, 0.88) })
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 13,
+				{ size = 20, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
+					else (if sel then rgb(1.0, 0.58, 0.56, 1) else rgb(0.92, 0.48, 0.48, 0.95)), align = "right" })
+			y += ROW_PITCH
+		end
+		local sel_row = BETA_ROWS[beta_sel]
+		Draw.text(if sel_row ~= nil then sel_row.detail else "", w * 0.5, 834,
+			{ size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center", max_width = w * 0.84 })
+		Draw.text("Changes save at once", w * 0.5, 880,
+			{ size = 18, color = rgb(1, 1, 1, 0.42), align = "center" })
 	end
+	-- Version line in the free strip at the bottom of the panel.
+	Draw.text("v" .. VERSION, w * 0.5, 1024, { size = 18, color = rgb(1, 1, 1, 0.38), align = "center" })
 end
 
 local function call_draw(dt: number)
