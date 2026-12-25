@@ -18,11 +18,14 @@
 
 > **Fork note:** Shrike is a fork of
 > [Help Me! by keiranross](https://github.com/keiranross/HelpMe) (GPL-3.0),
-> heavily reworked for faster dispatch, area-based spawn distance, weighted
-> police escalation (backup, SWAT, NOOSE, tank and helicopter), active
-> searching (including enterable buildings and a handover when the lead unit
-> is wiped out), automatic ambulance/fire support and a self-drawn phone UI.
-> It is an independent branch and does not track the upstream project.
+> heavily reworked for faster dispatch, area-based spawn distance, per-scene
+> incidents with a response director (patrol cars, backup, SWAT, NOOSE,
+> helicopter and tank sized to the fight), waypoint dispatch and assault,
+> active searching (including enterable buildings and a handover when the lead
+> unit is wiped out), suspect pursuit on foot, in cars, by air and on water,
+> automatic ambulance/fire support, Coast Guard boats (BETA) and a self-drawn
+> phone UI. It is an independent branch and does not track the upstream
+> project.
 
 A **911** app sits on your phone's home screen. Open it and an operator
 answers: pick **Police**, **Fire** or **Ambulance** on the call screen.
@@ -31,11 +34,18 @@ A unit drives to you with its lights and siren on, its crew gets out, and they
 deal with whatever is going on around you. When there's nothing left to do,
 they leave.
 
-A **Shrike** app on the same phone opens the response panel: a **Status** page
-(active units, heat, threats, a paged list of every unit out, and a dispatch
-card) and a **Settings** page (the toggles below, saved with `vise.storage`,
-plus **Reset to defaults**). Use Left/Right (D-pad) to switch pages, Up/Down to
-change pages or select a row, Enter/A to toggle or dispatch, R/B to close.
+A **Shrike** app on the same phone opens the response panel with three tabs:
+**Status**, **Settings** and **Beta**. Status shows one scene at a time (its
+label `YOU` or `WP <distance>`, the director's response tier as five blocks,
+the shooter count, a paged list of that scene's units and the dispatch card).
+Settings holds the toggles below (saved with `vise.storage`), **Reset all
+settings** and **About Shrike**. Beta holds experimental features that can
+misbehave (currently Coast Guard). The version is shown at the bottom of the
+panel.
+
+Controls: Left/Right (D-pad) switches scenes on Status and tabs on the other
+pages; Up/Down pages the unit list or moves the selection; Enter/A dispatches,
+toggles or opens About; R/B closes the panel (or returns from About).
 
 Both the panel and the 911 call screen use `packages/shrike/assets/bg-shrike.jpg`
 (or `bg-shrike.png`) as their background. Replace that file to change it: either
@@ -67,29 +77,44 @@ library (present since v0.4.0); the phone Contacts integration needs v0.9.0.
    package root.
 3. Start the game. VISE discovers packages at startup.
 
+### Upgrading from 2.0.0
+
+2.1.0 keeps the same one-folder package layout and the same requirements
+(VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1), so it is an in-place swap:
+
+1. Close the game.
+2. Replace `packages/shrike/` with the `shrike` folder from
+   `Shrike-2.1.0.zip` (delete the old folder first, or unzip over it).
+3. Start the game. `vise.log` should show `shrike: loaded, version 2.1.0` and
+   the panel footer should read `v2.1.0`.
+
+Saved settings carry over. One setting is added: `coast_guard` (default on,
+shown on the **Beta** tab of the Shrike app). No setting was renamed or
+removed; **Reset all settings** also resets the BETA options.
+
 ### Upgrading from 1.0.0
 
-1.0.0 was two loose items in `scripts/` and needs VISE 0.9.0; 2.0.0 is a
-package under `packages/` and needs VISE 0.9.1+. Leaving the old files in
+1.0.0 was two loose items in `scripts/` and needs VISE 0.9.0; 2.0.0 and later
+are packages under `packages/` and need VISE 0.9.1+. Leaving the old files in
 place loads a second copy of the mod.
 
 1. Update VISE to v0.9.1 or newer, then close the game.
 2. Delete `scripts/shrike.luau` and `scripts/shrike/` from the VISE install.
-3. Unzip `Shrike-2.0.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
+3. Unzip `Shrike-2.1.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
    exists, and start the game.
 4. Re-apply your settings: edits in the old `SETTINGS` block at the top of
    `scripts/shrike.luau` are not migrated. Use the **Settings** page in the new
    **Shrike** phone app, or edit `SETTINGS` in
    `packages/shrike/scripts/lib/core.luau`.
 
-Settings that are new or changed in 2.0.0: `tank_support` is off by default,
-`k9_support` and `distraction_assault` are on by default, `native_dispatch` is
-removed, and `auto_ambulance`, `auto_fire_department` and `wanted_punishment`
-are added (all on by default).
+Settings that are new or changed since 1.0.0: `tank_support` is off by default,
+`k9_support`, `distraction_assault` and `coast_guard` are on by default,
+`native_dispatch` is removed, and `auto_ambulance`, `auto_fire_department` and
+`wanted_punishment` are added (all on by default).
 
 ### Upgrading from Help Me!
 
-Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.0.0, so
+Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.1.0, so
 Help Me! and Shrike do not load together.
 
 Full steps, path map, settings table, rollback and troubleshooting:
@@ -157,35 +182,78 @@ foot once it has been stuck for a while (6 s without moving 3 m). A waypoint
 with no road within reach (farther than
 160 m from a road node, or farther than a unit can spawn from) still gets
 officers: they are spawned on foot at the waypoint itself, with no patrol car,
-and search and fight there like any other waypoint unit. The panel marks such a
-waypoint `(no road - on foot)` and the dispatch note says `on foot`. Switching
+and search and fight there like any other waypoint unit. The target picker
+marks such a waypoint `no road, go on foot`, the dispatch card shows
+`(on foot)` and the dispatch note says `on foot`. Switching
 between a normal call and a waypoint distraction is allowed immediately;
 repeating the same kind is still limited by the 60-second rule.
+
+## Scenes and the response director
+
+Every call is a **scene** (an incident): a 911 call to you, or a waypoint
+distraction at a fixed map point. Scenes in different areas run side by side:
+each has its own lead unit, escalation pool, threat and alert lists and its own
+director, so a fight at a waypoint does not pull the officers dealing with you
+off you (or the other way round). The Status page shows one scene at a time
+(`1/2 YOU`, `2/2 WP 240 m NE`); Left/Right switches. When a scene is cleared,
+its police crew drives over to help another scene that still has a live fight
+instead of leaving at once.
+
+A **response director** replaces the old fixed heat thresholds. On every poll
+the scene's lead reads how heavy the fight is - live shooters, their weapons,
+officers hurt or down, medics or firefighters hurt or down, and the old heat
+value - into a smoothed pressure, and decides what the scene actually gets:
+
+- patrol cars: at least 2, one per 2 shooters, up to 8; replacements arrive
+  20 s apart;
+- heavy vans (SWAT/NOOSE): only with 3+ shooters or SWAT pressure, one per 6
+  shooters, at most 6 at once and 16 for the whole scene; NOOSE instead of SWAT
+  for a big group (8+ shooters), NOOSE pressure or a rifle-heavy group;
+- helicopters: one per 10 shooters, at most 3, only after a heavy wave;
+- the tank (if enabled): only at the highest pressure after a heavy wave;
+- ground vehicles on one scene are capped at 12.
+
+If the officers on scene are wiped out while the fight is still on, the
+director holds the next wave for 18 s so it goes in together instead of
+trickling in. If the shooters are gone but suspects are fleeing, it keeps the
+chase alive: one helicopter to track them from the air when none is up, or one
+patrol car when fewer than two ground units remain. The Status page shows the
+director's tier as five blocks: `QUIET`, `PATROL`, `BACKUP`, `SWAT`, `NOOSE`,
+`ALL IN`.
 
 ## Who comes
 
 - **Police**: the police of the area you're in, in their own cars and
   uniforms: Vice City, Vice Beach, Key Lento, Ambrosia, the sheriffs and so on.
   They go after anyone attacking or shooting at you or at them, and the
-  attackers turn on the officers. They never come after you. With no one to
-  fight they fan out and search the area around you, sending some officers into
-  enterable buildings nearby; after a fight they search around where the
-  attackers were last seen, and only leave when a minute of searching turns up
-  nothing. When there is a fight, spare officers still search buildings around
-  you while the rest keep the attackers pinned. Dispatch weighs the fight as it
-  goes (called heat): heavier weapons carried by the attackers, more of them,
-  officers hurt or down, officers outnumbered, being pinned under fire and
-  civilians close by raise it; a quiet scene cools it. The higher it climbs,
-  the more it sends, within a strict unit pool: at most two patrol cars and
-  one **SWAT/NOOSE** heavy van (a replacement patrol car only when one is
-  lost), plus one armed **helicopter**. At the top the optional **tank**
-  (Settings: Tank support, off by default) may join. Patrol cars stop 45-60 m
-  out and the crew walks in; rescue crews stage outside before moving in. Game-
-  spawned police stay entirely under the game's own AI. If the lead unit is
-  wiped out, the next police unit on scene takes over. When officers on a
-  police call are hurt or down, an ambulance is called automatically; when
-  officers, their cars or something nearby is on fire, the fire department
-  comes automatically (both can be switched off in Settings).
+  attackers turn on the officers. They never come after you unless you are
+  wanted and attacking them. With no one to fight they fan out and search the
+  area around you, sending some officers into enterable buildings nearby; after
+  a fight they search around where the attackers were last seen, and only leave
+  when a minute of searching turns up nothing. When there is a fight, spare
+  officers still search buildings around you while the rest keep the attackers
+  pinned. Escalation is run by the director above (patrol cars, SWAT/NOOSE
+  vans, armed helicopters and the optional tank), within a strict pool. Patrol
+  cars stop 45-60 m out and the crew walks in; rescue crews stage outside
+  before moving in. Game-spawned police stay entirely under the game's own AI.
+  If the lead unit is wiped out, the next police unit on scene takes over.
+  When officers on a police call are hurt or down, an ambulance is called
+  automatically; when officers, their cars or something nearby is on fire, the
+  fire department comes automatically (both can be switched off in Settings).
+- **Pursuit and wanted**: if a suspect runs, officers give chase only with line
+  of sight (or a fresh last-known spot) - on foot, back into their car and
+  driving after them, by helicopter from the air, or by Coast Guard boat on
+  water. When you have wanted stars and have attacked officers, they keep
+  chasing and fighting you while the stars remain (chase range widens to 70 m,
+  engage range to 75 m) and stand down once the wanted level clears. The
+  wanted guard that keeps the game's police from reacting without a star is
+  held only while a game police officer is actually fighting you; setting
+  wanted stars clears the ignore flag first, so the game's police respond
+  again. Hurt or dead medics and firefighters count as heavy pressure and
+  raise the wanted level just like attacking officers.
+- **K9**: SWAT/NOOSE units are joined by a scripted police dog (Settings: K9
+  unit). It is brought out on dry ground beside the handler, follows the
+  handler, and charges live threats near them; boats never carry a dog.
 - **Fire**: the area's firefighters in their fire engine. They walk up to each
   fire around you (burning cars and people too) and hose it down until it's
   out.
@@ -200,6 +268,29 @@ Fire and ambulance crews leave after a short while if there's nothing to deal
 with; police search for about a minute first. They also leave once it's quiet,
 if you go far away, or after four minutes.
 
+## Coast Guard (BETA)
+
+Coast Guard boats are the first BETA feature: they have their own switch,
+`coast_guard` (on by default, marked experimental), on the **Beta** tab of the
+Shrike panel. Turn it off if a boat misbehaves.
+
+- A 911 police call made while you are in or beside the water, and a waypoint
+  on water or on an island / far bank, sends a Coast Guard boat with two
+  officers instead of a patrol car.
+- The boat spawns at a random clear ring 25-260 m out (keeping 28 m clear of
+  other units), drives to the anchor, circles it to patrol while firing from
+  the boat at hostiles within 45 m, and puts the crew ashore on dry ground
+  only; the scene anchor moves to the landing point so the crew does not walk
+  back toward the water.
+- With the switch off, a 911 call from the water falls back to a normal patrol
+  car and a water waypoint is refused with a log line instead of dropping
+  officers into the sea.
+- No K9 on boats. The director never sends boats; they are only chosen for
+  water calls and water waypoints.
+- Boat driving uses `TASK::TASK_BOAT_MISSION` (mission type 4, GoTo) and falls
+  back to the VISE-tested `TASK::TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT` if the
+  boat has not moved after 3 s (the log line says which task is driving).
+
 ## Calling a tow truck
 
 Open **Contacts** and call **Tow Truck**. A tow truck comes for your car (the
@@ -212,10 +303,12 @@ won't take the car at all, it goes straight on behind the truck.
 
 ## Settings
 
-The defaults are at the top of `packages/shrike/scripts/lib/core.luau`. Change
-a value there and save the file: VISE reloads the package at once. The
-**Shrike** app's Settings page toggles the same options at runtime and saves
-them (`vise.storage`); a saved value wins over the file default until reset.
+The defaults are at the top of `packages/shrike/scripts/lib/core.luau` (the
+`SETTINGS` block). Change a value there and save the file: VISE reloads the
+package at once. The **Shrike** app's **Settings** page toggles the same
+options at runtime and saves them (`vise.storage`); a saved value wins over
+the file default until **Reset all settings** (which resets every option,
+including the BETA ones). Experimental options live on the **Beta** tab.
 
 - `medics_kneel`: medics kneel by the people they treat.
 - `firefighters_hose`: firefighters walk up to each fire and hose it down
@@ -237,20 +330,48 @@ them (`vise.storage`); a saved value wins over the file default until reset.
   call.
 - `wanted_punishment`: give the player wanted stars when they ram, punch or
   shoot officers called through 911 (1 star for a vehicle hit, 2 for an
-  attack). The game's own wanted escalation is never suppressed; nearby Lua
-  officers return fire only when the player is within 25 m with line of
-  sight, and stop once the player is beyond 40 m. This option only controls
-  the stars; the game handles the wanted response itself.
+  attack), or when they kill or badly hurt medics/firefighters on scene
+  (2-3 stars, counted as heavy pressure by the director). The game's own
+  wanted escalation is never suppressed; while the player is wanted and has
+  attacked officers, Lua officers keep chasing (chase range 70 m, engage range
+  75 m) and stand down once the wanted level clears. Setting wanted stars
+  clears the police-ignore flag first so the game's police respond too. This
+  option only controls the stars; the game handles the wanted response itself.
 - `tank_support`: allow the tank as an optional last resort at the highest
-  threat level. Off by default.
+  director pressure, after a heavy wave. Off by default.
+- `k9_support`: SWAT/NOOSE units are joined by a scripted K9 dog, brought out
+  on dry ground beside the handler; it follows the handler and charges live
+  threats near them. On by default.
 - `distraction_assault`: waypoint police get out with weapons drawn and sweep
   the area hot (60 m around the waypoint plus everyone near each officer)
   instead of only searching and reacting (`false`: weapons stay holstered
   until someone armed or hostile is found). On by default.
+- `coast_guard` (BETA): Coast Guard boats for water calls and water waypoints,
+  patrolling and landing on dry ground. On by default; shown on the **Beta**
+  tab.
 
 The Settings page in the Shrike app shows these as: Medic kneel, Fire hose,
 Water cannon, Tow contact, Fixed tow, Auto EMS, Auto fire, Wanted stars,
-Waypoint assault, K9 unit and Tank.
+Waypoint assault, K9 unit and Tank, plus **Reset all settings** and **About
+Shrike**. The Beta tab shows: Coast Guard.
+
+## Version, manifest and About
+
+The version comes from `packages/shrike/vise.mod.json` (`version`, currently
+`2.1.0`): `core.luau` reads `vise.mod.version` at runtime, and the panel
+footer, startup log and About page all follow it. The manifest also carries a
+custom `meta` block (`author`, `license`, `source`, `upstream`, `tagline`,
+`note`); VISE ignores unknown manifest fields, and Luau cannot read package
+files at runtime, so the same data is generated into
+`packages/shrike/scripts/lib/about.luau` by `tools/sync_about.py`:
+
+    python tools/sync_about.py          # regenerate about.luau from meta
+    python tools/sync_about.py --check  # exit 1 if about.luau is stale
+
+Edit `vise.mod.json` and re-run the tool; do not edit `about.luau` by hand.
+The About page (Settings -> **About Shrike**) shows version, author, license,
+source and upstream, plus a note on the fork. The links are display-only: the
+phone panel cannot open a browser.
 
 ## Notes and limits
 
@@ -270,6 +391,16 @@ Waypoint assault, K9 unit and Tank.
   they cannot be enrolled in the LAW AI without a C++ hook into the game's
   dispatch internals. The tank is off by default and controlled by the Tank
   support setting.
+- Scenes in different areas are separate incidents with their own lead, pool
+  and director; the director budgets at most 12 ground vehicles per scene (the
+  game refuses new cars near a full pool), and it never sends boats.
+- Coast Guard is BETA: boat driving relies on `TASK_BOAT_MISSION` (mission
+  type 4) with a fallback to `TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT`; on narrow
+  rivers, piers and under bridges it can still misbehave. Turn it off on the
+  Beta tab if it does.
+- A waypoint on water is only served by Coast Guard (when the BETA switch is
+  on); a roadless dry waypoint gets police on foot, while fire, EMS and tow
+  are not sent when no road is within reach.
 
 ## Voice lines
 
@@ -298,13 +429,17 @@ ring, pick-up and hang-up sounds are not speech and are left as they are.
 Lines start with `shrike: `: each call, the unit that was sent and where it
 came from, what kind of place you called from and how far out it started,
 when it arrived, what the crew did (threats, backup, SWAT, fires, patients,
-the tow), and when and why it left.
+the tow), and when and why it left. The director logs its decisions
+(`director: ...` - waves, regroup after a wipe, air/patrol sent after fleeing
+suspects), cross-scene redeploys are logged, Coast Guard logs boat spawns,
+patrols, landings and which driving task moved the boat, and setting changes
+are logged with their saved value.
 
 ## Credits
 
 Shrike is based on [Help Me!](https://github.com/keiranross/HelpMe) by
-keiranross (GPL-3.0), with dispatch, response, escalation and call-screen
-changes by the Shrike fork.
+keiranross (GPL-3.0), with dispatch, response, director, scene system,
+escalation and call-screen changes by the Shrike fork.
 
 The operator's voice is Microsoft Edge's *Ava* neural voice
 (`en-US-AvaMultilingualNeural`) through

@@ -1,5 +1,71 @@
 # Upgrading Shrike
 
+## 2.0.0 -> 2.1.0 (in-place update)
+
+2.1.0 keeps the same one-folder package layout, entry point and requirements
+as 2.0.0 (VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1). There are no file
+moves and no removed or renamed settings.
+
+### Steps
+
+1. Close the game.
+2. Replace `packages/shrike/` with the `shrike` folder from
+   `Shrike-2.1.0.zip`: delete the old `packages/shrike/` first, or unzip over
+   it. Do not leave files from both versions mixed in the folder.
+3. Start the game. VISE reloads the package; `vise.log` should contain
+   `shrike: loaded, version 2.1.0` and the Shrike panel footer should read
+   `v2.1.0` (the version now comes from `vise.mod.json`).
+4. Open the **Shrike** app: the panel now has three tabs (`STATUS`,
+   `SETTINGS`, `BETA`); Settings has `Reset all settings` and `About Shrike`
+   at the bottom; the new `coast_guard` switch is on the BETA tab.
+
+### What is new in the package
+
+| Path | Change |
+|---|---|
+| `scripts/lib/director.luau` | new: response director (waves, vehicle pool, air/tank timing, regroup after a wipe) |
+| `scripts/lib/about.luau` | new: generated About page data (do not edit by hand) |
+| `vise.mod.json` | new custom `meta` block (author, license, source, upstream, tagline, note); `version` is now `2.1.0` and is read at runtime |
+| `scripts/lib/core.luau` | new setting `coast_guard` (default on, BETA); version read from `vise.mod.version` |
+| `scripts/lib/phone_ui.luau` | three tabs, scene switcher, unit paging, About page, version line |
+| `tools/sync_about.py` | regenerates `about.luau` from `vise.mod.json` `meta` (`--check` verifies) |
+
+### Settings
+
+Saved settings from 2.0.0 are kept as they are (`vise.storage`). One option is
+added:
+
+| Key | 2.0.0 | 2.1.0 |
+|---|---|---|
+| `coast_guard` | no | yes (BETA tab, default on) |
+
+No setting was renamed or removed. **Reset all settings** now also resets
+`coast_guard`. `tank_support` is still off by default.
+
+### Behaviour changes to expect
+
+- Scenes in different areas are now separate incidents with their own lead,
+  escalation pool, director and panel page; the Status page shows one scene at
+  a time (`LEFT`/`RIGHT` switches scenes, `UP`/`DOWN` pages the unit list).
+- Escalation is driven by the director instead of fixed heat thresholds; the
+  panel shows its tier as five blocks (`PATROL` ... `ALL IN`) instead of a heat
+  number.
+- A crew whose scene is cleared can redeploy to help another scene that still
+  has a live fight.
+- Coast Guard boats are BETA: a 911 call from the water or a water waypoint
+  sends a boat; turn `coast_guard` off on the BETA tab to fall back to a
+  patrol car (water waypoints are then refused).
+- If you change the About page data, edit `vise.mod.json` `meta` and run
+  `python tools/sync_about.py`; do not edit `scripts/lib/about.luau` by hand.
+
+### Rollback to 2.0.0
+
+1. Close the game.
+2. Delete `packages/shrike/`.
+3. Extract `Shrike-2.0.0.zip` so `packages/shrike/vise.mod.json` exists again,
+   and start the game. Saved settings still apply; the `setting_coast_guard`
+   entry in VISE storage is simply ignored by 2.0.0.
+
 ## 1.0.0 -> 2.0.0 (flat scripts -> one-folder package)
 
 2.0.0 moves Shrike from two loose items in `scripts/` to a VISE one-folder
@@ -67,7 +133,7 @@ Settings are not imported from 1.0.0. If you edited `SETTINGS` in the old
 `scripts/shrike.luau`, re-apply your values in
 `packages/shrike/scripts/lib/core.luau` or toggle them on the Shrike app's
 **Settings** page (saved with `vise.storage`; a saved value wins over the file
-default until **Reset to defaults**).
+default until **Reset all settings**).
 
 | Key | 1.0.0 | 2.0.0 |
 |---|---|---|
@@ -103,8 +169,10 @@ The log prefix stays `shrike:` and the test export stays `vise.exports`
 |---|---|
 | Package not loaded | `vise.mod.json` is not at the package root (for example nested one folder too deep), or VISE is older than 0.9.1. Check `vise.log`. |
 | Two 911 tiles or duplicate units | Old `scripts/shrike.luau` and/or `scripts/shrike/` still present. Remove them and restart. |
-| File edit to `core.luau` has no effect | A value saved from the Shrike Settings page overrides the file default. Use **Reset to defaults** in the app, or delete the `setting_*` entries from VISE storage. |
+| File edit to `core.luau` has no effect | A value saved from the Shrike Settings page overrides the file default. Use **Reset all settings** in the app, or delete the `setting_*` entries from VISE storage. |
 | Call screen missing | The held phone entity was not found; calls still work by sound (existing limitation). |
+| Coast Guard boat does not move or misbehaves | BETA feature: switch `Coast Guard` off on the **BETA** tab. Check `vise.log` for `boat mission did not move the boat, driving it with the vehicle task instead` to see whether the fallback task took over. |
+| About page shows stale data | Edit `vise.mod.json` `meta`, run `python tools/sync_about.py`, then copy the updated `about.luau` into `packages/shrike/scripts/lib/`. |
 
 ### Uninstall
 
