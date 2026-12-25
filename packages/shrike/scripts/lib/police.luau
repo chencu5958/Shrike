@@ -2117,6 +2117,7 @@ end
 function P.lead_tick()
 	for _, inc in C.incidents do
 		local old: Unit? = nil
+		local lost: boolean = false
 		local lead = inc.lead
 		if lead ~= nil then
 			if lead.phase == "leave" then
@@ -2130,6 +2131,9 @@ function P.lead_tick()
 			else
 				-- A finished scene ended normally; only an unfinished one is a loss.
 				if lead.scene ~= nil and not lead.scene.ended then old = lead end
+				-- The lead never reached a scene (drive failed, models failed):
+				-- the other units of this scene are still on their way or there.
+				if lead.scene == nil then lost = true end
 				lead.lead = false
 				if lead.role == nil then lead.role = "spent" end
 				inc.lead = nil
@@ -2157,6 +2161,26 @@ function P.lead_tick()
 			if pick ~= nil and pick.scene ~= nil then
 				merge_scene(inc.orphan, pick.scene)
 				inc.orphan = nil
+				pick.lead = true
+				inc.lead = pick
+				log(string.format("police unit: %s takes over the response", pick.who or "backup"))
+			end
+		elseif inc.lead == nil and lost then
+			-- The called lead failed before reaching the scene: promote the
+			-- nearest live unit of this same scene (a backup or an earlier unit
+			-- that is still driving in), so the scene keeps a lead for heat,
+			-- escalation and support calls.
+			local pick, pick_score = nil, 99
+			for _, u in C.units_in(inc, "police") do
+				if u ~= lead and u.phase ~= "gone" and u.phase ~= "leave" and u.role ~= "tank" and u.role ~= "air"
+					and ((u.phase == "load" or u.phase == "car" or u.phase == "crew") or lead_alive(u)) then
+					local score = 3
+					if u.role == "backup" or u.role == "earlier" then score = 1
+					elseif u.role == "swat" or u.role == "noose" then score = 2 end
+					if score < pick_score then pick, pick_score = u, score end
+				end
+			end
+			if pick ~= nil then
 				pick.lead = true
 				inc.lead = pick
 				log(string.format("police unit: %s takes over the response", pick.who or "backup"))

@@ -552,7 +552,10 @@ local function unit_poll(u: Unit, ped: string)
 				-- is simply left to the crew's own navigation once on foot.
 				Doors.request(cx, cy, cz, 18.0)
 				u.slow_n = (u.slow_n or 0) + 1
-				if u.slow_n >= 14 and same_level then
+				-- At a fixed waypoint the crew walks in even from a different
+				-- level when the car is already this close (a ramp or overpass
+				-- beside the marker, or a marker height off the street).
+				if u.slow_n >= 14 and (same_level or (u.distraction == true and flat <= 60.0)) then
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
@@ -615,14 +618,19 @@ local function unit_poll(u: Unit, ped: string)
 					-- keeps the 7f8ec85 walk limit (160 m).
 					local bail_m = if u.distraction == true then STUCK_WALK_M else 160.0
 					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
-						if same_level and flat <= bail_m then
+						-- Close to a fixed waypoint, get out and walk even when the
+						-- car sits at another height (a ramp/overpass beside the
+						-- marker): the crew's own navigation reaches the marker,
+						-- while finishing the unit never gets anyone there.
+						if (same_level or (u.distraction == true and flat <= 60.0)) and flat <= bail_m then
 							-- Blocked by a gate, fence or jam: get out and walk the rest.
 							M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 							return
 						elseif u.distraction == true then
 							-- A fixed waypoint cannot move: sending the car on again
 							-- would only race the engine for another 3 minutes.
-							M.finish(u, string.format("the waypoint is out of reach (car stuck %.0f m away)", flat))
+							M.finish(u, string.format("the waypoint is out of reach (car stuck %.0f m away, height %s vs site %.0f)",
+								flat, if type(cz) == "number" then string.format("%.0f", cz) else "?", az))
 							return
 						elseif not same_level then
 							-- The car is on another level (an overpass or in a tunnel)

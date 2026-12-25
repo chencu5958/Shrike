@@ -423,18 +423,24 @@ local function waypoint(): (number?, number?, number?)
 	return x, y, z
 end
 
+local LEVEL_M = 7.0 -- a car this far off the target's height is on another level
+
 -- A road node for a point: a map waypoint's height can be off the road data
 -- (the node search then finds nothing at all), so the point's terrain height
 -- and the native's own ground-height fallback (any z <= -200) are tried, and
 -- the neighbourhood is probed in rings: a point off the road graph still
--- gets the road near it.
+-- gets the road near it. A node on another level (an overpass or ramp beside
+-- the point) is only used when there is none on the point's own level: a car
+-- sent to the overpass can never reach a street-level waypoint.
 local function nearest_road(x: number, y: number, z: number): (number?, number?, number?, number)
-	local best_x, best_y, best_z, best_d = nil, nil, nil, math.huge
+	local best_x, best_y, best_z, best_d = nil, nil, nil, math.huge -- any level
+	local lvl_x, lvl_y, lvl_z, lvl_d = nil, nil, nil, math.huge -- the point's own level
 	local function probe(qx: number, qy: number, qz: number)
 		local nx, ny, nz = road(qx, qy, qz, x, y)
 		if nx == nil or ny == nil or nz == nil then return end
 		local d = dist(x, y, nx, ny)
 		if d < best_d then best_x, best_y, best_z, best_d = nx, ny, nz, d end
+		if math.abs(nz - z) <= LEVEL_M and d < lvl_d then lvl_x, lvl_y, lvl_z, lvl_d = nx, ny, nz, d end
 	end
 	probe(x, y, z)
 	if best_x == nil then
@@ -442,16 +448,17 @@ local function nearest_road(x: number, y: number, z: number): (number?, number?,
 		if gz ~= nil then probe(x, y, gz) end
 		if best_x == nil then probe(x, y, -500.0) end
 	end
-	if best_x == nil then
+	if lvl_x == nil then
 		for _, r in { 30.0, 60.0, 90.0, 120.0, 150.0 } do
 			for i = 0, 7 do
 				local a = i * math.pi / 4
 				local qx, qy = x + math.cos(a) * r, y + math.sin(a) * r
 				probe(qx, qy, ground_z(qx, qy) or z)
 			end
-			if best_x ~= nil then break end
+			if lvl_x ~= nil then break end
 		end
 	end
+	if lvl_x ~= nil then return lvl_x, lvl_y, lvl_z, lvl_d end
 	return best_x, best_y, best_z, best_d
 end
 
@@ -467,18 +474,18 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 	local key = string.format("%.1f,%.1f,%.1f", wx, wy, wz)
 	local hit = survey_cache[key]
 	if hit ~= nil then return hit end
-	local nx, _, nz, d = nearest_road(wx, wy, wz)
 	local ground = ground_z(wx, wy)
-	local kind = place_kind(wx, wy, ground or wz)
-	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
 	local z = wz
 	if ground ~= nil then
-		-- The map height found no road node, or is well off the terrain: anchor
-		-- on the terrain instead.
-		if nx == nil or math.abs(ground - wz) > 12.0 then z = ground + 0.5 end
-	elseif nz ~= nil then
-		z = nz
+		-- The map height is well off the terrain (indoors, upstairs, or a bad
+		-- marker height): anchor on the terrain instead.
+		if math.abs(ground - wz) > 12.0 then z = ground + 0.5 end
 	end
+	-- Search from the anchor height, and prefer a node on that same level: the
+	-- closest node by flat distance may be an overpass or ramp beside it.
+	local nx, _, _, d = nearest_road(wx, wy, z)
+	local kind = place_kind(wx, wy, ground or wz)
+	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
 	if survey_cache_n >= 24 then
 		table.clear(survey_cache)
 		survey_cache_n = 0
@@ -616,7 +623,6 @@ end
 
 local RELAY_M = 120.0 -- leg length for targets the drive task would ignore (>150 m)
 local RELAY_BLIND_MAX = 3 -- legs in a row with no road on them (water, a field, a ridge)
-local LEVEL_M = 7.0 -- a car this far off the target's height is on another level
 
 local function drive_to(u: Unit, x: number, y: number, z: number)
 	local driver, car = u.crew[1], u.car
@@ -650,6 +656,16 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			if (nx == nil or ny == nil or nz == nil) and u.distraction == true then
 				local rx, ry, rz = nearest_road(x, y, z)
 				if rx ~= nil and ry ~= nil and rz ~= nil then nx, ny, nz = rx, ry, rz end
+			end
+			-- A waypoint whose nearest node sits on another level (an overpass or
+			-- a ramp beside it): drive to a node on the marker's own level instead,
+			-- even if it is farther away - the crew can walk from there.
+			if nx ~= nil and ny ~= nil and nz ~= nil and u.distraction == true
+				and math.abs(nz - z) > LEVEL_M then
+				local rx, ry, rz = nearest_road(x, y, z)
+				if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - z) <= LEVEL_M then
+					nx, ny, nz = rx, ry, rz
+				end
 			end
 			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= (if u.distraction == true then STUCK_WALK_M else 60.0) then
 				tx, ty, tz = nx, ny, nz
