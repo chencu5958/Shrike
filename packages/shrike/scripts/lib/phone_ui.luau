@@ -95,6 +95,7 @@ local call_state = "idle" -- idle | ringing | menu | sent | ended
 local state_at = 0.0
 local selected = 1
 local sent_svc: Service? = nil
+local sent_unit: any = nil -- the unit this call screen just sent
 local answered_at = 0.0
 local said_answer = false
 local was_answered = false
@@ -201,10 +202,13 @@ local function choose(key: string)
 	end
 	local svc = service(key)
 	if svc == nil then return end
-	if M.send(svc) then
+	local ok, _why, _wait, u = M.send(svc)
+	if ok then
 		play(svc.line)
+		sent_unit = u
 	else
 		play("busy")
+		sent_unit = nil
 	end
 	sent_svc = svc
 	set_state("sent")
@@ -689,7 +693,7 @@ local function draw_call_screen(w: number, h: number)
 			local svc = sent_svc :: Service
 			Draw.round_rect(w * 0.5 - 54, 360, 108, 108, 54, rgb(0.18, 0.55, 0.25, 1))
 			Draw.text("OK", w * 0.5, 390, { size = 38, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-			local u = units[svc.key]
+			local u = sent_unit
 			local words = if u ~= nil and u.since >= state_at - 0.1 then svc.done
 				else "Those units are already on their way to you."
 			Draw.text(words, w * 0.5, 520,
@@ -752,7 +756,7 @@ local function draw_settings_screen(w: number, h: number)
 		for _, u in units do
 			if u.phase ~= "gone" and u.phase ~= "leave" then
 				active_u += 1
-				if u.svc.key == "police" and (u.role == nil or u.lead == true) and u.scene ~= nil then
+				if u.svc.key == "police" and u.lead == true and u.scene ~= nil then
 					heat = math.max(heat, u.scene.heat or 0.0)
 					for p, at in u.scene.threats do
 						if alive(p) and C.time.now - at <= 20.0 then threats += 1 end

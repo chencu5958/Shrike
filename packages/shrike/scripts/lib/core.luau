@@ -334,6 +334,103 @@ local function fires_at(x: number, y: number, z: number, r: number): number
 	return if ok and type(n) == "number" then n else 0
 end
 
+-- Incidents: one scene each (a call to the player, or a fixed site such as a
+-- map waypoint). Every unit belongs to exactly one incident; the lead, the
+-- threat/hot/suspect lists, assault alerts, last-known leads and the backup
+-- pool are all per incident, so scenes in different areas run side by side
+-- without sharing state.
+local INCIDENT_R_M = 25.0 -- calls this close to an existing scene join it
+local incidents: { [number]: any } = {}
+local incident_seq = 0
+
+local function new_incident(site: any?, distraction: boolean?): any
+	incident_seq += 1
+	local inc = {
+		id = incident_seq, site = site, distraction = distraction == true, at = C.time.now,
+		lead = nil, calls = {}, alerts = {}, hot = {}, suspects = {}, leads = {}, orphan = nil,
+		last_scan = -99.0, alert_log_at = -99.0,
+	}
+	incidents[incident_seq] = inc
+	return inc
+end
+
+local function incident_live(inc: any): boolean
+	for _, u in units do
+		if u.incident == inc and u.phase ~= "gone" then return true end
+	end
+	return false
+end
+
+-- The active scene a call belongs to: a fixed site matches the scene at the
+-- same place; a call with no site matches the player-following scene.
+local function find_incident(site: any?): any?
+	for _, inc in incidents do
+		if site == nil then
+			if inc.site == nil and incident_live(inc) then return inc end
+		elseif inc.site ~= nil
+			and dist(site.x, site.y, inc.site.x, inc.site.y) <= INCIDENT_R_M
+			and incident_live(inc) then
+			return inc
+		end
+	end
+	return nil
+end
+
+-- Units of one incident (or all units when inc is nil), optionally of one service.
+local function units_in(inc: any?, svc_key: string?): { any }
+	local out = {}
+	for _, v in units do
+		if (inc == nil or v.incident == inc) and (svc_key == nil or v.svc.key == svc_key) then
+			table.insert(out, v)
+		end
+	end
+	return out
+end
+
+-- The newest active unit of a service, wherever it is.
+local function active_unit(svc_key: string): any?
+	local best = nil
+	for _, v in units do
+		if v.svc.key == svc_key and v.phase ~= "gone" then
+			if best == nil or (v.sent_at or 0) >= (best.sent_at or 0) then best = v end
+		end
+	end
+	return best
+end
+
+-- The active unit of a service inside one incident.
+local function active_in(inc: any?, svc_key: string): any?
+	if inc == nil then return nil end
+	for _, v in units do
+		if v.incident == inc and v.svc.key == svc_key and v.phase ~= "gone" then return v end
+	end
+	return nil
+end
+
+-- Drop scenes that have no live unit left.
+local function prune_incidents()
+	local live: { [any]: boolean } = {}
+	for _, v in units do
+		if v.phase ~= "gone" and v.incident ~= nil then live[v.incident] = true end
+	end
+	for id, inc in incidents do
+		if not live[inc] then incidents[id] = nil end
+	end
+end
+
+-- Finished units kept for the test hook (bounded), so "units" still reports
+-- the last "gone" state and why after the unit has been removed from play.
+local finished: { [string]: any } = {}
+local finished_order: { string } = {}
+local function remember_finished(key: string, u: any)
+	if finished[key] == nil then table.insert(finished_order, key) end
+	finished[key] = u
+	if #finished_order > 16 then
+		local old = table.remove(finished_order, 1)
+		finished[old] = nil
+	end
+end
+
 
 C.log = log
 C.VERSION = VERSION
@@ -367,6 +464,15 @@ C.fires_at = fires_at
 C.weapon_heat = weapon_heat
 C.WEAPON_HEAT = WEAPON_HEAT
 C.units = units
+C.incidents = incidents
+C.new_incident = new_incident
+C.find_incident = find_incident
+C.units_in = units_in
+C.active_unit = active_unit
+C.active_in = active_in
+C.prune_incidents = prune_incidents
+C.finished = finished
+C.remember_finished = remember_finished
 C.COUNT = COUNT
 C.VEHICLES = VEHICLES
 C.FIND_M = FIND_M

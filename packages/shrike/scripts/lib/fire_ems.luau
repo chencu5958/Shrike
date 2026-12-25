@@ -349,7 +349,13 @@ local function fire_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 	if u.polls % 2 ~= 0 then return sc.burning == true end
 	local site = sc.site
 	local n = math.max(fires_at(site.x, site.y, site.z, FIRE_M), fires_at(px, py, pz, FIRE_M))
-	local _, you_burn = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", ped)
+	-- The player only counts for a scene that follows the player; a crew at a
+	-- fixed site looks after fires there, not a fire on the player elsewhere.
+	local you_burn = false
+	if u.site == nil then
+		local _, on = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", ped)
+		you_burn = on == true
+	end
 	local others_burn = false
 	if n == 0 and you_burn ~= true and (sc.target == nil or sc.target.e == nil) and OPT.hose
 		and C.time.now - (sc.scan_at or -99) >= 4.0 then
@@ -373,7 +379,12 @@ local function fire_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 		if not OPT.hose then
 			for i, p in u.crew do
 				if alive(p) then
-					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 3.0 + i, 2.0)
+					if u.site ~= nil then
+						-- Fixed-site scene: walk to the site, not to the player.
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", p, px, py, pz, 2.0, EMPTY_HANDLE, false, 0, -1.0)
+					else
+						call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", p, ped, -1, 3.0 + i, 2.0)
+					end
 				end
 			end
 		end
@@ -420,6 +431,9 @@ end
 
 local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
+	-- A unit sent to a fixed site (a waypoint scene) looks after people there,
+	-- not after the player, who may be in another part of the map.
+	local at_site = u.site ~= nil
 	local patient = sc.patient
 	if patient ~= nil and not valid(patient) then
 		ems_done(u)
@@ -457,14 +471,14 @@ local function ems_poll(u: Unit, ped: string, px: number, py: number, pz: number
 			end
 		end
 		local h, m = health(ped)
-		if patient == nil and alive(ped) and h ~= nil and m ~= nil and h < m and not sc.done[ped] then
+		if patient == nil and not at_site and alive(ped) and h ~= nil and m ~= nil and h < m and not sc.done[ped] then
 			patient = ped
 		end
 		if patient == nil then
 			local best_d = math.huge
 			local spots = { { px, py, pz } }
 			local at = u.call_at
-			if at ~= nil and dist(at[1], at[2], px, py) > 10 then table.insert(spots, at) end
+			if not at_site and at ~= nil and dist(at[1], at[2], px, py) > 10 then table.insert(spots, at) end
 			for _, c in spots do
 				for _, p in people_near(c[1], c[2], c[3], FIRE_M, ped) do
 					if not sc.done[p] and hurt(p) and treatable(p) then

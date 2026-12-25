@@ -456,7 +456,7 @@ end
 
 -- The Tow Truck contact was pressed.
 local function call_tow(): boolean
-	local cur = units.tow
+	local cur = C.active_unit("tow")
 	if cur ~= nil and cur.phase ~= "gone" then
 		log("tow: one is already on its way")
 		return false
@@ -473,9 +473,8 @@ local function call_tow(): boolean
 	end
 	log("tow truck called: " .. (if car ~= nil then "for " .. what .. (if mission then " (the game keeps it: a mission car)" else "")
 		else "no car near you yet"))
-	M.send(TOW_SVC)
-	local u = units.tow
-	if u ~= nil then u.tow = { stage = "drive", car = car, at = C.time.now } end
+	local ok, _why, _wait, u = M.send(TOW_SVC)
+	if ok and u ~= nil then u.tow = { stage = "drive", car = car, at = C.time.now } end
 	return true
 end
 

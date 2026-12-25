@@ -173,12 +173,13 @@ local function k9_tick(u: Unit)
 end
 
 -- True when someone hostile is still shooting or fighting near the scene.
-local function shots_near(x: number, y: number, z: number, exclude: string): boolean
-	-- A live Shrike police incident already tracks its threats: if any scene
+local function shots_near(x: number, y: number, z: number, exclude: string, inc: any): boolean
+	-- A live Shrike police scene already tracks its threats: if the same scene
 	-- still has a fight, rescue crews wait, even when the shooters are a bit
-	-- farther than the local scan radius.
-	for _, v in units do
-		if v.svc.key == "police" and v.scene ~= nil and not v.scene.ended then
+	-- farther than the local scan radius. A fight in another area does not hold
+	-- this scene's crews back.
+	for _, v in C.units_in(inc, "police") do
+		if v.scene ~= nil and not v.scene.ended then
 			if v.scene.had_threat == true or next(v.scene.threats) ~= nil then return true end
 		end
 	end
@@ -192,8 +193,8 @@ local function shots_near(x: number, y: number, z: number, exclude: string): boo
 				local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, exclude)
 				if on_you == true then hot = true end
 				if not hot then
-					for _, v in units do
-						if v.svc.key == "police" and (v.phase == "out" or v.phase == "drive") then
+					for _, v in C.units_in(inc, "police") do
+						if v.phase == "out" or v.phase == "drive" then
 							for _, o in v.crew do
 								if alive(o) then
 									local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o :: string)
@@ -225,7 +226,7 @@ local function unit_poll(u: Unit, ped: string)
 	if u.delay_backup ~= nil and C.time.now >= u.delay_backup then
 		u.delay_backup = nil
 		-- Foot units at a roadless waypoint do not call a car backup that cannot spawn.
-		if u.svc.key == "police" and u.foot ~= true then M.send_extra("backup", nil, u.site, u.distraction) end
+		if u.svc.key == "police" and u.foot ~= true then M.send_extra("backup", nil, u.incident) end
 	end
 	local px, py, pz = position(ped)
 	if px == nil or py == nil or pz == nil then
@@ -437,7 +438,7 @@ local function unit_poll(u: Unit, ped: string)
 	elseif u.phase == "stage" then
 		local car = u.car
 		if not valid(car) then M.finish(u, "lost while staging"); return end
-		if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped) end
+		if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped, u.incident) end
 		local waited = C.time.now - (u.stage_at or C.time.now)
 		if u.zone_unsafe ~= true or waited >= EMS_STAGE_TIMEOUT then
 			log(string.format("%s unit: %s, moving in", svc.key,
@@ -476,7 +477,7 @@ local function unit_poll(u: Unit, ped: string)
 		local stopped = type(speed) ~= "number" or speed <= STOP_V
 		-- Fire / EMS stage outside the gunfire until the scene is safe.
 		if svc.key == "ems" or svc.key == "fire" then
-			if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped) end
+			if u.polls % 4 == 0 then u.zone_unsafe = shots_near(ax, ay, az, ped, u.incident) end
 			if u.zone_unsafe == true and flat <= EMS_STAGE_M then
 				call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true)
 				if valid(u.crew[1]) then call("TASK::CLEAR_PED_TASKS", "h,b->", u.crew[1] :: string, false) end
@@ -759,13 +760,15 @@ vise.on_tick(function(dt: number)
 			if C.ped_type == nil then find_ped_type(ped) end
 			if OPT.tow then T.watch_your_car(ped) end
 			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
+			-- Every unit has its own key now, so any finished unit is dropped.
 			local active: { Unit } = {}
 			local drop: { string } = {}
 			for key, u in units do
 				if u.phase ~= "gone" then
 					table.insert(active, u)
-				elseif string.find(key, "#", 1, true) then
-					table.insert(drop, key) -- an earlier call's unit, done
+				else
+					C.remember_finished(key, u)
+					table.insert(drop, key)
 				end
 			end
 			for _, key in drop do units[key] = nil end
@@ -790,6 +793,7 @@ vise.on_tick(function(dt: number)
 				if not live_officers[h] then officer_hits[h] = nil end
 			end
 			P.lead_tick()
+			C.prune_incidents()
 			D.fit_looks()
 			if not U.is_calling() then
 				local bx, by, bz = position(ped)
@@ -861,8 +865,11 @@ vise.on_tick(function(dt: number)
 											wanted_ok = type(w2) == "number" and w2 >= 1
 										end
 										if wanted_ok then
+											-- Only the scene whose officers were attacked
+											-- turns on the player; another area's crew keeps
+											-- working its own incident.
 											for _, v in active do
-												if v.svc.key == "police" and v.scene ~= nil then
+												if v.svc.key == "police" and v.incident == u.incident and v.scene ~= nil then
 													v.scene.player_assault = true
 													v.scene.player_attacked_at = now
 												end
@@ -915,7 +922,7 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 			return ok
 		elseif cmd == "units" then
 			local out = {}
-			for k, u in units do
+			local function report(k: string, u: any)
 				local sc = u.scene or {}
 				out[k] = { phase = u.phase, why = u.why or "", doing = u.doing or "", who = u.who, kind = u.kind or "?",
 					stage = if u.tow ~= nil then tostring(u.tow.stage) else "",
@@ -928,6 +935,8 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 					out[k].x, out[k].y, out[k].z = cx, cy, cz
 				end
 			end
+			for k, u in C.finished do report(k, u) end
+			for k, u in units do report(k, u) end
 			return out
 		elseif cmd == "patient" and type(key) == "string" then
 			COUNT.patient = key -- the next ambulance call is about them
@@ -946,7 +955,7 @@ end
 
 vise.on_unload(function()
 	U.phone_detach()
-	local tu = units.tow
+	local tu = C.active_unit("tow")
 	if tu ~= nil and tu.phase ~= "gone" and tu.tow ~= nil then T.tow_finish(tu, "the script stopped") end
 	for _, u in units do
 		if u ~= tu and u.phase ~= "gone" then M.finish(u, "the script stopped") end

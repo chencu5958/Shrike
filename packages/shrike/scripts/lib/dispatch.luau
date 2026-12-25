@@ -130,6 +130,8 @@ type Unit = {
 	call_at: { number }?, -- where you called from
 	why_not: boolean?, -- ems: already logged why the named patient wasn't taken
 	site: any?, -- fixed {x,y,z} anchor (waypoint distraction / remote support)
+	incident: any, -- the scene (incident) this unit belongs to
+	lead: boolean?, -- the unit running its scene (police)
 	distraction: boolean?, -- sent to a map waypoint; fights aggressively there
 	blind_n: number?, -- consecutive relay legs that had no road on them
 	blind_cap_logged: boolean?,
@@ -192,44 +194,55 @@ local function pair_of(list: { string }): { string }
 	return { list[i], list[j] }
 end
 
-local lua_send_extra: (string, any, any, boolean) -> ()
+local lua_send_extra: (string, any, any) -> ()
 local waypoint_survey: (number, number, number) -> any
 
-local function send(svc: Service, target: { number }?, opts: any): (boolean, string?, number?)
-	local cur = units[svc.key]
-	local distraction_req = opts ~= nil and opts.distraction == true
-	if cur ~= nil and cur.phase ~= "gone" then
-		-- Switching between a normal call and a waypoint distraction is allowed
-		-- at once; only repeating the same kind within AGAIN_S is busy.
-		local same_mode = (cur.distraction == true) == distraction_req
-		if same_mode and C.time.now - cur.sent_at < AGAIN_S then
-			local wait = AGAIN_S - (C.time.now - cur.sent_at)
-			log(string.format("%s: already called, %.0f s left", svc.key, wait))
-			return false, "busy", wait
+local function send(svc: Service, target: any?, opts: any): (boolean, string?, number?, any?)
+	local distraction = opts ~= nil and opts.distraction == true
+	-- Foot units walk in at the site with no car: used when the waypoint has no
+	-- road within reach for a patrol car to start on.
+	local foot = opts ~= nil and opts.foot == true
+	-- A target fixes the scene's anchor there (waypoint distraction or a remote
+	-- auto-support scene); a normal call keeps following the player.
+	local site: any = nil
+	if target ~= nil and target.x ~= nil and target.y ~= nil and target.z ~= nil then
+		site = { x = target.x, y = target.y, z = target.z }
+	end
+	-- The scene this call belongs to: a call to the same place joins that
+	-- scene; another place (or the player, no site) is its own scene, so
+	-- incidents in different areas run side by side with their own lead,
+	-- escalation pool and support calls.
+	local inc = C.find_incident(site)
+	if inc ~= nil then
+		if inc.site ~= nil then site = inc.site end -- one shared anchor per scene
+		local called = inc.calls[svc.key]
+		if called ~= nil and called.unit ~= nil and called.unit.phase ~= "gone" then
+			-- Switching between a normal call and a waypoint distraction is
+			-- allowed at once; only repeating the same kind within AGAIN_S is busy.
+			local same_mode = (called.unit.distraction == true) == distraction
+			if same_mode and C.time.now - called.at < AGAIN_S then
+				local wait = AGAIN_S - (C.time.now - called.at)
+				log(string.format("%s: already called, %.0f s left", svc.key, wait))
+				return false, "busy", wait, nil
+			end
 		end
-		-- A second call: the first unit carries on under another key, a new one comes.
-		-- The earlier unit doesn't radio for backup on its own: only the one you called does.
-		COUNT.older += 1
-		cur.role = cur.role or "earlier"
-		cur.lead = false -- the newly called unit becomes the one lead
-		units[svc.key .. "#" .. COUNT.older] = cur
-		log(svc.key .. ": called again, another unit comes")
+		-- A second call to the same scene: the first unit carries on as an
+		-- earlier unit, a new one comes and leads the scene.
+		local old = if svc.key == "police" then inc.lead else nil
+		if old ~= nil and old.phase ~= "gone" then
+			old.lead = false
+			old.role = old.role or "earlier"
+			log(svc.key .. ": called again, another unit comes")
+		end
+		if distraction then inc.distraction = true end
+	else
+		inc = C.new_incident(site, distraction)
 	end
 	local car_model, preset, look, crew, who = svc.car, svc.preset, nil :: { number }?, svc.crew, "the default"
 	local fallbacks: { { string } }? = nil
 	local ped = me()
 	local px, py, pz = nil, nil, nil
 	if ped ~= nil then px, py, pz = position(ped) end
-	-- A target fixes the unit's anchor there (waypoint distraction or a remote
-	-- auto-support scene); a normal call keeps following the player.
-	local site: any = nil
-	if target ~= nil and target[1] ~= nil and target[2] ~= nil and target[3] ~= nil then
-		site = { x = target[1], y = target[2], z = target[3] }
-	end
-	local distraction = opts ~= nil and opts.distraction == true
-	-- Foot units walk in at the site with no car: used when the waypoint has no
-	-- road within reach for a patrol car to start on.
-	local foot = opts ~= nil and opts.foot == true
 	local sx, sy, sz = px, py, pz
 	if site ~= nil then sx, sy, sz = site.x, site.y, site.z end
 	local kind = "?"
@@ -263,23 +276,36 @@ local function send(svc: Service, target: { number }?, opts: any): (boolean, str
 	local requested = {}
 	if not foot then table.insert(requested, car_model) end
 	for _, m in crew do table.insert(requested, m) end
-	units[svc.key] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
+	local patient = nil
+	if svc.key == "ems" then
+		if opts ~= nil and opts.patient ~= nil then
+			patient = opts.patient
+		else
+			patient = COUNT.patient -- named by a test script
+		end
+		COUNT.patient = nil -- one call's
+	end
+	COUNT.older += 1
+	local key = svc.key .. "#" .. COUNT.older
+	local u = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0,
-		requested = requested, fallbacks = fallbacks, kind = kind,
-		patient = if svc.key == "ems" then COUNT.patient else nil,
+		requested = requested, fallbacks = fallbacks, kind = kind, patient = patient,
 		-- Tier 1's second patrol car follows a few seconds later so the two cars
 		-- do not spawn on top of each other and race for the same lane.
 		delay_backup = if svc.key == "police" then C.time.now + 3.5 else nil,
 		call_at = if px ~= nil and py ~= nil and pz ~= nil then { px, py, pz } else nil,
-		site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil }
-	if svc.key == "ems" then COUNT.patient = nil end -- one call's
+		site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil,
+		incident = inc, lead = svc.key == "police" }
+	units[key] = u
+	inc.calls[svc.key] = { at = C.time.now, unit = u }
+	if svc.key == "police" then inc.lead = u end
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
 	log(string.format("sending %s%s%s: %s (%s area)", svc.key, (if distraction then " to waypoint" else ""),
 		(if foot then " on foot" else ""), who, kind))
-	return true
+	return true, nil, nil, u
 end
 
 -- Backup and SWAT, asked for by the officers you called (police_poll). As
@@ -305,7 +331,12 @@ local AIR_SVC: Service = { key = "police", label = "Air support", detail = "heli
 
 local spawn_point: (Unit, number, number, number) -> boolean
 
-lua_send_extra = function(role: string, _target: any?, site: any?, distraction: boolean?)
+lua_send_extra = function(role: string, _target: any?, inc: any?)
+	if inc == nil then
+		inc = C.find_incident(nil) or C.new_incident(nil, false)
+	end
+	local site = inc.site
+	local distraction = inc.distraction == true
 	local svc = if role == "swat" then SWAT_SVC elseif role == "noose" then NOOSE_SVC
 		elseif role == "tank" then TANK_SVC elseif role == "air" then AIR_SVC else SERVICES[1]
 	local who = if role == "swat" then "SWAT" elseif role == "noose" then "NOOSE"
@@ -351,7 +382,8 @@ lua_send_extra = function(role: string, _target: any?, site: any?, distraction: 
 	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0, role = role, requested = requested,
-		kind = kind, site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil }
+		kind = kind, site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil,
+		incident = inc, lead = false }
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
@@ -367,14 +399,14 @@ M.clear_wanted_guard = clear_wanted_guard
 
 -- Support units are always Lua units: the game's own LAW spawn call refused
 -- every pure-911 request, so asking it only wasted native calls and log lines.
-local function send_extra(role: string, _target: string?, site: any?, distraction: boolean?)
-	lua_send_extra(role, _target, site, distraction)
+local function send_extra(role: string, _target: string?, inc: any?)
+	lua_send_extra(role, _target, inc)
 end
 
-local function send_key(key: string, target: any?): boolean
+local function send_key(key: string, target: any?, opts: any?): boolean
 	for _, svc in SERVICES do
 		if svc.key == key then
-			local ok = send(svc, target)
+			local ok = send(svc, target, opts)
 			return ok
 		end
 	end
@@ -427,12 +459,14 @@ end
 -- road within the distance a crew still walks, WALK_M, and within the spawn
 -- search reach for the area kind), its distance to the nearest road, and the
 -- height to anchor the unit at (terrain height when the map's height found no
--- road node). Cached per waypoint: asked every frame while the panel is open
--- and only redone when the waypoint moves.
-local survey_cache: any = nil
+-- road node). Cached per waypoint (several entries, so switching between two
+-- waypoints does not rescan every frame).
+local survey_cache: { [string]: any } = {}
+local survey_cache_n = 0
 waypoint_survey = function(wx: number, wy: number, wz: number): any
 	local key = string.format("%.1f,%.1f,%.1f", wx, wy, wz)
-	if survey_cache ~= nil and survey_cache.key == key then return survey_cache end
+	local hit = survey_cache[key]
+	if hit ~= nil then return hit end
 	local nx, _, nz, d = nearest_road(wx, wy, wz)
 	local ground = ground_z(wx, wy)
 	local kind = place_kind(wx, wy, ground or wz)
@@ -445,13 +479,19 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 	elseif nz ~= nil then
 		z = nz
 	end
-	survey_cache = {
+	if survey_cache_n >= 24 then
+		table.clear(survey_cache)
+		survey_cache_n = 0
+	end
+	survey_cache_n += 1
+	hit = {
 		key = key,
 		reachable = nx ~= nil and d <= math.min(WALK_M, spawn + SNAP_M),
 		road_d = d,
 		z = z,
 	}
-	return survey_cache
+	survey_cache[key] = hit
+	return hit
 end
 
 local function waypoint_reachable(wx: number, wy: number, wz: number): (boolean, number)
@@ -475,15 +515,15 @@ local function send_distraction(): (boolean, string?, number?)
 	local s = waypoint_survey(wx, wy, wz)
 	local foot = not s.reachable
 	local nearest = if s.road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", s.road_d)
-	local ok, why, wait = send(SERVICES[1], { wx, wy, s.z }, { distraction = true, foot = foot })
-	if ok then
+	local ok, why, wait, u = send(SERVICES[1], { x = wx, y = wy, z = s.z }, { distraction = true, foot = foot })
+	if ok and u ~= nil and u.incident ~= nil then
 		-- Assault mode: a waypoint call is treated as a disturbance in progress
-		-- at that point (shared alert queue read by every police unit), so the
-		-- crews attack whoever is around it instead of waiting for a fight.
+		-- at that point (the scene's alert queue, read by that scene's units),
+		-- so the crews attack whoever is around it instead of waiting for a fight.
 		if OPT.assault ~= false then
-			C.assault_alerts = C.assault_alerts or {}
-			table.insert(C.assault_alerts, { x = wx, y = wy, z = s.z, at = C.time.now })
-			if #C.assault_alerts > 4 then table.remove(C.assault_alerts, 1) end
+			local alerts = u.incident.alerts
+			table.insert(alerts, { x = wx, y = wy, z = s.z, at = C.time.now })
+			if #alerts > 4 then table.remove(alerts, 1) end
 		end
 		log(string.format("distraction: police dispatched to the map waypoint (%.1f, %.1f, %.1f; %s)%s",
 			wx, wy, wz, nearest, if foot then ", officers go in on foot" else ""))

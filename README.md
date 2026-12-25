@@ -65,9 +65,35 @@ library (present since v0.4.0); the phone Contacts integration needs v0.9.0.
    place its `shrike` folder inside VISE's `packages` folder (beside
    `scripts/`), so that `packages/shrike/vise.mod.json` sits inside the
    package root.
-3. Start the game. VISE discovers packages at startup; if upgrading from an
-   older flat install, see [UPGRADING.md](UPGRADING.md) and delete the old
-   `scripts/shrike.luau` and `scripts/shrike` folder first.
+3. Start the game. VISE discovers packages at startup.
+
+### Upgrading from 1.0.0
+
+1.0.0 was two loose items in `scripts/` and needs VISE 0.9.0; 2.0.0 is a
+package under `packages/` and needs VISE 0.9.1+. Leaving the old files in
+place loads a second copy of the mod.
+
+1. Update VISE to v0.9.1 or newer, then close the game.
+2. Delete `scripts/shrike.luau` and `scripts/shrike/` from the VISE install.
+3. Unzip `Shrike-2.0.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
+   exists, and start the game.
+4. Re-apply your settings: edits in the old `SETTINGS` block at the top of
+   `scripts/shrike.luau` are not migrated. Use the **Settings** page in the new
+   **Shrike** phone app, or edit `SETTINGS` in
+   `packages/shrike/scripts/lib/core.luau`.
+
+Settings that are new or changed in 2.0.0: `tank_support` is off by default,
+`k9_support` and `distraction_assault` are on by default, `native_dispatch` is
+removed, and `auto_ambulance`, `auto_fire_department` and `wanted_punishment`
+are added (all on by default).
+
+### Upgrading from Help Me!
+
+Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.0.0, so
+Help Me! and Shrike do not load together.
+
+Full steps, path map, settings table, rollback and troubleshooting:
+[UPGRADING.md](UPGRADING.md).
 
 To take it out again, delete the `packages/shrike` folder (or move it to
 `packages/.disabled/shrike`).
