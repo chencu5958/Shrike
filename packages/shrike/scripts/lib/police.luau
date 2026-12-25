@@ -445,7 +445,7 @@ local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolea
 	-- Nearest recent suspect lead far enough from the crew to be worth chasing.
 	-- A live ped is only followed while the crew has line of sight to it;
 	-- otherwise the stored last-seen spot is used (no wallhack tracking).
-	local tx, ty, tz, best_d, seen_ped = nil, nil, nil, math.huge, nil
+	local tx, ty, tz, best_d, seen_ped, seen_wanted = nil, nil, nil, math.huge, nil, false
 	for _, l in leads_of(u) do
 		if now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then
 			local lx, ly, lz = l.x, l.y, l.z
@@ -458,7 +458,12 @@ local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolea
 				end
 			end
 			local d = dist(dx, dy, lx, ly)
-			if d > 50.0 and d < best_d then tx, ty, tz, best_d, seen_ped = lx, ly, lz, d, seen end
+			if d > 50.0 and d < best_d then
+				tx, ty, tz, best_d, seen_ped = lx, ly, lz, d, seen
+				-- A wanted suspect (hit-and-run driver, carjacker) is chased and
+				-- arrested, not shot at from the boat.
+				seen_wanted = string.find(l.kind, "wanted") ~= nil
+			end
 		end
 	end
 	if tx == nil then
@@ -474,7 +479,7 @@ local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolea
 		end
 		u.pursuit = { tx = tx, ty = ty, tz = tz }
 		if u.polls % 8 == 0 then M.boat_drive(u, tx, ty, tz) end
-		if u.polls % 4 == 0 and seen_ped ~= nil and valid(u.crew[2]) then
+		if u.polls % 4 == 0 and seen_ped ~= nil and not seen_wanted and valid(u.crew[2]) then
 			call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", u.crew[2], seen_ped, 2.0)
 		end
 		if is_lead(u) and u.pursuit_logged ~= true then
@@ -521,6 +526,153 @@ local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolea
 			call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", o, car, -1, seat, 2.0, 1)
 		end
 	end
+	return true
+end
+
+-- A named suspect from a bystander report (the other driver in a bad crash, a
+-- carjacker): not armed, so the crew goes in to arrest instead of shooting.
+-- The suspect is shared as a "wanted suspect" lead so the pursuit code can
+-- follow them on foot, in a car, from the air or by boat (with line of sight,
+-- never shooting); once an officer is on top of them the game's arrest task
+-- takes over and the scene winds down shortly after the arrest.
+local function wanted_poll(u: Unit, sc: any, inc: any, px: number, py: number, pz: number): boolean
+	if inc == nil or inc.wanted_ped == nil then return false end
+	local w = inc.wanted_ped
+	local now = C.time.now
+	local sp = w.ped
+	local label = if w.reason ~= nil then w.reason else "wanted"
+	if not valid(sp) or not alive(sp) then
+		inc.wanted_ped = nil
+		if is_lead(u) then log(string.format("police unit: the %s suspect is down", label)) end
+		return false
+	end
+	local sx, sy, sz = position(sp)
+	if sx == nil or sy == nil then return false end
+	if now - w.at > 120.0 then
+		inc.wanted_ped = nil
+		if is_lead(u) then log(string.format("police unit: the %s suspect got away", label)) end
+		return false
+	end
+	-- Keep the suspect in the scene's lead list so pursuit_poll / air_poll can
+	-- chase them; the "wanted" kind tells them to follow, not shoot.
+	if is_lead(u) and (w.lead_at == nil or now - w.lead_at >= 1.5) then
+		w.lead_at = now
+		push_lead(u, sx, sy, sz or pz, "wanted suspect", sp)
+	end
+	local _, sp_in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", sp, false, true, false)
+	local living: { string } = {}
+	for _, o in u.crew do
+		if alive(o) then table.insert(living, o :: string) end
+	end
+	if #living == 0 then return false end
+	local best, best_d = nil, math.huge
+	for _, o in living do
+		local ox, oy = position(o)
+		if ox ~= nil and oy ~= nil then
+			local d = dist(ox, oy, sx, sy)
+			if d < best_d then best, best_d = o, d end
+		end
+	end
+	if best == nil then return false end
+	-- Arrest in progress: hold them while the arrest sequence plays, then count
+	-- them as in custody once the officer has stayed on them for a few seconds.
+	if w.arrest_at ~= nil then
+		if now - w.arrest_at >= 5.0 and best_d <= 4.5 then
+			inc.wanted_ped = nil
+			sc.search_from = now - SEARCH_S + 8.0
+			-- Drop the fresh chase lead so the director does not keep sending
+			-- air/patrol after a suspect already in custody.
+			for i = #inc.leads, 1, -1 do
+				if string.find(inc.leads[i].kind, "wanted") ~= nil then table.remove(inc.leads, i) end
+			end
+			if is_lead(u) then log(string.format("police unit: the %s suspect was arrested", label)) end
+			u.doing = "suspect arrested"
+			return true
+		elseif now - w.arrest_at >= 6.0 and best_d > 4.5 then
+			w.arrest_at = nil -- the suspect slipped away from the arresting officer
+		else
+			u.doing = "arresting the suspect"
+			return true
+		end
+	end
+	if sp_in_veh == true then
+		-- Suspect is in a car: pull them over. When their car has stopped and
+		-- an officer is close, order the driver out; while it is moving, drive
+		-- after it (the crew gets back into its own car first).
+		local okv, spv = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", sp, false)
+		local sp_speed = 0.0
+		if okv and valid(spv) then
+			local _, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", spv)
+			if type(v) == "number" then sp_speed = v end
+		end
+		if sp_speed < 1.5 then
+			if best_d <= 14.0 then
+				if u.polls % 6 == 0 and okv and valid(spv) then
+					call("TASK::TASK_LEAVE_VEHICLE", "h,h,i32,h,u64,i32->", sp, spv, 0, EMPTY_HANDLE, 0, 0)
+				end
+				-- The crew may have got back into its own car for the chase:
+				-- get them out so they can walk up and cuff the driver.
+				if u.polls % 5 == 0 and u.car ~= nil and valid(u.car) then
+					for _, o in living do
+						local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", o, u.car)
+						if seated == true then
+							call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", o, 0, 0)
+						end
+					end
+				end
+				if best_d > 2.6 and u.polls % 5 == 0 then
+					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", best, sp, 15000, 2.0, 3.0)
+				end
+				u.doing = "moving in to arrest the suspect"
+				return true
+			end
+		else
+			local car = u.car
+			local driver = u.crew[1]
+			if car ~= nil and valid(car) and driver ~= nil and alive(driver) then
+				local dx, dy = position(driver)
+				local cx, cy = position(car)
+				if dx ~= nil and dy ~= nil and cx ~= nil and cy ~= nil then
+					local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
+					if seated == true then
+						if u.polls % 4 == 0 then M.drive_to(u, sx, sy, sz or pz) end
+						u.doing = "chasing the suspect's car"
+						return true
+					elseif dist(dx, dy, cx, cy) <= 60.0 then
+						if u.polls % 4 == 0 then
+							for i, o in living do
+								local seat = if i == 1 then -1 else i - 2
+								call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", o, car, -1, seat, 2.0, 1)
+							end
+						end
+						u.doing = "getting back in the car"
+						return true
+					end
+				end
+			end
+		end
+	end
+	-- On foot (or the stopped car is out of reach): close in and cuff them.
+	if u.car ~= nil and valid(u.car) and u.polls % 5 == 0 then
+		for _, o in living do
+			local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", o, u.car)
+			if seated == true then
+				call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", o, 0, 0)
+			end
+		end
+	end
+	if best_d > 2.6 then
+		if u.polls % 5 == 0 then
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", best, sp, 15000, 2.0, 3.0)
+		end
+		u.doing = "chasing the suspect on foot"
+		return true
+	end
+	w.arrest_at = now
+	call("AUDIO::STOP_PED_SPEAKING", "h,b->", best, true)
+	call("TASK::TASK_ARREST_PED", "h,h->", best, sp)
+	if is_lead(u) then log(string.format("police unit: arresting the %s suspect", label)) end
+	u.doing = "arresting the suspect"
 	return true
 end
 
@@ -687,7 +839,7 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 				end
 				local d = dist(hx2, hy2, lx, ly)
 				if d > 35.0 and d < lead_d then
-					lead, lead_d = { x = lx, y = ly, z = lz, ped = seen, d = d }, d
+					lead, lead_d = { x = lx, y = ly, z = lz, ped = seen, d = d, wanted = string.find(l.kind, "wanted") ~= nil }, d
 				end
 			end
 		end
@@ -699,7 +851,7 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		if u.polls % 8 == 0 then
 			heli_task(u, lead.x, lead.y, lead.z + 25.0, 22.0, (if lead.ped ~= nil then lead.ped else EMPTY_HANDLE))
 		end
-		if lead.d <= 45.0 and lead.ped ~= nil then
+		if lead.d <= 45.0 and lead.ped ~= nil and lead.wanted ~= true then
 			for i = 2, #u.crew do
 				local g = u.crew[i]
 				if alive(g) then
@@ -1650,6 +1802,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
+		-- A named suspect from a bystander report (hit-and-run driver,
+		-- carjacker): move in and arrest them before the normal search.
+		if wanted_poll(u, sc, inc, px, py, pz) then return true end
 		-- Armed suspects around the caller: move in and clear them instead of
 		-- waiting for them to shoot first.
 		local suspects: { string } = {}
@@ -2154,6 +2309,7 @@ local carjack_at: { [string]: number } = {}
 local burning_called: { [string]: number } = {}
 local incident_at = -99.0
 local melee_fight: any = nil
+local veh_track: { [string]: { x: number, y: number, spd: number, at: number } } = {}
 
 local function vehicle_near(x: number, y: number, z: number, r: number): string?
 	for v in near(VEHICLES, x, y, z, r) do
@@ -2161,6 +2317,76 @@ local function vehicle_near(x: number, y: number, z: number, r: number): string?
 		if vx ~= nil and vy ~= nil and dist(vx, vy, x, y) <= r then return v :: string end
 	end
 	return nil
+end
+
+-- Remember how fast each nearby vehicle is moving: used to tell which car
+-- caused a bad crash (the one that was moving fast, or the other driver).
+local function track_vehicles(px: number, py: number, pz: number, now: number)
+	for v in near(VEHICLES, px, py, pz, 45.0) do
+		local x, y = position(v)
+		if x ~= nil and y ~= nil then
+			local prev = veh_track[v]
+			local spd = 0.0
+			if prev ~= nil then
+				local dt = now - prev.at
+				spd = if dt > 0.05 then dist(x, y, prev.x, prev.y) / dt else prev.spd
+			end
+			veh_track[v] = { x = x, y = y, spd = spd, at = now }
+		end
+	end
+	for v, t in veh_track do
+		if now - t.at > 4.0 or not valid(v) then veh_track[v] = nil end
+	end
+end
+
+-- Who caused a bad crash: the driver of another vehicle near the victim. The
+-- game tells which vehicle last damaged the victim; a vehicle that was moving
+-- fast is the next clue. The victim's own car, police and the player are
+-- never suspects, and with no evidence nobody is named.
+local function crash_suspect(victim: string, ped: string, pz: number, now: number): string?
+	local x, y = position(victim)
+	if x == nil or y == nil then return nil end
+	local best, best_score = nil, 0.0
+	for v in near(VEHICLES, x, y, pz, 25.0) do
+		local _, in_v = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", victim, v)
+		local vx, vy = position(v)
+		if in_v ~= true and vx ~= nil and vy ~= nil and dist(vx, vy, x, y) <= 25.0 then
+			local okd, drv = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", v, -1)
+			if okd and valid(drv) and alive(drv) and drv ~= victim and drv ~= ped then
+				local d = drv :: string
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", d)
+				if cop ~= true then
+					local _, damaged = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
+					local tr = veh_track[v]
+					local fast = tr ~= nil and tr.spd >= 6.0
+					if damaged == true or fast then
+						local score = 1.0
+						if damaged == true then score += 10.0 end
+						if fast then score += math.min(tr.spd, 25.0) * 0.3 end
+						score -= dist(vx, vy, x, y) * 0.05
+						if score > best_score then best, best_score = d, score end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Did the player's own vehicle cause this crash? The player is never named as
+-- a suspect; with the crash exemption on, their crashes are not reported at all.
+local function player_caused_crash(victim: string, ped: string, pz: number): boolean
+	local x, y = position(victim)
+	if x == nil or y == nil then return false end
+	for v in near(VEHICLES, x, y, pz, 25.0) do
+		local okd, drv = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", v, -1)
+		if okd and valid(drv) and drv == ped then
+			local _, damaged = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
+			local tr = veh_track[v]
+			if damaged == true or (tr ~= nil and tr.spd >= 6.0) then return true end
+		end
+	end
+	return false
 end
 
 -- A passer-by (or the player's neighbours) sees an unarmed NPC beating the
@@ -2238,6 +2464,7 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 		end
 	end
 	local now = C.time.now
+	track_vehicles(px, py, pz, now)
 	-- Bystander incidents the native game usually ignores:
 	-- 1) a car burning on the street -> fire dept;
 	-- 2) an NPC-on-NPC carjacking -> police;
@@ -2274,8 +2501,9 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 							carjack_at[v] = now
 							incident_at = now
 							bystander_called[v] = now
-							log("police unit: a passer-by called 911 about a carjacking")
-							M.call_police()
+							log("police unit: a passer-by called 911 about a carjacking (the driver who took the car is the suspect)")
+							local okp, _, _, pu = M.call_police()
+							if okp and pu ~= nil then M.mark_suspect(pu.incident, new_drv, "carjacking") end
 							return
 						end
 					end
@@ -2303,9 +2531,18 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 						if x ~= nil and y ~= nil and vehicle_near(x, y, pz, 12.0) ~= nil then
 							bystander_called[p] = now
 							incident_at = now
-							log("police unit: a passer-by called 911 about a bad crash")
-							M.call_police()
+							if OPT.exempt and player_caused_crash(p, ped, pz) then
+								log("police unit: a bad crash caused by the player; bystander report skipped (player crash exempt)")
+								return
+							end
+							local suspect = crash_suspect(p, ped, pz, now)
+							log("police unit: a passer-by called 911 about a bad crash" ..
+								(if suspect ~= nil then " (the other driver is the suspect)" else ""))
+							local okp, _, _, pu = M.call_police()
 							M.send_key("ems")
+							if suspect ~= nil and okp and pu ~= nil then
+								M.mark_suspect(pu.incident, suspect, "crash")
+							end
 							return
 						end
 					end

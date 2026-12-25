@@ -41,6 +41,11 @@ local SETTINGS = {
 	-- the area (wider scan, guns in hand) instead of only searching. false:
 	-- they search and only fight when they run into armed/hostile people.
 	distraction_assault = true,
+	-- Player crash exemption: a bad crash caused by your own vehicle is not
+	-- reported by bystanders (no police, no EMS, nobody named). false: the
+	-- bystander reports it like any other crash (you are still never named as
+	-- the suspect; the game's own wanted rules decide your stars).
+	player_crash_exempt = true,
 
 	-- BETA (unstable features page): Coast Guard boats for water calls and
 	-- water waypoints. false: never send the boat (land police only).
@@ -81,6 +86,7 @@ local OPT = {
 	tank = flag("tank_support", false),
 	k9 = flag("k9_support", true),
 	assault = flag("distraction_assault", true),
+	exempt = flag("player_crash_exempt", true),
 	coast_guard = flag("coast_guard", true),
 }
 

@@ -1260,7 +1260,19 @@ M.send_key = send_key
 M.send_distraction = send_distraction
 M.waypoint = waypoint
 M.waypoint_reachable = waypoint_reachable
-M.call_police = function(): (boolean, string?, number?) return send(SERVICES[1]) end
+M.call_police = function(): (boolean, string?, number?, any?) return send(SERVICES[1]) end
+-- Mark a non-armed suspect for a scene (the other driver in a bad crash, a
+-- carjacker): the officers move in and try to arrest them instead of only
+-- searching the area. The player is never marked: the game's wanted system
+-- handles the player.
+M.mark_suspect = function(inc: any, suspect: string, reason: string)
+	if inc == nil or suspect == nil or not alive(suspect) then return end
+	local _, cop = call("PED::_IS_PED_A_COP", "h->b", suspect)
+	if cop == true then return end
+	inc.wanted_ped = { ped = suspect, at = C.time.now, reason = reason }
+	call("PED::SET_ENABLE_HANDCUFFS", "h,b,b->", suspect, true, true)
+	log(string.format("police unit: a suspect was identified for the %s; the officers will try to arrest them", reason))
+end
 M.show_crew = show_crew
 M.free_script_entity = free_script_entity
 M.spawn_point = spawn_point

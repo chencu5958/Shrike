@@ -108,6 +108,7 @@ local MENU = { "police", "fire", "ems", "hangup" }
 -- The self-drawn Shrike panel: live response status + live settings toggles.
 local settings_open = false
 local settings_sel = 1
+local settings_page = 1 -- settings rows are paged (6 a page); buttons stay pinned below
 local panel_page = 1 -- 1 = status, 2 = settings, 3 = beta
 local unit_page = 1
 local beta_sel = 1
@@ -127,6 +128,7 @@ local SETTINGS_ROWS = {
 	{ key = "auto_fire", label = "Auto fire", detail = "Fire dept for nearby fires" },
 	{ key = "wanted_punish", label = "Wanted stars", detail = "Stars when you attack officers" },
 	{ key = "assault", label = "Waypoint assault", detail = "Waypoint police go in guns out" },
+	{ key = "exempt", label = "Crash exempt", detail = "Your crashes are not reported" },
 	{ key = "k9", label = "K9 unit", detail = "Police dog with SWAT/NOOSE" },
 	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
 }
@@ -621,6 +623,7 @@ local function app_tick()
 	if type(shit) == "number" and shit > 0 and call_state == "idle" then
 		settings_open = not settings_open
 		settings_sel = 1
+		settings_page = 1
 		panel_page = 1
 		unit_page = 1
 		scene_sel = 1
@@ -995,19 +998,33 @@ local function draw_settings_screen(w: number, h: number)
 				{ size = 20, color = col, align = "center", max_width = w * 0.84 })
 		end
 	elseif panel_page == 2 then
-		local ROW_H, ROW_PITCH, TOP = 52, 56, 200
+		-- Settings are paged (6 rows a page) so the list, the selected row's
+		-- detail and the pinned buttons never collide, and the sprite count
+		-- stays well below the frame budget.
+		local PER, ROW_H, ROW_PITCH, TOP = 6, 58, 68, 236
+		local pages = math.max(1, math.ceil(#SETTINGS_ROWS / PER))
+		if settings_sel <= #SETTINGS_ROWS then
+			settings_page = math.ceil(settings_sel / PER)
+		end
+		settings_page = math.clamp(settings_page, 1, pages)
+		Draw.text("ENTER toggles", w * 0.10, 204, { size = 18, color = rgb(1, 1, 1, 0.38) })
+		Draw.text(string.format("PAGE %d/%d", settings_page, pages), w * 0.90, 204,
+			{ size = 20, color = rgb(0.62, 0.72, 0.86, if pages > 1 then 1 else 0.7), align = "right" })
+		local first = (settings_page - 1) * PER + 1
+		local last = math.min(first + PER - 1, #SETTINGS_ROWS)
 		local y = TOP
-		for i, row in SETTINGS_ROWS do
+		for i = first, last do
+			local row = SETTINGS_ROWS[i]
 			local sel = i == settings_sel
 			local on = (OPT :: any)[row.key] == true
 			Draw.rect(w * 0.07, y, w * 0.86, ROW_H, if sel then rgb(0.32, 0.50, 0.72, 0.50) else rgb(1, 1, 1, 0.055))
 			if sel then
 				Draw.rect(w * 0.07, y, 5, ROW_H, rgb(0.55, 0.80, 1.0, 1))
 			end
-			Draw.text(row.label, w * 0.11, y + 13, { size = 21, face = if sel then "bold" else nil,
+			Draw.text(row.label, w * 0.11, y + 15, { size = 22, face = if sel then "bold" else nil,
 				color = if sel then rgb(1, 1, 1, 1) else rgb(0.90, 0.93, 0.97, 0.88) })
-			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 13,
-				{ size = 20, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
+			Draw.text(if on then "ON" else "OFF", w * 0.89, y + 15,
+				{ size = 21, face = "bold", color = if on then (if sel then rgb(0.58, 0.98, 0.72, 1) else rgb(0.46, 0.86, 0.60, 0.95))
 					else (if sel then rgb(1.0, 0.58, 0.56, 1) else rgb(0.92, 0.48, 0.48, 0.95)), align = "right" })
 			y += ROW_PITCH
 		end
@@ -1015,21 +1032,22 @@ local function draw_settings_screen(w: number, h: number)
 		local sel_row = SETTINGS_ROWS[settings_sel]
 		if sel_row ~= nil then detail = sel_row.detail
 		elseif settings_sel == SETTINGS_ABOUT then detail = "About Shrike - version, author, license, source" end
-		Draw.text(detail, w * 0.5, 834,
-			{ size = 19, color = rgb(0.66, 0.72, 0.82, 0.95), align = "center", max_width = w * 0.84 })
+		Draw.rect(w * 0.07, 686, w * 0.86, 76, rgb(1, 1, 1, 0.045))
+		Draw.text(detail, w * 0.5, 712,
+			{ size = 20, color = rgb(0.72, 0.78, 0.88, 0.98), align = "center", max_width = w * 0.80 })
 		local sel_reset = settings_sel == SETTINGS_RESET
 		local sel_about = settings_sel == SETTINGS_ABOUT
-		Draw.rect(w * 0.07, 866, w * 0.41, 52, if sel_reset then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
+		Draw.rect(w * 0.07, 792, w * 0.41, 58, if sel_reset then rgb(0.78, 0.32, 0.34, 0.45) else rgb(0.78, 0.32, 0.34, 0.16))
 		if sel_reset then
-			Draw.rect(w * 0.07, 866, 5, 52, rgb(1.0, 0.62, 0.60, 1))
+			Draw.rect(w * 0.07, 792, 5, 58, rgb(1.0, 0.62, 0.60, 1))
 		end
-		Draw.text("Reset all settings", w * 0.275, 879, { size = 20, face = "bold",
+		Draw.text("Reset all settings", w * 0.275, 808, { size = 21, face = "bold",
 			color = if sel_reset then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
-		Draw.rect(w * 0.52, 866, w * 0.41, 52, if sel_about then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
+		Draw.rect(w * 0.52, 792, w * 0.41, 58, if sel_about then rgb(0.32, 0.50, 0.72, 0.55) else rgb(1, 1, 1, 0.07))
 		if sel_about then
-			Draw.rect(w * 0.52, 866, 5, 52, rgb(0.55, 0.80, 1.0, 1))
+			Draw.rect(w * 0.52, 792, 5, 58, rgb(0.55, 0.80, 1.0, 1))
 		end
-		Draw.text("About Shrike", w * 0.725, 879, { size = 21, face = "bold",
+		Draw.text("About Shrike", w * 0.725, 808, { size = 22, face = "bold",
 			color = if sel_about then rgb(1, 1, 1, 1) else rgb(0.86, 0.92, 0.98, 0.92), align = "center" })
 	else
 		-- BETA page: unstable features only.
