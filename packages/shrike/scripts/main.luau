@@ -4,6 +4,7 @@
 -- fire/EMS, tow and all other logic live in modules under scripts/lib.
 
 local C = require("@/core")
+local Doors = require("@/doors")
 local D = require("@/data")
 local M = require("@/dispatch")
 local P = require("@/police")
@@ -455,9 +456,22 @@ local function unit_poll(u: Unit, ped: string)
 		end
 		local car = u.car
 		if not valid(car) or not valid(u.crew[1]) then M.finish(u, "lost on the way"); return end
-		local cx, cy = position(car :: string)
+		local cx, cy, cz = position(car :: string)
 		if cx == nil or cy == nil then return end
 		local flat = dist(cx, cy, ax, ay)
+		-- A car on an overpass above (or in a tunnel under) the scene has the
+		-- same flat distance on another level: it is not on scene until its
+		-- height matches the anchor's, or the terrain under the anchor when
+		-- you are upstairs or indoors (the anchor height is yours then).
+		local same_level = true
+		if cz ~= nil then
+			local on_z = math.abs(cz - az) <= 7.0
+			if not on_z then
+				local gz = C.ground_z(ax, ay)
+				on_z = gz ~= nil and math.abs(cz - gz) <= 7.0
+			end
+			same_level = on_z
+		end
 		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
 		local stopped = type(speed) ~= "number" or speed <= STOP_V
 		-- Fire / EMS stage outside the gunfire until the scene is safe.
@@ -494,7 +508,7 @@ local function unit_poll(u: Unit, ped: string)
 			or (stopped and flat <= stop_m + 10.0)
 		)
 		local other_stop = not stop_for_police and flat <= stop_m and (stopped or flat <= 14.0)
-		if police_stop or other_stop or (u.role == "tank" and flat <= 65.0) then
+		if (police_stop or other_stop or (u.role == "tank" and flat <= 65.0)) and same_level then
 			M.lights(car :: string, true, false) -- lights stay on, the siren stops
 			call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", car :: string, true) -- the car stays put
 			-- A fire engine's driver stays at the water cannon (OPT.cannon); a tank's driver stays in it.
@@ -515,23 +529,40 @@ local function unit_poll(u: Unit, ped: string)
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
 			end
 		else
+			-- Waypoint assault: a car that cannot get in (a closed gate, a yard,
+			-- a doorway) does not sit there pushing at it. Once the drive has
+			-- started (a few polls in, the crew is already in the car) a car
+			-- standing still near the waypoint means the way in is blocked: the
+			-- crew gets out at once with weapons drawn and walks in.
+			if u.distraction == true and OPT.assault ~= false and u.polls > 12
+				and flat <= 120.0 and type(speed) == "number" and speed <= 1.0
+				and u.role ~= "tank" and u.role ~= "air" then
+				u.slow_n = (u.slow_n or 0) + 1
+				if u.slow_n >= 4 and same_level then
+					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
+					return
+				end
+			else
+				u.slow_n = 0
+			end
 			-- The car reached the road nearest its target and cannot drive further
 			-- (indoors, off the road, a yard, or the waypoint's own road): they
 			-- get out here and walk the rest. A waypoint's road may be a long
 			-- walk away, so it allows the full walking distance.
 			local short_m = if u.distraction == true then STUCK_WALK_M else 110.0
-			if flat <= short_m and stopped and u.go_x ~= nil and u.go_y ~= nil
-				and dist(cx, cy, u.go_x, u.go_y) <= 15.0 and u.role ~= "tank" and u.role ~= "air" then
+			if same_level and flat <= short_m and stopped and u.go_x ~= nil and u.go_y ~= nil
+				and dist(cx, cy, u.go_x, u.go_y) <= 10.0 and u.role ~= "tank" and u.role ~= "air" then
 				M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
 				return
 			end
 			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
-				and dist(cx, cy, ax, ay) > 55.0 and (u.leg_at == nil or C.time.now - u.leg_at >= 3.0) then
-				u.leg_at = C.time.now
+				and dist(cx, cy, ax, ay) > 55.0 then
 				M.drive_to(u, ax, ay, az) -- the next leg toward you
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, ax, ay) > 20 then
 				M.drive_to(u, ax, ay, az) -- you moved: the new place
+				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
 			end
 			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
 			if u.prog_at == nil then
@@ -541,7 +572,8 @@ local function unit_poll(u: Unit, ped: string)
 				-- Below STUCK_M, or wedged against something (a gate, a fence) with
 				-- the engine pushing but barely any ground covered.
 				if moved < STUCK_M or (moved < 8.0 and type(speed) == "number" and speed <= 1.0) then
-					if u.repos_tried ~= true and u.distraction ~= true and u.role ~= "tank" and u.role ~= "air" then
+					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air"
+						and not (u.distraction == true and OPT.assault ~= false) then
 						u.repos_tried = true
 						if M.reposition(u, ax, ay, az) then
 							u.stuck_n = 0
@@ -553,11 +585,13 @@ local function unit_poll(u: Unit, ped: string)
 					end
 					u.stuck_n = (u.stuck_n or 0) + 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
-					-- A waypoint car does not teleport about: once it is wedged the
-					-- crew simply gets out and walks instead of trying again.
-					local bail_n = if u.distraction == true then 1 elseif quick then 1 else 3
+					local assault_wp = u.distraction == true and OPT.assault ~= false
+					local bail_n = if quick or assault_wp then 1 else 3
+					-- A waypoint's road may be a long walk away; a normal call
+					-- keeps the 7f8ec85 walk limit (160 m).
+					local bail_m = if u.distraction == true then STUCK_WALK_M else 160.0
 					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
-						if flat <= STUCK_WALK_M then
+						if same_level and flat <= bail_m then
 							-- Blocked by a gate, fence or jam: get out and walk the rest.
 							M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 							return
@@ -565,6 +599,12 @@ local function unit_poll(u: Unit, ped: string)
 							-- A fixed waypoint cannot move: sending the car on again
 							-- would only race the engine for another 3 minutes.
 							M.finish(u, string.format("the waypoint is out of reach (car stuck %.0f m away)", flat))
+							return
+						elseif not same_level then
+							-- The car is on another level (an overpass or in a tunnel)
+							-- and cannot get down to you: getting out up there would
+							-- only leave the crew stranded above the scene.
+							M.finish(u, string.format("the car could not reach your level (stuck %.0f m away)", flat))
 							return
 						end
 					end
@@ -612,8 +652,10 @@ local function unit_poll(u: Unit, ped: string)
 		end
 		-- A crew on foot after leaving a blocked car is still on its way in;
 		-- a distraction crew that got out up to WALK_M from the waypoint must
-		-- not count as having left it the moment the car stops there.
-		local away_m = if u.walked == true then STUCK_WALK_M + 10.0 else if u.distraction then WALK_M + 10.0 else AWAY_M
+		-- not count as having left it the moment the car stops there. A normal
+		-- call allows the walk limit it bailed out within (160 m).
+		local away_m = if u.walked == true then (if u.distraction then STUCK_WALK_M else 160.0) + 10.0
+			else if u.distraction then WALK_M + 10.0 else AWAY_M
 		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > away_m
 		local sc = u.scene
 		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
@@ -674,6 +716,7 @@ local officer_hits_at: { [string]: number } = {}
 local officer_hits: { [string]: number } = {}
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
+	Doors.tick()
 	U.app_tick()
 	U.contact_tick()
 	U.call_tick()

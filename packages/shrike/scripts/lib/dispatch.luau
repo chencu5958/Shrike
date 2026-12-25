@@ -131,6 +131,8 @@ type Unit = {
 	why_not: boolean?, -- ems: already logged why the named patient wasn't taken
 	site: any?, -- fixed {x,y,z} anchor (waypoint distraction / remote support)
 	distraction: boolean?, -- sent to a map waypoint; fights aggressively there
+	blind_n: number?, -- consecutive relay legs that had no road on them
+	blind_cap_logged: boolean?,
 }
 
 
@@ -505,35 +507,39 @@ end
 spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 	local base = if u.kind == "town" then SPAWN_M.town elseif u.kind == "rural" then SPAWN_M.rural else SPAWN_M.city
 	local turn = math.random() * math.pi * 2
-	-- First a road whose traffic already heads toward you (no U-turn around a
+	-- First a road on the scene's own level (not the overpass above it), then
+	-- first a road whose traffic already heads toward you (no U-turn around a
 	-- divider or up a ramp the wrong way); any road only if there is none.
-	for pass = 0, 1 do
-		for _, share in SPAWN_RINGS do
-			local r = base * share
-			for i = 0, 7 do
-				local a = turn + i * math.pi / 4
-				local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
-				local nx, ny, nz, h, turned = road(tx, ty, pz, px, py)
-				if (nx == nil or ny == nil or nz == nil) then
-					-- A map waypoint's height can be off the road data: retry at
-					-- the probe point's terrain height.
-					local gz = ground_z(tx, ty)
-					if gz ~= nil then nx, ny, nz, h, turned = road(tx, ty, gz, px, py) end
-				end
-				if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
-					and (pass == 1 or turned ~= true)
-					and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
-					local clear = true
-					for _, v in units do
-						if v ~= u and v.phase ~= "gone" and v.x ~= 0 and v.y ~= 0
-							and dist(nx, ny, v.x, v.y) < 25.0 then
-							clear = false
-							break
-						end
+	for level = 0, 1 do
+		for pass = 0, 1 do
+			for _, share in SPAWN_RINGS do
+				local r = base * share
+				for i = 0, 7 do
+					local a = turn + i * math.pi / 4
+					local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
+					local nx, ny, nz, h, turned = road(tx, ty, pz, px, py)
+					if (nx == nil or ny == nil or nz == nil) then
+						-- A map waypoint's height can be off the road data: retry at
+						-- the probe point's terrain height.
+						local gz = ground_z(tx, ty)
+						if gz ~= nil then nx, ny, nz, h, turned = road(tx, ty, gz, px, py) end
 					end
-					if clear then
-						u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
-						return true
+					if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
+						and (level == 1 or math.abs(nz - pz) <= 12.0)
+						and (pass == 1 or turned ~= true)
+						and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
+						local clear = true
+						for _, v in units do
+							if v ~= u and v.phase ~= "gone" and v.x ~= 0 and v.y ~= 0
+								and dist(nx, ny, v.x, v.y) < 25.0 then
+								clear = false
+								break
+							end
+						end
+						if clear then
+							u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
+							return true
+						end
 					end
 				end
 			end
@@ -543,7 +549,7 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 end
 
 local function scene_start(u: Unit, ped: string, px: number, py: number, pz: number)
-	u.scene = { acted = false, quiet_since = C.time.now, threats = {}, tasked = {}, suspect_task = {}, warn_at = {}, warn_force = {}, site = { x = px, y = py, z = pz },
+	u.scene = { acted = false, quiet_since = C.time.now, threats = {}, tasked = {}, task_target = {}, suspect_task = {}, warn_at = {}, warn_force = {}, site = { x = px, y = py, z = pz },
 		done = {}, patient = nil, drawn = {}, ready = {}, shot_at = {}, care_from = nil, step = 0, step_at = C.time.now, ignoring = false, ended = false,
 		search_from = C.time.now, anchors = {}, spot = {}, had_threat = false, backups = 0, joined = {},
 		heat = 0.0, heat_at = C.time.now, threat_heat = {}, pressed_s = 0.0, hurt_at = nil, officer_hp = {} }
@@ -560,6 +566,10 @@ scene_end = function(u: Unit, ped: string?)
 	table.clear(sc.drawn)
 end
 
+local RELAY_M = 120.0 -- leg length for targets the drive task would ignore (>150 m)
+local RELAY_BLIND_MAX = 3 -- legs in a row with no road on them (water, a field, a ridge)
+local LEVEL_M = 7.0 -- a car this far off the target's height is on another level
+
 local function drive_to(u: Unit, x: number, y: number, z: number)
 	local driver, car = u.crew[1], u.car
 	if valid(driver) and valid(car) then
@@ -570,33 +580,60 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			-- the road a car cannot drive to; aiming there made the driver loop).
 			-- A waypoint goes to its road even when that is a walk away: the crew
 			-- parks on the nearest road and walks in instead of driving at a
-			-- yard, gate or field it cannot cross. The waypoint's own map height
-			-- can miss the road search, so the robust lookup is used there.
-			local nx, ny, nz
-			if u.distraction == true then
-				nx, ny, nz = nearest_road(x, y, z)
-			else
-				nx, ny, nz = road(x, y, z, x, y)
+			-- yard, gate or field it cannot cross.
+			local nx, ny, nz = road(x, y, z, x, y)
+			-- A node on another level (an overpass above, a tunnel below) is not
+			-- the road to the target: retry at the terrain height and keep the
+			-- node that sits closest to the target's own level.
+			if nx ~= nil and ny ~= nil and nz ~= nil and math.abs(nz - z) > LEVEL_M then
+				local gz = ground_z(x, y)
+				if gz ~= nil then
+					local rx, ry, rz = road(x, y, gz, x, y)
+					if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - z) < math.abs(nz - z) then
+						nx, ny, nz = rx, ry, rz
+					end
+				end
 			end
-			local snap = if u.distraction == true then STUCK_WALK_M else 60.0
-			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= snap then
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= (if u.distraction == true then STUCK_WALK_M else 60.0) then
 				tx, ty, tz = nx, ny, nz
 			end
 		end
 		-- The game's drive task can ignore far targets (>150 m), so drive in
 		-- legs of about 120 m; the next leg is issued when the car gets there.
-		local carx, cary = position(car)
-		if carx ~= nil and cary ~= nil and dist(carx, cary, tx, ty) > 130.0 then
-			local d = dist(carx, cary, tx, ty)
-			local k = 120.0 / d
-			local ix, iy = carx + (tx - carx) * k, cary + (ty - cary) * k
-			-- Keep each leg on a road when one is near the 120 m mark: aiming at a
-			-- bare point across a field or a bay made the driver charge at it.
-			local nx, ny, nz = nearest_road(ix, iy, tz)
-			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, ix, iy) <= 60.0 then
-				tx, ty, tz = nx, ny, nz
+		local carx, cary, carz = position(car)
+		if carx ~= nil and cary ~= nil then
+			local far = dist(carx, cary, tx, ty)
+			if far <= 130.0 then
+				u.blind_n = 0
 			else
-				tx, ty = ix, iy
+				local k = RELAY_M / far
+				local ix, iy = carx + (tx - carx) * k, cary + (ty - cary) * k
+				-- A relay point in water, a field or on a ridge may have no road
+				-- near it. Its height is the terrain there, or the height along
+				-- the line from the car to the target, never the final target's
+				-- height (an airborne or underground point the driver ignores).
+				local rx, ry, rz = road(ix, iy, ground_z(ix, iy) or tz, tx, ty)
+				if rx ~= nil and ry ~= nil and rz ~= nil and dist(rx, ry, ix, iy) <= 35.0 then
+					tx, ty, tz = rx, ry, rz
+					u.blind_n = 0
+				else
+					-- Consecutive roadless legs mean the straight line is not a
+					-- driveable route (a bay, a river, a ridge): after a few of
+					-- them stop relaying and drive at the target's own road, so
+					-- the car cannot hop between the same bank points forever.
+					u.blind_n = (u.blind_n or 0) + 1
+					if u.blind_n <= RELAY_BLIND_MAX then
+						local iz = ground_z(ix, iy)
+						if iz == nil then
+							iz = if type(carz) == "number" then carz + (tz - carz) * k else tz
+						end
+						tx, ty, tz = ix, iy, iz
+					elseif not u.blind_cap_logged then
+						u.blind_cap_logged = true
+						log(string.format("%s unit: no road along the relay route, aiming straight for the target %.0f m away",
+							u.svc.key, far))
+					end
+				end
 			end
 		end
 		u.go_x, u.go_y = tx, ty

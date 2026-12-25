@@ -285,7 +285,9 @@ local JOIN_AGAIN_S = 4.0 -- nearby game-spawned police are pointed at the armed 
 -- As viDuty's backup officers (backup.luau fight_ready): AlwaysFight,
 -- CanChaseTargetOnFoot, CanFightArmedPedsWhenNotArmed, DisableFlee...; no
 -- AlwaysFlee, never flee, use cover, best ability, accuracy 55.
-local OFFICER_FIGHT = { 7, 17, 23, 141 }
+-- Combat attributes that make an officer close in and shoot (the trainer's
+-- guard set: 6, 7, 23, 36, 43, 61, 79, plus 17 and 141 for our crews).
+local OFFICER_FIGHT = { 6, 7, 17, 23, 36, 43, 61, 79, 141 }
 local ALWAYS_FLEE, NEVER_FLEE, USE_COVER = 8, 2, 102
 local FIRE_M = 40.0
 local HURT_SHARE = 0.95 -- people under this share of their health are patients (0.75 missed one at 67 of 150 live)

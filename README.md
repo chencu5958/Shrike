@@ -99,21 +99,25 @@ anchored to the waypoint, so walking away does not pull the officers off it.
 With the Waypoint assault setting on (default), they get out with weapons drawn
 and sweep 60 m around the waypoint plus 25 m around each officer (so they also
 see people inside a building they have entered). They go straight into combat
-(no hands-up warning) with anyone there who is armed or has a weapon in hand,
-in a gang/security relationship group, hostile to you or to the police
-(Shrike's officers run in the game's COP relationship group), or already
-shooting or fighting, then escalate through the normal backup / SWAT / NOOSE
-chain. Status rows mark waypoint units with `WP` and show where a unit is going
+(no hands-up warning) with anyone there who is not police - the assault clears
+the area - and otherwise with anyone who is armed or has a weapon in hand, in a
+gang/security relationship group, hostile to you or to the police (Shrike's
+officers run in the game's COP relationship group), or already shooting or
+fighting; they then escalate through the normal backup / SWAT / NOOSE chain.
+With the setting off, only the armed/gang/hostile checks flag targets. A shared
+door pool (two object checks per script tick at most) walks the object list
+around the waypoint or the building a crew is searching, unlocks and opens
+closed doors, and keeps the result in one map shared by every unit, so on-foot
+crews are not stopped by a shut gate or a locked door. Status rows mark waypoint units with `WP` and show where a unit is going
 (`to WP` / `to you`), and the dispatch card says why a press was refused (for
 example how many seconds remain on the 60-second rule). A waypoint unit's car
 drives to the nearest road to the waypoint (up to 280 m away) and the crew
 walks in from there, instead of driving off the road at the waypoint. If the
 car gets blocked on the way (a gate, a fence, a jam) they get out and walk the
 rest; the crew is kept walking to the waypoint before the search clock starts,
-so a long walk never sends them away early. Waypoint crews never probe or
-search building interiors; they sweep the street and the area around the
-marker. A wedged waypoint car gets out and walks on the first stuck check
-(about 6 s) instead of racing its engine. A waypoint with no road within reach (farther than
+so a long walk never sends them away early. A wedged car gets out and moves on
+foot once it has been stuck for a while (6 s without moving 3 m). A waypoint
+with no road within reach (farther than
 160 m from a road node, or farther than a unit can spawn from) still gets
 officers: they are spawned on foot at the waypoint itself, with no patrol car,
 and search and fight there like any other waypoint unit. The panel marks such a
@@ -216,7 +220,13 @@ Waypoint assault, K9 unit and Tank.
 - Jamming traffic: Shrike never deletes ambient world vehicles (their
   `DELETE_VEHICLE` crashes the game). Only the script-created Shrike car and
   crew are removed when a unit finishes, after clearing the occupants. A unit
-  that cannot move gets out and walks the rest of the way instead.
+  that cannot move gets out and walks the rest of the way instead. A car only
+  counts as on scene at the scene's own height: one on an overpass above (or
+  in a tunnel below) keeps routing instead of stopping overhead. Long drives
+  relay in 120 m road hops; a relay point with no road near it uses the
+  terrain height there, and after three roadless legs in a row the driver aims
+  straight at the target's road instead of hopping between the same bank
+  points.
 - SWAT/NOOSE advance by bounds (half the team moves while aiming, the other
   half engages); there are no standard CQB nodes to script from.
 - Tank and helicopter are script-driven with the game's own `TASK_*` natives;

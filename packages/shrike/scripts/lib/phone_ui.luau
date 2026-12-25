@@ -164,9 +164,16 @@ local BLOCK = {
 	0x308588E6, 0x22A3B800, 0x156F7119, -- back
 }
 
+-- One press registers once: just_pressed is already true only on the tick of
+-- the press, but a pad key that also arrives as its keyboard/game key (or a
+-- frame that runs the tick twice) must not count as a second press.
+local last_press_at = -9.0
 local function pressed(key: string, pad: string, game_key: string?): boolean
-	return vise.input.just_pressed(key) or vise.input.pad_just_pressed(pad :: any)
+	if C.time.now - last_press_at < 0.12 then return false end
+	local hit = vise.input.just_pressed(key) or vise.input.pad_just_pressed(pad :: any)
 		or (game_key ~= nil and vise.input.just_pressed(game_key))
+	if hit then last_press_at = C.time.now end
+	return hit
 end
 
 -- Enter or A (cross on a PlayStation pad) selects; R or B goes back.
@@ -691,11 +698,6 @@ local function draw_call_screen(w: number, h: number)
 	end
 	Draw.round_rect(w * 0.5 - 70, h - 230, 140, 108, 54, rgb(0.85, 0.22, 0.22, 1))
 	Draw.text("End", w * 0.5, h - 202, { size = 32, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
-	local pad = vise.input.pad_connected()
-	local keys = if call_state == "menu"
-		then (if pad then "A Select   B Hang up" else "Enter Select   R Hang up")
-		else (if pad then "B Hang up" else "R Hang up")
-	Draw.text(keys, w * 0.5, h - 84, { size = 25, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
 	Draw.set_alpha(1)
 end
 
@@ -732,9 +734,6 @@ local function draw_settings_screen(w: number, h: number)
 				{ size = 18, color = if sel then rgb(0.82, 0.90, 0.98, 0.98) else rgb(0.72, 0.76, 0.84, 0.95), max_width = w * 0.66 })
 			y += 110
 		end
-		local pad = vise.input.pad_connected()
-		Draw.text(if pad then "DPAD Choose  A Confirm  B Cancel" else "Up/Down  Enter Confirm  R Cancel",
-			w * 0.5, 660, { size = 22, color = rgb(0.72, 0.76, 0.84, 0.95), align = "center" })
 		return
 	end
 	Draw.text("SHRIKE", w * 0.5, 76, { size = 42, face = "bold", color = rgb(1, 1, 1, 1), align = "center" })
@@ -805,7 +804,7 @@ local function draw_settings_screen(w: number, h: number)
 		local wp = waypoint_info()
 		Draw.rect(w * 0.06, 796, w * 0.88, 100, rgb(1, 1, 1, 0.07))
 		Draw.text("DISPATCH", w * 0.10, 806, { size = 20, color = rgb(0.62, 0.72, 0.86, 1) })
-		Draw.text(if wp ~= nil then "Enter/A: you or waypoint" else "Enter/A: send police to you",
+		Draw.text(if wp ~= nil then "Send to you or waypoint" else "Send police to you",
 			w * 0.10, 836, { size = 22, face = "bold", color = rgb(1, 1, 1, 0.95) })
 		Draw.text(if wp ~= nil then "Waypoint " .. wp.label .. (if wp.reachable then "" else " (on foot)") else "No waypoint set",
 			w * 0.10, 869, { size = 19, color = if wp == nil then rgb(0.6, 0.63, 0.7, 0.85) elseif wp.reachable then rgb(0.75, 0.85, 0.98, 0.95) else rgb(0.98, 0.72, 0.5, 0.95) })
@@ -845,10 +844,6 @@ local function draw_settings_screen(w: number, h: number)
 		Draw.text("Reset all settings", w * 0.5, 879, { size = 22, face = "bold",
 			color = if sel then rgb(1, 1, 1, 1) else rgb(0.95, 0.62, 0.60, 0.95), align = "center" })
 	end
-	local pad = vise.input.pad_connected()
-	local keys = if panel_page == 1 then (if pad then "DPAD Page  B Close" else "Arrows Page  L/R Tab  R Close")
-		else (if pad then "DPAD Select  A Toggle  B Close" else "Enter Toggle  L/R Tab  R Close")
-	Draw.text(keys, w * 0.5, h - 64, { size = 22, color = rgb(0.7, 0.72, 0.78, 0.9), align = "center" })
 end
 
 local function call_draw(dt: number)

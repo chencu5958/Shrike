@@ -1,6 +1,7 @@
 local P = {}
 -- Shrike police: threat handling, active searching, passing police, backup/heat escalation, tank and air support.
 local C = require("@/core")
+local Doors = require("@/doors")
 local M = require("@/dispatch")
 type Unit = any
 local log = C.log
@@ -278,14 +279,11 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 				end
 				local gidx = base + i
 				local n = math.max(total, 1)
-				-- A waypoint crew sweeps the street and the area around the marker,
-				-- never building interiors: door-probing at a waypoint just made
-				-- them pace round a doorway instead of fighting.
-				local inside = u.distraction ~= true and inside_point(ax, ay, az)
+				local inside = inside_point(ax, ay, az)
 				-- Already in a building while the anchor is outside: keep
 				-- searching this building around where the officer is now,
 				-- instead of turning round and walking back to the street.
-				if u.distraction ~= true and inside_entity(o) and not inside then
+				if inside_entity(o) and not inside then
 					ax, ay, az = ox, oy, oz or az
 					inside = true
 				end
@@ -300,6 +298,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 						sc.inside_logged = true
 						log("police unit: searching inside a building")
 					end
+					Doors.request(ax, ay, az, 30.0)
 					-- First walk to the exact spot inside (same floor Z), then
 					-- move between rooms around it instead of standing outside.
 					local officer_inside = inside_entity(o)
@@ -325,7 +324,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					-- building nearby (interior probes), the rest fan out in
 					-- different directions on the street.
 					local door = nil
-					local doors = if u.distraction ~= true then nearby_interiors(ax, ay, az) else ({} :: any)
+					local doors = nearby_interiors(ax, ay, az)
 					if #doors > 0 and i % 2 == 1 then
 						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
 						for k = 0, #doors - 1 do
@@ -339,6 +338,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 						end
 					end
 					if door ~= nil then
+						Doors.request(door.x, door.y, door.z, 12.0)
 						if not sc.building_logged then
 							sc.building_logged = true
 							log("police unit: checking an enterable building nearby")
@@ -639,14 +639,24 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 	-- Everyone in range of the waypoint or of any officer on it: officers that
 	-- walked into a building see the people inside (at their own interior spot),
 	-- and a gang a little off the marker is still caught by the crew next to it.
-	-- Assault mode (option) sweeps a wider circle around the waypoint.
-	local reach = if OPT.assault ~= false then DISTRACTION_M + 15.0 else DISTRACTION_M
+	-- Assault mode (option) sweeps a wider circle around the waypoint, at the
+	-- terrain height too, and into the interior spots of the buildings there.
+	local assault = OPT.assault ~= false
+	local reach = if assault then DISTRACTION_M + 15.0 else DISTRACTION_M
 	local near_set: { [string]: boolean } = {}
-	for p in people_near(px, py, pz, reach, ped) do near_set[p] = true end
+	local function add_near(x: number, y: number, z: number, r: number)
+		for p in people_near(x, y, z, r, ped) do near_set[p] = true end
+	end
+	add_near(px, py, pz, reach)
+	local gz = C.ground_z(px, py)
+	if gz ~= nil and math.abs(gz - pz) > 2.0 then add_near(px, py, gz, reach) end
 	for _, o in officers do
 		local ox, oy, oz = position(o)
-		if ox ~= nil and oy ~= nil then
-			for p in people_near(ox, oy, oz or pz, 25.0, ped) do near_set[p] = true end
+		if ox ~= nil and oy ~= nil then add_near(ox, oy, oz or pz, if assault then 35.0 else 25.0) end
+	end
+	if assault then
+		for _, sp in nearby_interiors(px, py, pz) do
+			add_near(sp.x, sp.y, sp.z, 15.0)
 		end
 	end
 	local seen, fresh, targets = 0, 0, 0
@@ -694,6 +704,10 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 							if c == true then how = "in combat with police"; break end
 						end
 					end
+					-- Assault mode: attack the area itself. Anyone at the waypoint
+					-- who is not police is a target, like bodyguards told to clear
+					-- the place; with the setting off only the checks above apply.
+					if how == nil and OPT.assault ~= false then how = "in the area" end
 					if how ~= nil then hit = true end
 					if not hit and is_lead(u) then
 						-- What the game says about people at the waypoint who were
@@ -815,12 +829,19 @@ local function self_target(sc: any, o: string, ped: string, px: number, py: numb
 	return ok and los == true
 end
 
+-- TASK_COMBAT_PED arguments in this build (rage.tools layout): combatFlags 0,
+-- threatFlags 16 (advance and shoot rather than take cover), duration -1
+-- (until done, in ms — the trainer's working call), last arg 0.
+local COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION = 0, 16, -1
+-- TASK_COMBAT_PED's script task id in this build (the trainer pins it to 21).
+local FIGHT_TASK = 21
+
 local function task_self_def(sc: any, o: string, ped: string)
 	sc.self_task = sc.self_task or {}
 	if C.time.now - (sc.self_task[o] or -99) < 1.5 then return end
 	sc.self_task[o] = C.time.now
 	call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, 0, 0, 0, 0)
+	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
 end
 
 local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
@@ -845,6 +866,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- Waypoint assault (option): the crew gets out with weapons drawn and
 	-- sweeps the area hot, instead of only reacting to what the scan flagged.
 	if u.distraction == true and OPT.assault ~= false and u.role ~= "air" and u.role ~= "tank" then
+		-- Let the shared door pool open the way in (shared by every unit, a
+		-- couple of objects per tick so it never stalls a frame).
+		Doors.request(px, py, pz, 45.0)
 		local first = sc.assault_at == nil
 		if first then
 			sc.assault_at = C.time.now
@@ -937,6 +961,19 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if is_lead(u) then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
 		else
 			table.insert(list, p)
+		end
+	end
+	-- Weapons in hand when a fight is on: scripted patrol officers spawn with
+	-- the gun holstered, so the combat task alone left them empty-handed. Draw
+	-- the best weapon once at the first fight and re-ensure it now and then.
+	if u.svc.key == "police" and u.role ~= "air" and u.role ~= "tank" and #list > 0 then
+		local first = not sc.drawn_weapons
+		if first then
+			sc.drawn_weapons = true
+			if is_lead(u) and u.distraction ~= true then log("police unit: weapons out, engaging") end
+		end
+		for _, o in u.crew do
+			if alive(o) and (first or u.polls % 8 == 0) then draw_weapon(o :: string) end
 		end
 	end
 	if sc.player_assault == true and #list == 0 then
@@ -1046,30 +1083,6 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			u.doing = "warning an armed suspect"
 			return true
 		end
-		-- Crew that got out of a blocked car and is walking in: keep them walking
-		-- to the scene and only start the search timer once they are there, so a
-		-- long walk never burns the search window and sends them away early.
-		if u.walked == true then
-			local arrived = true
-			sc.walk_task = sc.walk_task or {}
-			for _, o in u.crew do
-				if alive(o) then
-					local ox, oy = position(o :: string)
-					if ox ~= nil and oy ~= nil and dist(ox, oy, px, py) > 25.0 then
-						arrived = false
-						if sc.walk_task[o] == nil or C.time.now - sc.walk_task[o] >= 8.0 then
-							sc.walk_task[o] = C.time.now
-							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o :: string, px, py, pz, 2.0, EMPTY_HANDLE, false, 0, -1.0)
-						end
-					end
-				end
-			end
-			if not arrived then
-				sc.search_from = C.time.now
-				u.doing = if u.distraction then "walking to the waypoint" else "walking to you"
-				return true
-			end
-		end
 		if C.time.now - sc.search_from < SEARCH_S then
 			search_poll(u, px, py, pz)
 			u.doing = if sc.acted then "searching" else "looking around"
@@ -1115,7 +1128,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 								log("police unit: an idle game police officer was sent at the shooters")
 								call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false)
 								call("AUDIO::STOP_PED_SPEAKING", "h,b->", p, true)
-								call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, 0, 0, 0, 0)
+								call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
 							end
 						end
 					end
@@ -1151,7 +1164,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				sc.drawn[p] = C.time.now
 				-- Their own reactions off, so they keep to the officer rather than going back to you.
 				call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
-				call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, 0, 0, 0, 0)
+				call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, best, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
 			end
 		end
 	end
@@ -1301,6 +1314,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- With live threats, every officer fights; searching buildings only starts
 	-- in the #list == 0 branch above once the shooting is over.
 	sc.searcher = sc.searcher or {}
+	sc.task_target = sc.task_target or {}
 	local ncrew = #u.crew
 	local engage_slots = ncrew
 	local searchers: { [string]: boolean } = {}
@@ -1339,24 +1353,38 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						if d < best_d then best, best_d = p, d end
 					end
 				end
-				-- Spread officers across different threats instead of all piling on one.
-				if #cands > 1 then
+				-- Spread officers across different threats instead of all piling on
+				-- one, but keep an officer's target while it is still an active
+				-- threat: swapping as threats jostle re-issues the combat task and
+				-- the officer never gets to fire.
+				local keep = sc.task_target[ok]
+				if keep ~= nil and sc.threats[keep] ~= nil then
+					best = keep
+				elseif #cands > 1 then
 					table.sort(cands, function(a: any, b: any): boolean return a.d < b.d end)
 					best = cands[((i - 1) % #cands) + 1].p
 				end
 				if best ~= nil then
 					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
 					if shooting == true then sc.shot_at[o] = C.time.now end
-					local _, fighting = call("PED::IS_PED_IN_COMBAT", "h,h->b", o, best)
+					local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", o, FIGHT_TASK)
+					local fight_running = ok_ts and type(ts) == "number" and ts <= 2
 					local since = C.time.now - (sc.tasked[o] or -99)
-					-- Again when: not fighting the nearest, stood without firing (froze), or now and then.
+					-- Again when: the target changed, no combat task is running,
+					-- or the running one stalled (nothing fired for STALL_S).
+					-- Never re-issue a running task on the same target: that
+					-- restarts it and the AI never gets to aim and fire (the
+					-- trainer's fighter tick does the same check with task 21).
 					local stalled = since >= STALL_S and C.time.now - (sc.shot_at[o] or -99) >= STALL_S
-					if (fighting ~= true and since >= ENGAGE_AGAIN_S) or stalled or since >= RETARGET_S then
+					local retarget = sc.task_target[o] ~= best
+					if retarget or (not fight_running and since >= ENGAGE_AGAIN_S)
+						or (fight_running and stalled and since >= RETARGET_S) then
 						sc.tasked[o] = C.time.now
+						sc.task_target[o] = best
 						call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 						-- Native combat task handles cover, firing and closing in;
 						-- the old aiming-walk task often advanced without shooting.
-						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, 0, 0, 0, 0)
+						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
 					end
 				end
 			end
