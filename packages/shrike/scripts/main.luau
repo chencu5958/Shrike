@@ -121,6 +121,8 @@ local K9_MODEL = "0x9358E3A84ADD3C63" -- Belgian Malinois (VISE ped catalog)
 -- sends it at live threats or keeps it with the handler.
 local function k9_tick(u: Unit)
 	if OPT.k9 ~= true or (u.role ~= "swat" and u.role ~= "noose") then return end
+	-- Coast Guard boats are officers only: no K9 on a boat, as in the game.
+	if u.boat == true or u.role == "boat" then u.k9_done = true; return end
 	if u.k9_done == true then return end
 	if u.k9 ~= nil then
 		if not valid(u.k9) or not alive(u.k9) then
@@ -138,15 +140,26 @@ local function k9_tick(u: Unit)
 	if handler == nil then return end
 	local hx, hy, hz = position(handler)
 	if hx == nil or hy == nil or hz == nil then return end
+	-- Wait until the handler is on dry land: a dog brought out in the water
+	-- cannot move or follow (NOOSE/SWAT boats land first).
+	if M.in_water(hx, hy, hz) then return end
 	local kind = C.ped_type
 	if kind == nil then return end
 	if u.k9_at == nil then
+		-- Bring the dog out on dry ground beside the handler (the first dry
+		-- heading wins), not in the water next to a shoreline or a pier edge.
+		local kx, ky = hx + 1.4, hy
+		for i = 0, 7 do
+			local a = i * math.pi / 4
+			local sx, sy = hx + math.cos(a) * 1.6, hy + math.sin(a) * 1.6
+			if not M.in_water(sx, sy, hz) then kx, ky = sx, sy; break end
+		end
 		u.k9_hx, u.k9_hy, u.k9_hz = hx, hy, hz
 		u.k9_before = near(kind, hx, hy, hz, FIND_M)
 		u.k9_at = u.polls
 		u.k9_model = K9_MODEL
 		call("STREAMING::REQUEST_MODEL", "u64->", K9_MODEL)
-		call("VISE::_CREATE_PED", "u64,v3,f32->i32", K9_MODEL, hx + 1.4, hy, hz, u.heading)
+		call("VISE::_CREATE_PED", "u64,v3,f32->i32", K9_MODEL, kx, ky, hz, u.heading)
 		log(string.format("%s unit: a police dog is being brought out", u.role == "noose" and "NOOSE" or "SWAT"))
 		return
 	end
@@ -155,7 +168,6 @@ local function k9_tick(u: Unit)
 			u.k9 = p
 			u.k9_before = nil
 			M.show_crew(p, "k9", 1)
-			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
 			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
 			log(string.format("%s unit: K9 police dog on scene with the handler", u.role == "noose" and "NOOSE" or "SWAT"))
 			return
@@ -331,7 +343,7 @@ local function unit_poll(u: Unit, ped: string)
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
 		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
 		if u.refused ~= nil and u.polls - u.refused < 4 then return end
-		if u.role == "boat" then
+		if u.role == "boat" or u.boat == true then
 			-- Coast Guard: starts on open water near the scene, not on a road.
 			if not M.spawn_water_point(u, ax, ay, az) then
 				if u.polls > 20 then M.finish(u, "no water found near the scene") end
@@ -464,8 +476,8 @@ local function unit_poll(u: Unit, ped: string)
 				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
-				if svc.key ~= "tow" and u.role ~= "boat" then M.lights(car :: string, true, true) end
-				if u.role == "boat" then M.boat_drive(u, ax, ay, az) else M.drive_to(u, ax, ay, az) end
+				if svc.key ~= "tow" and u.role ~= "boat" and u.boat ~= true then M.lights(car :: string, true, true) end
+				if u.role == "boat" or u.boat == true then M.boat_drive(u, ax, ay, az) else M.drive_to(u, ax, ay, az) end
 				u.phase, u.polls = "drive", 0
 				u.doing = if u.distraction then "to waypoint" elseif u.site ~= nil then "to the scene" else "to you"
 				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
@@ -493,7 +505,7 @@ local function unit_poll(u: Unit, ped: string)
 			T.tow_poll(u, ped, px, py, pz)
 			return
 		end
-		if u.role == "boat" then
+		if u.role == "boat" or u.boat == true then
 			M.boat_poll(u, ped, ax, ay, az)
 			return
 		end
@@ -731,7 +743,11 @@ local function unit_poll(u: Unit, ped: string)
 		-- call allows the walk limit it bailed out within (160 m).
 		local away_m = if u.walked == true then (if u.distraction then STUCK_WALK_M else 160.0) + 10.0
 			else if u.distraction then WALK_M + 10.0 else AWAY_M
-		local far = cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > away_m
+		-- Chasing a fleeing suspect in the car takes the crew away from the
+		-- scene anchor on purpose: do not call that "left the scene" while the
+		-- chase is on (nor for 30 s after catching up, so they can search there).
+		local chasing = u.pursuit ~= nil or (u.pursuit_hold ~= nil and C.time.now < u.pursuit_hold)
+		local far = not chasing and cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > away_m
 		local sc = u.scene
 		local quiet_for = if sc.acted then QUIET_AFTER_S else NOTHING_S
 		local done = not busy and C.time.now - sc.quiet_since >= quiet_for
@@ -758,7 +774,7 @@ local function unit_poll(u: Unit, ped: string)
 			-- drives over to join that scene as a backup unit instead of leaving.
 			-- The other scene keeps its own lead, heat and calls; this crew just
 			-- fights there (and shows under that scene in the panel).
-			if svc.key == "police" and done and u.role ~= "air" and u.role ~= "tank" and u.role ~= "boat" and valid(u.car) then
+			if svc.key == "police" and done and u.role ~= "air" and u.role ~= "tank" and u.role ~= "boat" and u.boat ~= true and valid(u.car) then
 				local ccx, ccy = position(u.car :: string)
 				local crew_near = false
 				for _, p in u.crew do
@@ -821,7 +837,7 @@ local function unit_poll(u: Unit, ped: string)
 		if not valid(driver) or not valid(car) then M.finish(u, "gone"); return end
 		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
 		if (ok and seated == true) or u.polls > 50 then
-			if u.role == "boat" then
+			if u.role == "boat" or u.boat == true then
 				M.finish(u, "sailing off")
 				return
 			end
@@ -850,6 +866,34 @@ local start_cleared, last_assault_at = false, -99.0
 local officer_hp_seen: { [string]: number } = {}
 local officer_hits_at: { [string]: number } = {}
 local officer_hits: { [string]: number } = {}
+-- Calm-down watchdog for the game's own police (not the Shrike crews): while
+-- the player has no wanted level and has not attacked anyone recently, nearby
+-- game cops that are still fighting the player are pulled off and their alert
+-- meter is reset. The police-ignore flag is only held while a game cop is
+-- actually fighting the player (or was pulled off moments ago): left on all the
+-- time it makes the law system ignore the player and drop wanted levels. Without
+-- this the engine's cop AI occasionally keeps a grudge (a filled alert meter or
+-- an old combat task) after the stars are gone.
+local police_ignoring = false
+local calm_cops: { [string]: number } = {}
+local calm_log_at, calm_pull_log_at = -99.0, -99.0
+
+-- Raise the player's wanted level with the game's police actually responding:
+-- the calm watchdog's ignore flag (and event blocking on pulled cops) must be
+-- off first, otherwise the law system drops the incident and no cop comes.
+local function raise_wanted(ped: string, lvl: number)
+	if police_ignoring then
+		police_ignoring = false
+		call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+	end
+	for p, _at in calm_cops do
+		if alive(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+	end
+	table.clear(calm_cops)
+	call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
+	call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl)
+end
+
 vise.on_tick(function(dt: number)
 	C.time.now += if type(dt) == "number" and dt > 0 and dt < 1 then dt else 0.016
 	U.app_tick()
@@ -904,6 +948,99 @@ vise.on_tick(function(dt: number)
 			for h in pairs(officer_hits) do
 				if not live_officers[h] then officer_hits[h] = nil end
 			end
+			-- Calm-down watchdog for the game's own police.
+			do
+				local now_c = C.time.now
+				local _, wlc = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+				local wanted_c = if type(wlc) == "number" then wlc else 0
+				local bx, by, bz = position(ped)
+				local game_cops: { string } = {}
+				if bx ~= nil and by ~= nil and bz ~= nil then
+					for _, p in C.people_near(bx, by, bz, 60.0, ped) do
+						if alive(p) and not live_officers[p] then
+							local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+							if cop == true then game_cops[#game_cops + 1] = p end
+						end
+					end
+				end
+				-- The player hit a game cop: same rule as the crews (2 stars, the
+				-- calm window ends), so the ignore flag cannot be used as cover.
+				local hit_cop = false
+				for _, p in game_cops do
+					local okh, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
+					if okh and hit == true then
+						call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", p)
+						hit_cop = true
+					end
+				end
+				if hit_cop then
+					last_assault_at = now_c
+					if OPT.wanted_punish and wanted_c < 2 then
+						raise_wanted(ped, 2)
+						wanted_c = 2
+						log("player attacked a game police officer: wanted level 2")
+					end
+				end
+				local calm = wanted_c == 0 and now_c - last_assault_at >= 3.0
+				if calm then
+					local pulled = 0
+					local fighting = false
+					for _, p in game_cops do
+						call("PED::SET_PED_ALERTNESS", "h,i32->", p, 0)
+						local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+						local _, c2 = call("PED::IS_PED_IN_COMBAT", "h,h->b", ped, p)
+						if c == true or c2 == true then
+							fighting = true
+							call("TASK::CLEAR_PED_TASKS", "h,b->", p, false)
+							call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
+							calm_cops[p] = now_c
+							pulled += 1
+						end
+					end
+					-- The ignore flag is only held while a game cop is actually
+					-- fighting the player (or was pulled off moments ago). Left on
+					-- all the time, the law system ignores the player and drops
+					-- every wanted level (and new crimes never get a response).
+					local hold = fighting
+					if not hold then
+						for p, at in calm_cops do
+							if now_c - at <= 6.0 and alive(p) then hold = true; break end
+						end
+					end
+					if hold then
+						if not police_ignoring then
+							police_ignoring = true
+							call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, true)
+							if now_c - calm_log_at >= 10.0 then
+								calm_log_at = now_c
+								log("wanted guard: pulled the game's police off the player (no wanted level)")
+							end
+						end
+					elseif police_ignoring then
+						police_ignoring = false
+						call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+					end
+					if pulled > 0 and now_c - calm_pull_log_at >= 5.0 then
+						calm_pull_log_at = now_c
+						log(string.format("wanted guard: pulled %d game police officer(s) off the player (no wanted level)", pulled))
+					end
+					for p, at in calm_cops do
+						if now_c - at > 30.0 or not alive(p) then
+							if alive(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+							calm_cops[p] = nil
+						end
+					end
+				else
+					if police_ignoring then
+						police_ignoring = false
+						call("PLAYER::SET_POLICE_IGNORE_PLAYER", "h,b->", ped, false)
+					end
+					for p, _at in calm_cops do
+						if alive(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+					end
+					table.clear(calm_cops)
+				end
+			end
 			P.lead_tick()
 			C.prune_incidents()
 			D.fit_looks()
@@ -927,7 +1064,12 @@ vise.on_tick(function(dt: number)
 			local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", ped)
 			local now = C.time.now
 			for _, u in active do
-				if u.svc.key == "police" then
+				local is_police = u.svc.key == "police"
+				-- Medics and firefighters are protected too: hurting or killing
+				-- them is a major offence (2 stars for a hit, 3 for a downed
+				-- one) and turns the responding officers of that scene on you.
+				local is_medic = u.svc.key == "ems" or u.svc.key == "fire"
+				if is_police or is_medic then
 					for _, o in u.crew do
 						if o ~= nil and valid(o) then
 							local ok, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, ped, false, false)
@@ -944,14 +1086,29 @@ vise.on_tick(function(dt: number)
 							officer_hp_seen[hs] = if type(hnow) == "number" then hnow else hprev
 							if (ok and hit == true) or by_car then
 								call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", o)
-								if by_car or (in_veh == true and shooting ~= true) then
+								if is_medic then
+									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
+										last_assault_at = now
+										local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+										local cur = if type(w) == "number" then w else 0
+										local lvl = math.max(cur, if not alive(o) or dmg >= 20.0 then 3 else 2)
+										if lvl > cur then raise_wanted(ped, lvl) end
+										log(string.format("player attacked the medics/firefighters: wanted level %d", lvl))
+									end
+									for _, v in active do
+										if v.svc.key == "police" and v.incident == u.incident and v.scene ~= nil then
+											v.scene.player_assault = true
+											v.scene.player_attacked_at = now
+										end
+									end
+								elseif by_car or (in_veh == true and shooting ~= true) then
 									officer_hits[hs] = 0
 									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 										last_assault_at = now
 										local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 										local cur = if type(w) == "number" then w else 0
 										local lvl = math.max(cur, 1)
-										if lvl > cur then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl) end
+										if lvl > cur then raise_wanted(ped, lvl) end
 										log(string.format("player hit the responding officers: wanted level %d (warning)", lvl))
 									end
 								else
@@ -969,7 +1126,7 @@ vise.on_tick(function(dt: number)
 											local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 											local cur = if type(w) == "number" then w else 0
 											local lvl = math.max(cur, 2)
-											if lvl > cur then call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl) end
+											if lvl > cur then raise_wanted(ped, lvl) end
 											wanted_ok = lvl >= 1
 											log(string.format("player attacked the responding officers: wanted level %d", lvl))
 										else

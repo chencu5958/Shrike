@@ -425,6 +425,105 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 	end
 end
 
+-- Fleeing suspects: when the shooting stops but a fresh suspect lead is far
+-- away (they ran or drove off), the crew gets back into its car and drives
+-- after the nearest one instead of walking. On arrival, or if they are lost,
+-- the normal search / fight code takes over again. Returns true while driving.
+local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolean
+	local sc = u.scene
+	local now = C.time.now
+	-- The tank is too slow to chase anyone; the helicopter chases in air_poll.
+	if u.role == "air" or u.role == "tank" then return false end
+	local car = u.car
+	if car == nil or not valid(car) then return false end
+	local driver = u.crew[1]
+	if driver == nil or not alive(driver) then return false end
+	local dx, dy = position(driver)
+	local cx, cy = position(car)
+	if dx == nil or dy == nil or cx == nil or cy == nil then return false end
+	local is_boat = u.role == "boat" or u.boat == true
+	-- Nearest recent suspect lead far enough from the crew to be worth chasing.
+	-- A live ped is only followed while the crew has line of sight to it;
+	-- otherwise the stored last-seen spot is used (no wallhack tracking).
+	local tx, ty, tz, best_d, seen_ped = nil, nil, nil, math.huge, nil
+	for _, l in leads_of(u) do
+		if now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then
+			local lx, ly, lz = l.x, l.y, l.z
+			local seen = nil
+			if l.ped ~= nil and valid(l.ped) and alive(l.ped) then
+				local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", driver, l.ped, true, true)
+				if los == true then
+					local x, y, z = position(l.ped)
+					if x ~= nil and y ~= nil then lx, ly, lz = x, y, z or lz; seen = l.ped end
+				end
+			end
+			local d = dist(dx, dy, lx, ly)
+			if d > 50.0 and d < best_d then tx, ty, tz, best_d, seen_ped = lx, ly, lz, d, seen end
+		end
+	end
+	if tx == nil then
+		u.pursuit = nil
+		return false
+	end
+	-- Coast Guard boat: only chases along the water (a suspect in the water or
+	-- on another boat); the crew stays aboard and the gunner fires from it.
+	if is_boat then
+		if not M.in_water(tx, ty, tz) then
+			u.pursuit = nil
+			return false
+		end
+		u.pursuit = { tx = tx, ty = ty, tz = tz }
+		if u.polls % 8 == 0 then M.boat_drive(u, tx, ty, tz) end
+		if u.polls % 4 == 0 and seen_ped ~= nil and valid(u.crew[2]) then
+			call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", u.crew[2], seen_ped, 2.0)
+		end
+		if is_lead(u) and u.pursuit_logged ~= true then
+			u.pursuit_logged = true
+			log("coast guard: chasing a fleeing suspect on the water")
+		end
+		return true
+	end
+	local living: { string } = {}
+	for _, o in u.crew do
+		if alive(o) then table.insert(living, o :: string) end
+	end
+	if #living == 0 then return false end
+	local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
+	if seated == true then
+		u.pursuit = { tx = tx, ty = ty, tz = tz }
+		if best_d <= 28.0 then
+			-- Caught up: get out and take them on foot.
+			for _, o in living do
+				call("TASK::TASK_LEAVE_VEHICLE", "h,h,i32,h,u64,i32->", o, car, 0, EMPTY_HANDLE, 0, 0)
+			end
+			u.pursuit = nil
+			u.pursuit_hold = now + 30.0
+			sc.search_from = now
+			sc.anchors[1] = { tx, ty, tz }
+			if is_lead(u) then log("police unit: caught up with the fleeing suspect, getting out") end
+			return false
+		end
+		if u.polls % 4 == 0 then M.drive_to(u, tx, ty, tz) end
+		return true
+	end
+	-- Not in the car: only chase if the car is parked close by.
+	if dist(dx, dy, cx, cy) > 60.0 then
+		u.pursuit = nil
+		return false
+	end
+	if u.pursuit == nil then
+		u.pursuit = { tx = tx, ty = ty, tz = tz }
+		if is_lead(u) then log("police unit: getting back in the car to chase a fleeing suspect") end
+	end
+	if u.polls % 4 == 0 then
+		for i, o in living do
+			local seat = if i == 1 then -1 else i - 2
+			call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", o, car, -1, seat, 2.0, 1)
+		end
+	end
+	return true
+end
+
 -- Peds fighting the player or any officer, or shooting, remembered for a few seconds.
 local function hot_near(u: Unit, ped: string, px: number, py: number, pz: number, radius: number): { [string]: number }
 	u.hot = u.hot or {}
@@ -517,12 +616,13 @@ local function tank_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 end
 
 -- Fly the helicopter to a point over you (mission 4: follow/hold there).
-local function heli_task(u: Unit, px: number, py: number, pz: number, speed: number)
+local function heli_task(u: Unit, px: number, py: number, pz: number, speed: number, target_ped: string?)
 	local pilot, car = u.crew[1], u.car
 	if valid(pilot) and valid(car) then
 		-- Mission 4 follows a target entity: give it the player on a normal call;
-		-- a distraction helicopter holds over the waypoint instead.
-		local target = (if u.site ~= nil then EMPTY_HANDLE else (me() or EMPTY_HANDLE))
+		-- a distraction helicopter holds over the waypoint instead. A chase
+		-- passes the fleeing suspect as target_ped.
+		local target = target_ped or (if u.site ~= nil then EMPTY_HANDLE else (me() or EMPTY_HANDLE))
 		call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
 			pilot, car, EMPTY_HANDLE, target, px, py, pz, 4, speed, 20.0, -1.0, 80.0, 40.0, 10,
 			0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -566,6 +666,50 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		end
 		return true
 	end
+	-- Nobody to shoot: chase a fleeing suspect lead. The aircrew only keeps
+	-- following the live ped while it has line of sight from the helicopter;
+	-- otherwise it flies to the last seen spot and looks around there (no
+	-- wallhack tracking).
+	local now2 = C.time.now
+	local hx2, hy2 = position(car :: string)
+	local lead, lead_d = nil, math.huge
+	if hx2 ~= nil and hy2 ~= nil then
+		for _, l in leads_of(u) do
+			if now2 - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then
+				local lx, ly, lz = l.x, l.y, l.z
+				local seen = nil
+				if l.ped ~= nil and valid(l.ped) and alive(l.ped) then
+					local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, l.ped, true, true)
+					if los == true then
+						local x, y, z = position(l.ped)
+						if x ~= nil and y ~= nil then lx, ly, lz = x, y, z or lz; seen = l.ped end
+					end
+				end
+				local d = dist(hx2, hy2, lx, ly)
+				if d > 35.0 and d < lead_d then
+					lead, lead_d = { x = lx, y = ly, z = lz, ped = seen, d = d }, d
+				end
+			end
+		end
+	end
+	if lead ~= nil then
+		sc.acted, sc.quiet_since = true, C.time.now
+		u.pursuit = { tx = lead.x, ty = lead.y, tz = lead.z }
+		u.doing = "chasing a fleeing suspect from the air"
+		if u.polls % 8 == 0 then
+			heli_task(u, lead.x, lead.y, lead.z + 25.0, 22.0, (if lead.ped ~= nil then lead.ped else EMPTY_HANDLE))
+		end
+		if lead.d <= 45.0 and lead.ped ~= nil then
+			for i = 2, #u.crew do
+				local g = u.crew[i]
+				if alive(g) then
+					call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", g, lead.ped, 2.0)
+				end
+			end
+		end
+		return true
+	end
+	u.pursuit = nil
 	u.doing = if sc.acted then "searching from the air" else "overhead"
 	return C.time.now - sc.quiet_since < SEARCH_S
 end
@@ -1000,21 +1144,25 @@ local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number
 	end
 end
 
--- Player self-defence stays outside the gang threat list and heat: only
--- officers within 25 m with line of sight return fire for a few seconds after
--- the player hurts them, and they stop once the player is more than 40 m away.
+-- Player self-defence stays outside the gang threat list and heat: after the
+-- player hurts officers, officers within 25 m with line of sight return fire.
+-- While the player is actually wanted for it (stars on), they keep at it and
+-- pursue up to 70 m instead of stopping at 40 m, so a wanted player is chased.
 local function self_target(sc: any, o: string, ped: string, px: number, py: number): boolean
 	if sc.player_assault ~= true then return false end
 	-- Dispatch call: only turn on the player while he outguns (or matches) the
 	-- other people in the fight; if the other shooters carry more firepower the
 	-- crew finishes them first, then deals with the player.
 	if sc.player_ok ~= true then return false end
-	if C.time.now - (sc.player_attacked_at or -99) > 4.0 then return false end
+	local chasing = (sc.player_wanted or 0) > 0
+	local fresh = C.time.now - (sc.player_attacked_at or -99) <= 4.0
+	if not fresh and not chasing then return false end
 	local ox, oy = position(o)
 	if ox == nil or oy == nil then return false end
 	local d = dist(ox, oy, px, py)
 	sc.self_task = sc.self_task or {}
-	if d > 40.0 then
+	local drop = if chasing then 75.0 else 40.0
+	if d > drop then
 		if sc.self_task[o] ~= nil then
 			sc.self_task[o] = nil
 			sc.tasked[o] = nil
@@ -1022,7 +1170,7 @@ local function self_target(sc: any, o: string, ped: string, px: number, py: numb
 		end
 		return false
 	end
-	if d > 25.0 then return false end
+	if d > (if chasing then 70.0 else 25.0) then return false end
 	local ok, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", o, ped, true, true)
 	return ok and los == true
 end
@@ -1121,8 +1269,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- the officers: a wanted level alone (from other crimes) or old stars must
 	-- not make the crew turn on the player. Each poll checks the kind of
 	-- evidence: player in combat with an officer, or an officer's last damage
-	-- dealt by the player. When the wanted level is gone, or the evidence is
-	-- stale (6 s), stop fighting the player and go back to the unit's job.
+	-- dealt by the player. Once the player attacked them they keep on him while
+	-- he is wanted; when the wanted level is gone they go back to the unit's job.
 	if sc.player_assault == true then
 		-- Fighting the player for real: the engine's own reactions are wanted.
 		if sc.calm == true then
@@ -1133,6 +1281,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 		local _, wl = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
 		local wl_now = if type(wl) == "number" then wl else 0
+		sc.player_wanted = wl_now
 		local attacking = false
 		for _, o in u.crew do
 			if alive(o) then
@@ -1144,9 +1293,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 		if attacking then sc.player_attacked_at = C.time.now end
-		local fresh = C.time.now - (sc.player_attacked_at or -99) <= 6.0
-		if wl_now == 0 or not fresh then
+		-- Once the player attacked the officers, they stay on him while he is
+		-- wanted (stars on): that is the chase. The stars clearing ends it.
+		if wl_now == 0 then
 			sc.player_assault = false
+			sc.player_wanted = nil
 			sc.player_ok = nil
 			sc.self_task = {}
 			sc.tasked = {}
@@ -1160,12 +1311,12 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					-- re-issuing a fight against the player from damage memory
 					-- after the stars are gone. Script tasks still run.
 					call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", os, true)
+					-- Reset the alert meter so a filled one cannot restart the fight.
+					call("PED::SET_PED_ALERTNESS", "h,i32->", os, 0)
 				end
 			end
 			if is_lead(u) then
-				local why_msg = if wl_now == 0 then "police unit: wanted cleared, back to the job"
-					else "police unit: player no longer attacking the officers, back to the job"
-				log(why_msg)
+				log("police unit: wanted cleared, back to the job")
 			end
 		end
 	end
@@ -1183,6 +1334,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					if sc.calm ~= true then
 						call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", os, true)
 					end
+					call("PED::SET_PED_ALERTNESS", "h,i32->", os, 0)
 					local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", os, ped)
 					if c == true then
 						call("TASK::CLEAR_PED_TASKS", "h,b->", os, false)
@@ -1415,33 +1567,40 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			return true
 		end
 	end
-	-- K9 attached to SWAT/NOOSE: charge the nearest live threat; once the
-	-- shooting is over, go back to the handler so the dog stays on its leash.
+	-- K9 attached to SWAT/NOOSE: stays with its handler and charges a live
+	-- threat only when it is close (within 45 m of the dog and 60 m of the
+	-- handler); otherwise it follows the handler. The old version only ever
+	-- gave the follow task when the threat list was empty, so while a fight was
+	-- on (or the dog was spawned in water) it stood still.
 	if u.k9 ~= nil and valid(u.k9) and alive(u.k9) then
 		local dog = u.k9 :: string
 		local handler = nil
 		for _, o in u.crew do
 			if alive(o) then handler = o :: string; break end
 		end
-		if #list > 0 then
-			local dx, dy = position(dog)
-			local best, best_d = nil, math.huge
-			if dx ~= nil and dy ~= nil then
-				for _, p in list do
-					local x, y = position(p)
-					if x ~= nil and y ~= nil then
-						local d = dist(dx, dy, x, y)
-						if d < best_d then best, best_d = p, d end
-					end
+		local dx, dy = position(dog)
+		local hx, hy = nil, nil
+		if handler ~= nil then hx, hy = position(handler) end
+		local best, best_d = nil, math.huge
+		if #list > 0 and dx ~= nil and dy ~= nil then
+			for _, p in list do
+				local x, y = position(p)
+				if x ~= nil and y ~= nil then
+					local d = dist(dx, dy, x, y)
+					if d < best_d then best, best_d = p, d end
 				end
 			end
-			if best ~= nil and C.time.now - (sc.k9_at or -99.0) >= 2.0 then
+		end
+		local charge = best ~= nil and dx ~= nil and dy ~= nil and hx ~= nil and hy ~= nil
+			and best_d <= 45.0 and dist(dx, dy, hx, hy) <= 60.0
+		if charge then
+			if C.time.now - (sc.k9_at or -99.0) >= 2.0 then
 				sc.k9_at = C.time.now
 				call("TASK::TASK_COMBAT_ANIMAL_CHARGE_PED", "h,h,i32,i32->", dog, best, 0, 0)
 			end
-		elseif handler ~= nil and C.time.now - (sc.k9_at or -99.0) >= 3.0 then
+		elseif handler ~= nil and C.time.now - (sc.k9_at or -99.0) >= 2.5 then
 			sc.k9_at = C.time.now
-			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", dog, handler, -1, 2.0, 2.0)
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", dog, handler, -1, 1.5, 3.0)
 		end
 	end
 	if #list == 0 then
@@ -1453,6 +1612,43 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			sc.had_threat = false
 			sc.search_from = C.time.now -- lost them: search again from where they were last seen
 			if is_lead(u) then log("police unit: searching for the ones that got away") end
+		end
+		-- Suspects fled: the director keeps the chase alive by splitting off
+		-- what is needed instead of closing the scene - one helicopter to
+		-- track them from the air if none is up, and one patrol car if fewer
+		-- than two ground units remain. The normal scene response is not
+		-- called with nobody shooting.
+		if is_lead(u) and u.incident ~= nil then
+			local fleeing = 0
+			for _, l in u.incident.leads do
+				if C.time.now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then fleeing += 1 end
+			end
+			if fleeing > 0 then
+				local air_n, ground_n, patrol_n = 0, 0, 0
+				for _, v in C.units_in(u.incident, "police") do
+					if v.phase ~= "gone" and v.phase ~= "leave" then
+						if v.role == "air" then
+							air_n += 1
+						elseif v.role ~= "tank" then
+							ground_n += 1
+							if v.role ~= "swat" and v.role ~= "noose" then patrol_n += 1 end
+						end
+					end
+				end
+				u.incident.director = u.incident.director or Dir.new()
+				local plan = Dir.step(u.incident.director, {
+					now = C.time.now, dt = 0.5, shooters = 0, fleeing = fleeing,
+					ground = ground_n, patrol_cars = patrol_n, air_cars = air_n, cops = 0, heat = sc.heat or 0.0,
+				})
+				if plan.event ~= nil then log("police unit: " .. plan.event) end
+				if plan.air then
+					sc.air_at = C.time.now
+					M.send_extra("air", nil, u.incident)
+				elseif plan.patrol then
+					sc.backup_at = C.time.now
+					M.send_extra("backup", nil, u.incident)
+				end
+			end
 		end
 		-- Armed suspects around the caller: move in and clear them instead of
 		-- waiting for them to shoot first.
@@ -1509,6 +1705,10 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			return true
 		end
 		if C.time.now - sc.search_from < SEARCH_S then
+			if pursuit_poll(u, px, py, pz) then
+				u.doing = "chasing in the car"
+				return true
+			end
 			search_poll(u, px, py, pz)
 			u.doing = if sc.acted then "searching" else "looking around"
 			return true
@@ -1619,6 +1819,33 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
+		-- Medics and firefighters hurt or killed in this scene count as a
+		-- heinous offence: the fight is no longer just a gang shootout.
+		local med_down, med_hurt = 0, 0
+		for _, key in { "ems", "fire" } do
+			for _, v in C.units_in(u.incident, key) do
+				if v.phase ~= "gone" then
+					for _, o in v.crew do
+						if o ~= nil then
+							if not alive(o) then
+								med_down += 1
+							else
+								local h, m = health(o :: string)
+								if h ~= nil and m ~= nil and m > 0 then
+									local share = h / m
+									if share < 0.5 then med_down += 1
+									elseif share < 0.8 then med_hurt += 1 end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		if med_down > 0 and (sc.med_log_at == nil or C.time.now - sc.med_log_at >= 10.0) then
+			sc.med_log_at = C.time.now
+			log(string.format("police unit: a medic or firefighter is down (%d down, %d hurt): treating it as a major offence", med_down, med_hurt))
+		end
 		local patrol_cars, patrol_alive, heavy_cars, dead_heavies, air, alive_cops = 0, 0, 0, 0, 0, 0
 		for _, v in C.units_in(u.incident, "police") do
 			if v.phase ~= "gone" and v.phase ~= "leave" then
@@ -1670,6 +1897,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			sc.heat = math.max(0.0, (sc.heat or 0.0) - HEAT_COOL * dt)
 		else
 			gain = 1.0 + 0.6 * #list + arms + (if hit_now then 0.3 * hurt else 0.0) + 2.0 * down
+				+ 3.0 * med_down + 1.0 * med_hurt
 				+ (if #list > math.max(cops - down, 1) then 1.5 else 0.0)
 				+ (if crowd >= 3 then 0.5 else 0.0)
 				+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
@@ -1692,10 +1920,15 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		-- holds to regroup and goes in together.
 		if not player_only and inc ~= nil then
 			inc.director = inc.director or Dir.new()
+			local fleeing = 0
+			for _, l in inc.leads do
+				if C.time.now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then fleeing += 1 end
+			end
 			local plan = Dir.step(inc.director, {
 				now = C.time.now, dt = dt, shooters = #list, arms = arms, down = down, hurt = hurt,
+				med_down = med_down, med_hurt = med_hurt,
 				heat = heat, cops = alive_cops, patrol_cars = patrol_cars, heavy_cars = heavy_cars,
-				dead_heavies = dead_heavies, ground = ground, tank_ok = OPT.tank == true,
+				dead_heavies = dead_heavies, ground = ground, air_cars = air, fleeing = fleeing, tank_ok = OPT.tank == true,
 			})
 			if plan.event ~= nil then log("police unit: " .. plan.event) end
 			if plan.heavy then

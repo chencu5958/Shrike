@@ -262,6 +262,17 @@ local function send(svc: Service, target: any?, opts: any): (boolean, string?, n
 	if ped ~= nil then px, py, pz = position(ped) end
 	local sx, sy, sz = px, py, pz
 	if site ~= nil then sx, sy, sz = site.x, site.y, site.z end
+	-- A 911 call from the water (swimming, or on a boat): the Coast Guard boat
+	-- answers instead of a patrol car that would drive into the sea. Only when
+	-- the caller is really at the water surface (within 4 m of it), so a call
+	-- from a bridge or a pier deck still gets a normal patrol car.
+	if not boat and not foot and site == nil and svc.key == "police" and px ~= nil and py ~= nil and pz ~= nil then
+		local gz = ground_z(px, py)
+		local wh = water_z(px, py, gz or pz)
+		if wh ~= nil and math.abs(pz - wh) <= 4.0 then
+			boat = true
+		end
+	end
 	local kind = "?"
 	if sx ~= nil and sy ~= nil and sz ~= nil then
 		local area
@@ -387,11 +398,21 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 	end
 	COUNT.older += 1
 	-- Ground backups to a roadless waypoint walk in there too (like the lead
-	-- foot unit); air and tank have nowhere to start and are skipped.
+	-- foot unit); at a water waypoint (sea, a pier, an island) they go in by
+	-- Coast Guard boat like the lead boat instead of standing on the water.
+	-- Air and tank have nowhere to start and are skipped there.
 	local foot = false
+	local boat = false
 	if site ~= nil and distraction == true and waypoint_survey ~= nil then
 		local s = waypoint_survey(site.x, site.y, site.z)
-		if not s.reachable then
+		if s.water == true then
+			if role == "swat" or role == "noose" or role == "backup" then
+				boat = true
+			else
+				log(string.format("%s: the waypoint is on water, not sent", if role == "air" then "air support" else "tank"))
+				return
+			end
+		elseif not s.reachable then
 			if role == "swat" or role == "noose" or role == "backup" then
 				foot = true
 			else
@@ -400,18 +421,24 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 			end
 		end
 	end
+	if boat then
+		-- Same Coast Guard boat and tactical crew models as the lead boat.
+		car_model, preset, look = COASTGUARD, nil, nil
+		crew = { COAST_CREW[1], COAST_CREW[2] }
+	end
 	local requested = {}
 	if not foot then table.insert(requested, car_model) end
 	for _, m in crew do table.insert(requested, m) end
 	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0, role = role, requested = requested,
-		kind = kind, site = site, distraction = distraction, foot = foot, doing = if foot then "on foot" else nil,
+		kind = kind, site = site, distraction = distraction, foot = foot, boat = boat, doing = if foot then "on foot" else nil,
 		incident = inc, lead = false }
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
-	log("sending " .. role .. ": " .. who .. (if distraction then " (to waypoint)" else "") .. (if foot then " on foot" else ""))
+	log("sending " .. role .. ": " .. who .. (if distraction then " (to waypoint)" else "") .. (if foot then " on foot" else "")
+		.. (if boat then " by boat" else ""))
 end
 
 local function clear_wanted_guard(ped: string?)
@@ -503,22 +530,72 @@ local function water_at(x: number, y: number, z: number): number?
 	return nil
 end
 
--- Is there open water on the straight line between two points? Samples the
--- line and calls a point water when the water surface is above the terrain
--- there (over a bridge deck the terrain height is the deck, so a road bridge
--- does not count as water; open sea, a bay or a river does).
+-- Water column at (x, y): GET_WATER_HEIGHT only answers for a point inside the
+-- water, and the approximate ground height over open water is the surface
+-- itself, so one probe above the ground misses the sea entirely. Probing just
+-- below it catches open water; probing deeper catches water under a pier or a
+-- low deck. Dry land has no water at any of these heights.
+local function water_z(x: number, y: number, gz: number?): number?
+	local base = gz or 0.0
+	for _, dz in { -2.0, 1.0, -8.0 } do
+		local wh = water_at(x, y, base + dz)
+		if wh ~= nil then return wh end
+	end
+	return nil
+end
+
+-- Open water on the straight line between two points (a river, a bay): a road
+-- bridge has its deck as the terrain height there, so the samples are above the
+-- water and a bridge does not count.
 local function water_between(x1: number, y1: number, x2: number, y2: number, z: number): boolean
 	local len = dist(x1, y1, x2, y2)
-	if len < 15.0 then return false end
 	local steps = math.max(2, math.ceil(len / 12.0))
 	for i = 1, steps - 1 do
 		local t = i / steps
 		local sx, sy = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
 		local gz = ground_z(sx, sy)
-		local wh = water_at(sx, sy, if gz ~= nil then gz + 1.0 else z)
-		if wh ~= nil and (gz == nil or wh > gz + 1.0) then return true end
+		if water_z(sx, sy, if gz ~= nil then gz else z) ~= nil then return true end
 	end
 	return false
+end
+
+-- Water around a point: how many of eight directions at radius r have water
+-- (water under a pier or deck counts too). A pier, a boardwalk or a small
+-- island has water on most sides; a street beside a canal only on one or two.
+local function water_around(x: number, y: number, z: number, r: number): number
+	local hits = 0
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local sx, sy = x + math.cos(a) * r, y + math.sin(a) * r
+		local gz = ground_z(sx, sy)
+		if water_z(sx, sy, if gz ~= nil then gz else z) ~= nil then hits += 1 end
+	end
+	return hits
+end
+
+-- Dry land at (x, y): the terrain height when it is above the water there (a
+-- pier deck counts as dry: its height is well above the water under it).
+local function dry_land(x: number, y: number): number?
+	local gz = ground_z(x, y)
+	if gz == nil then return nil end
+	local wh = water_z(x, y, gz)
+	if wh == nil or gz >= wh + 0.5 then return gz end
+	return nil
+end
+
+-- Nearest dry land around a point (rings out, twelve headings each): used to
+-- land a Coast Guard boat at a water waypoint instead of dropping the crew
+-- into the sea.
+local function nearest_land(px: number, py: number, pz: number): (number?, number?, number?)
+	for _, r in { 15.0, 25.0, 40.0, 60.0, 80.0, 100.0 } do
+		for i = 0, 11 do
+			local a = i * math.pi / 6
+			local x, y = px + math.cos(a) * r, py + math.sin(a) * r
+			local gz = dry_land(x, y)
+			if gz ~= nil then return x, y, gz end
+		end
+	end
+	return nil, nil, nil
 end
 
 local survey_cache: { [string]: any } = {}
@@ -545,12 +622,14 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 		z = ground + 0.5
 		nx, ny, _, d = nearest_road(wx, wy, z)
 	end
-	-- Water: the site itself on the water, or open water between the site and
-	-- the nearest road (an island or a far bank). A car cannot get there even
+	-- Water: the site itself on or over water (a pier, a boardwalk, the sea),
+	-- water on most sides around it (a small island), or open water between
+	-- the site and the nearest road (a far bank). A car cannot get there even
 	-- when the road node is close on the map; a Coast Guard boat goes instead.
-	local wh_site = water_at(wx, wy, z)
-	local site_water = wh_site ~= nil and (ground == nil or wh_site > ground + 1.0)
-	local water = site_water or (nx ~= nil and ny ~= nil and water_between(wx, wy, nx, ny, z))
+	local wh_site = water_z(wx, wy, ground or z)
+	local site_water = wh_site ~= nil
+	local around = water_around(wx, wy, z, 22.0)
+	local water = site_water or around >= 5 or (nx ~= nil and ny ~= nil and water_between(wx, wy, nx, ny, z))
 	local kind = place_kind(wx, wy, ground or wz)
 	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
 	if survey_cache_n >= 24 then
@@ -669,13 +748,30 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 					if nx ~= nil and ny ~= nil and nz ~= nil and h ~= nil
 						and (level == 1 or math.abs(nz - pz) <= SPAWN_LEVEL_M)
 						and (pass == 1 or turned ~= true)
-						and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M then
+						and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M
+						and dry_land(nx, ny) ~= nil then
+						-- Check where the other units are now (car, or first crew
+						-- member), not where they spawned: spawn spots stayed blocked
+						-- for the whole scene, so on a narrow road (a pier approach)
+						-- every later van was refused with "no road found near the
+						-- scene" while the earlier cars had long since driven off.
 						local clear = true
 						for _, v in units do
-							if v ~= u and v.phase ~= "gone" and v.x ~= 0 and v.y ~= 0
-								and dist(nx, ny, v.x, v.y) < 25.0 then
-								clear = false
-								break
+							if v ~= u and v.phase ~= "gone" then
+								local vx, vy = nil, nil
+								if v.car ~= nil and valid(v.car) then vx, vy = position(v.car) end
+								if vx == nil and v.crew ~= nil then
+									for _, o in v.crew do
+										if o ~= nil and valid(o) then
+											vx, vy = position(o)
+											if vx ~= nil then break end
+										end
+									end
+								end
+								if vx ~= nil and vy ~= nil and dist(nx, ny, vx, vy) < 25.0 then
+									clear = false
+									break
+								end
 							end
 						end
 						if clear then
@@ -900,20 +996,51 @@ local function bail_out(u: Unit, ped: string, px: number, py: number, pz: number
 end
 
 -- Coast Guard boat: a start point on open water near the scene (rings out
--- from it, a few headings each), heading toward the scene. Deep enough for
--- the hull: the water surface at least 1.2 m over the terrain there.
+-- from it, a few headings each), heading toward the scene. water_z probes the
+-- water column (open sea, a river, water under a pier); water_around makes
+-- sure it is open water and not a puddle: at least five of eight directions at
+-- 12 m must be water too. (The old depth test compared the water height with
+-- the approximate ground height, which is the water surface itself over the
+-- sea, so it never matched and the boat was never spawned.)
 local function spawn_water_point(u: Unit, px: number, py: number, pz: number): boolean
 	local turn = math.random() * math.pi * 2
-	for _, r in { 35.0, 55.0, 80.0, 110.0, 150.0, 200.0 } do
+	-- Every boat used to take the first ring (25 m) at the same heading and
+	-- spawn on top of each other: rings are tried from a random start and a
+	-- spot within 28 m of another unit's boat or crew is skipped.
+	local rings = { 25.0, 35.0, 55.0, 80.0, 110.0, 150.0, 200.0, 260.0 }
+	local start = math.random(#rings)
+	for k = 0, #rings - 1 do
+		local r = rings[(start + k - 1) % #rings + 1]
 		for i = 0, 11 do
 			local a = turn + i * math.pi / 6
 			local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
 			local gz = ground_z(tx, ty)
-			local wh = water_at(tx, ty, if gz ~= nil then gz + 1.0 else pz)
-			if wh ~= nil and (gz == nil or wh - gz >= 1.2) then
-				u.x, u.y, u.z = tx, ty, wh + 0.2
-				u.heading = math.atan2(-(px - tx), py - ty)
-				return true
+			local wh = water_z(tx, ty, gz or pz)
+			if wh ~= nil and water_around(tx, ty, wh, 12.0) >= 5 then
+				local clear = true
+				for _, v in units do
+					if v ~= u and v.phase ~= "gone" then
+						local vx, vy = nil, nil
+						if v.car ~= nil and valid(v.car) then vx, vy = position(v.car) end
+						if vx == nil and v.crew ~= nil then
+							for _, o in v.crew do
+								if o ~= nil and valid(o) then
+									vx, vy = position(o)
+									if vx ~= nil then break end
+								end
+							end
+						end
+						if vx ~= nil and vy ~= nil and dist(tx, ty, vx, vy) < 28.0 then
+							clear = false
+							break
+						end
+					end
+				end
+				if clear then
+					u.x, u.y, u.z = tx, ty, wh + 0.2
+					u.heading = math.atan2(-(px - tx), py - ty)
+					return true
+				end
 			end
 		end
 	end
@@ -922,13 +1049,44 @@ end
 
 -- TASK_BOAT_MISSION (VISE re-shard verified): ped, boat, target vehicle, p3,
 -- x, y, z, missionType, speed, drivingStyle, radius, flags.
-local function boat_drive(u: Unit, x: number, y: number, z: number)
+-- missionType follows the engine's eVehicleMissionType: 0 is None (the boat
+-- just sits there), 4 is GoTo. Flags: 1 StopAtEnd | 2 StopAtShore | 8
+-- PreferForward when sailing to a point; 8 | 16 NeverStop | 1024 NeverPause
+-- while patrolling. The VISE natives database does not document that enum, so
+-- if the boat still does not move the poll switches to VISE's in-game verified
+-- TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT (see boat_poll).
+local BOAT_GOTO_FLAGS = 11
+local BOAT_PATROL_FLAGS = 1048
+local function boat_drive(u: Unit, x: number, y: number, z: number, flags: number?)
 	local driver, boat = u.crew[1], u.car
 	if valid(driver) and valid(boat) then
+		u.boat_goal_x, u.boat_goal_y, u.boat_goal_z = x, y, z
+		if u.boat_alt == true then
+			call("TASK::TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT", "h,h,v3,f32,f32,u32,b->",
+				driver, boat, x, y, z, 12.0, 3.0, 0, false)
+			u.aim_x, u.aim_y = x, y
+			return
+		end
 		call("TASK::TASK_BOAT_MISSION", "h,h,h,h,v3,i32,f32,u32,f32,i32->",
-			driver, boat, EMPTY_HANDLE, EMPTY_HANDLE, x, y, z, 0, 12.0, 0, 8.0, 0)
+			driver, boat, EMPTY_HANDLE, EMPTY_HANDLE, x, y, z, 4, 12.0, 0, 8.0, flags or BOAT_GOTO_FLAGS)
+		-- The task only runs reliably with non-temporary events blocked after it.
+		call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", driver, true)
 		u.aim_x, u.aim_y = x, y
 	end
+end
+
+-- Patrol point on a circle around the anchor (about 40 s per lap). While the
+-- boat is still far away it sails straight at the anchor first.
+local function boat_patrol_point(u: Unit, ax: number, ay: number, az: number): (number, number, number)
+	local cx, cy = nil, nil
+	if valid(u.car) then cx, cy = position(u.car) end
+	if cx ~= nil and cy ~= nil and dist(cx, cy, ax, ay) > 75.0 then
+		return ax, ay, az
+	end
+	u.patrol_a = u.patrol_a or (math.random() * math.pi * 2)
+	local a = u.patrol_a + C.time.now * 0.16
+	local r = 38.0
+	return ax + math.cos(a) * r, ay + math.sin(a) * r, az
 end
 
 -- Boat on its way: once it is close to the anchor (or beached / out of time)
@@ -941,21 +1099,140 @@ local function boat_poll(u: Unit, ped: string, ax: number, ay: number, az: numbe
 	local flat = dist(cx, cy, ax, ay)
 	local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", boat :: string)
 	local spd = if type(speed) == "number" then speed else 0.0
-	if flat < (u.boat_best or math.huge) - 1.0 then
-		u.boat_best = flat
+	-- Progress is whether the boat actually moved since the last poll: its
+	-- distance to the anchor changes while circling, so it is not a progress
+	-- measure, and a stuck boat used to unload the crew where it stood (200 m
+	-- out at sea) as soon as its speed read zero.
+	local moved = if u.boat_px ~= nil and u.boat_py ~= nil then dist(cx, cy, u.boat_px, u.boat_py) else 0.0
+	u.boat_px, u.boat_py = cx, cy
+	if moved >= 0.6 or spd >= 1.5 then
 		u.boat_stuck = 0
 	else
 		u.boat_stuck = (u.boat_stuck or 0) + 1
 	end
 	u.doing = string.format("by boat %d m", math.floor(flat + 0.5))
-	if flat <= 22.0 or u.polls > 70 or ((u.boat_stuck or 0) >= 16 and (flat <= 90.0 or spd < 1.0)) then
+	-- Is the anchor on open water (a swimmer, a boat, or a waypoint placed on
+	-- the sea) rather than on shore?
+	local water_anchor = false
+	do
+		local gz = ground_z(ax, ay)
+		local wh = water_z(ax, ay, gz or az)
+		water_anchor = wh ~= nil and math.abs(az - wh) <= 4.0
+	end
+	-- Patrol around the anchor and shoot from the boat. Used for a 911 call
+	-- from the water, and for a water waypoint with no dry land in reach.
+	local function hold_fire(why: string)
+		u.boat_hold = true
+		u.doing = "patrolling, firing from the boat"
+		if u.polls % 8 == 0 then
+			local tx, ty, tz = boat_patrol_point(u, ax, ay, az)
+			boat_drive(u, tx, ty, tz, BOAT_PATROL_FLAGS)
+		end
+		if u.polls % 4 == 0 then
+			local best, best_d = nil, 45.0
+			if valid(u.crew[2]) then
+				for _, p in C.people_near(ax, ay, az, 45.0, ped) do
+					if p ~= ped then
+						local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+						if cop ~= true then
+							local _, hot = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+							local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+							local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
+							if hot == true or shooting == true or armed == true then
+								local x, y = position(p)
+								if x ~= nil and y ~= nil then
+									local d = dist(x, y, ax, ay)
+									if d < best_d then best, best_d = p, d end
+								end
+							end
+						end
+					end
+				end
+			end
+			if best ~= nil then
+				if u.boat_hold_logged ~= true then
+					u.boat_hold_logged = true
+					log(string.format("coast guard: %s, firing from the boat", why))
+				end
+				call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", u.crew[2], best, 2.0)
+				u.boat_fired = true
+				u.boat_quiet_at = nil
+			elseif u.boat_fired == true then
+				u.boat_quiet_at = u.boat_quiet_at or C.time.now
+				if C.time.now - u.boat_quiet_at >= 20.0 then
+					finish(u, "sailing off")
+				end
+			else
+				-- Start the waiting clock only once the boat is on station: the
+				-- sail over from the spawn point can take a while.
+				if flat <= 55.0 then u.boat_wait_at = u.boat_wait_at or C.time.now end
+				if u.boat_wait_at ~= nil and C.time.now - u.boat_wait_at >= 45.0 then
+					finish(u, "sailing off")
+				end
+			end
+		end
+	end
+	-- 911 call from the water (swimmer or boat): stay alongside the caller.
+	if water_anchor and u.site == nil then
+		hold_fire("alongside the caller")
+		return
+	end
+	-- Water waypoint: land the crew on the nearest dry land (shore, pier,
+	-- island) instead of dropping them into the sea. Looked up once and cached.
+	if water_anchor and u.land_checked ~= true then
+		u.land_checked = true
+		local lx, ly, lz = nearest_land(ax, ay, az)
+		if lx ~= nil then
+			u.land_x, u.land_y, u.land_z = lx, ly, lz
+		end
+	end
+	if water_anchor and u.land_x == nil then
+		-- Open sea, nothing to land on: patrol and fire from the boat.
+		hold_fire("no landing point near the waypoint")
+		return
+	end
+	local land_flat = flat
+	if water_anchor and u.land_x ~= nil then
+		land_flat = dist(cx, cy, u.land_x, u.land_y)
+		u.doing = string.format("to shore %d m", math.floor(land_flat + 0.5))
+		if u.polls % 8 == 0 then boat_drive(u, u.land_x, u.land_y, u.land_z) end
+	elseif u.polls % 8 == 0 then
+		boat_drive(u, ax, ay, az)
+	end
+	local landed = if water_anchor and u.land_x ~= nil then land_flat <= 12.0 else flat <= 24.0
+	local stuck = u.boat_stuck or 0
+	-- Fallback when TASK_BOAT_MISSION does not move the boat: VISE's in-game
+	-- verified TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT really drives throttle and
+	-- steering toward the point.
+	if stuck >= 6 and u.boat_alt ~= true and not landed and flat > 30.0 then
+		u.boat_alt = true
+		log("coast guard: the boat mission did not move the boat, driving it with the vehicle task instead")
+		local tx, ty, tz = ax, ay, az
+		if water_anchor and u.land_x ~= nil then tx, ty, tz = u.land_x, u.land_y, u.land_z end
+		boat_drive(u, tx, ty, tz)
+	end
+	-- Only put the crew out when the boat is actually at the shore/anchor: a
+	-- boat that cannot move far from it keeps trying instead of unloading the
+	-- crew into open water.
+	local near_shore = landed or flat <= 30.0 or (water_anchor and u.land_x ~= nil and land_flat <= 24.0)
+	if landed or (stuck >= 16 and near_shore) or (u.polls > 90 and near_shore) then
 		call("TASK::CLEAR_PED_TASKS", "h,b->", driver, false)
 		for _, p in u.crew do
 			if valid(p) then call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0) end
 		end
+		local sx, sy, sz = ax, ay, az
+		if water_anchor and u.land_x ~= nil then
+			-- The waypoint is on the water: the crew lands on the dry shore
+			-- beside it and works from there instead of walking into the sea.
+			sx, sy, sz = u.land_x, u.land_y, u.land_z
+			if u.site ~= nil then u.site = { x = sx, y = sy, z = sz } end
+		end
 		log(string.format("coast guard: boat at %.0f m from the waypoint, crew going in on foot", flat))
 		u.phase, u.polls, u.since = "out", 0, C.time.now
-		scene_start(u, ped, ax, ay, az)
+		scene_start(u, ped, sx, sy, sz)
+	elseif stuck >= 60 then
+		log(string.format("coast guard: the boat could not get going (%.0f m from the waypoint)", flat))
+		finish(u, "sailing off")
 	end
 end
 
@@ -972,6 +1249,13 @@ M.spawn_point = spawn_point
 M.spawn_water_point = spawn_water_point
 M.boat_drive = boat_drive
 M.boat_poll = boat_poll
+-- True when a point is in or on the water (a swimmer, a boat, a sea waypoint);
+-- false on dry land, a pier deck or a bridge.
+M.in_water = function(x: number, y: number, z: number): boolean
+	local gz = ground_z(x, y)
+	local wh = water_z(x, y, gz or z)
+	return wh ~= nil and z <= wh + 1.2
+end
 M.lights = lights
 M.finish = finish
 M.scene_start = scene_start

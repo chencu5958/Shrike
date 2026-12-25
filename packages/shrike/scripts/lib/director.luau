@@ -31,6 +31,10 @@ local CONFIG = {
 	heavy_per_shooters = 6,
 	heavy_max = 6,
 	heavy_total_max = 16,
+	-- Heavy units only go in when there are at least this many shooters (or
+	-- the pressure reaches the SWAT threshold): one or two armed people are a
+	-- patrol matter, not a SWAT/NOOSE call.
+	heavy_min_shooters = 3,
 	-- Pressure: shooters * 2 + arms * 3 + down * 3 + hurt + heat / 20, smoothed.
 	pressure_backup = 12.0, -- tier 2 (backup) starts here
 	pressure_swat = 20.0,
@@ -90,12 +94,16 @@ type Snapshot = {
 	arms: number?,
 	down: number?,
 	hurt: number?,
+	med_down: number?,
+	med_hurt: number?,
 	heat: number?,
 	cops: number?,
 	patrol_cars: number?,
 	heavy_cars: number?,
 	dead_heavies: number?,
 	ground: number?,
+	air_cars: number?,
+	fleeing: number?,
 	tank_ok: boolean?,
 }
 
@@ -152,6 +160,8 @@ function Director.step(state, s: Snapshot): Plan
 	local heat = s.heat or 0.0
 	local down = s.down or 0
 	local hurt = s.hurt or 0
+	local med_down = s.med_down or 0
+	local med_hurt = s.med_hurt or 0
 	local cops = s.cops or 0
 	local patrol_cars = s.patrol_cars or 0
 	local dead_heavies = s.dead_heavies or 0
@@ -160,7 +170,10 @@ function Director.step(state, s: Snapshot): Plan
 	-- Pressure: how hard the fight is right now, smoothed (rises fast, cools
 	-- slowly) so one quiet moment does not drop the response and one burst of
 	-- fire does not instantly empty the whole pool.
-	local p_now = shooters * 2.0 + arms * 3.0 + down * 3.0 + hurt * 1.0 + heat / 20.0
+	-- Medics or firefighters down is the heaviest single item: one dead
+	-- paramedic outweighs a downed officer (6.0 vs 3.0 per person).
+	local p_now = shooters * 2.0 + arms * 3.0 + down * 3.0 + hurt * 1.0
+		+ med_down * 6.0 + med_hurt * 2.0 + heat / 20.0
 	if shooters == 0 then p_now = 0.0 end
 	local dt = s.dt or 0.5
 	local k = if p_now > state.pressure then math.min(1.0, dt * 6.0) else math.min(1.0, dt * 0.5)
@@ -186,14 +199,38 @@ function Director.step(state, s: Snapshot): Plan
 		plan.hold_reason = "regrouping"
 		return plan
 	end
+	-- Nobody left to fight: the pressure cools down on its own, but no more
+	-- units are sent at a scene whose threats are already gone. Suspects that
+	-- fled are the exception: the director keeps the chase alive by splitting
+	-- off what is needed instead of closing the scene - one helicopter to
+	-- track them from the air if none is up, and one patrol car if fewer than
+	-- two ground units remain, spaced by the normal gaps.
+	if shooters == 0 then
+		local fleeing = s.fleeing or 0
+		if fleeing > 0 then
+			if (s.air_cars or 0) == 0 and state.air_sent < cfg.air_max and now - state.last_air_at >= cfg.air_gap_s then
+				plan.air = true
+				state.air_sent += 1
+				state.last_air_at = now
+				plan.event = "director: suspects fleeing - air support sent to track them"
+			elseif ground < 2 and patrol_cars < 2 and now - state.last_patrol_at >= cfg.backup_every_s then
+				plan.patrol = true
+				state.last_patrol_at = now
+				plan.event = "director: suspects fleeing - a patrol car sent after them"
+			end
+		end
+		return plan
+	end
 
 	-- What the threat side deserves. heavy_target is the number of vans on
 	-- scene at once (not a lifetime cap): as long as the fight is still big,
 	-- a wiped van is replaced, up to heavy_total_max vans for the whole scene.
 	local active_heavy = math.max(0, (s.heavy_cars or 0) - dead_heavies)
-	local heavy_target = math.clamp(math.ceil(shooters / cfg.heavy_per_shooters), 0, cfg.heavy_max)
-	if state.pressure >= cfg.pressure_swat and heavy_target < 1 then heavy_target = 1 end
-	if state.pressure >= cfg.pressure_noose and heavy_target < 2 then heavy_target = 2 end
+	local heavy_target = 0
+	if shooters > 0 and (state.pressure >= cfg.pressure_swat or shooters >= cfg.heavy_min_shooters) then
+		heavy_target = math.clamp(math.ceil(shooters / cfg.heavy_per_shooters), 1, cfg.heavy_max)
+	end
+	if state.pressure >= cfg.pressure_noose and heavy_target < 2 and shooters > 0 then heavy_target = 2 end
 	local patrol_target = math.clamp(math.ceil(shooters / cfg.shooters_per_patrol) + 1, cfg.patrol_base, cfg.patrol_max)
 	-- Heavy vans get their ground slots first; patrols fill what is left.
 	local patrol_desired = math.clamp(math.min(patrol_target, cfg.max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
