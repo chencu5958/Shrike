@@ -331,7 +331,13 @@ local function unit_poll(u: Unit, ped: string)
 		-- A refused car (-1: the game's car limit near you is full, live 2026-12-19 after a
 		-- big fire) is asked for again at another road every 2 s, for up to 45 s.
 		if u.refused ~= nil and u.polls - u.refused < 4 then return end
-		if not M.spawn_point(u, ax, ay, az) then
+		if u.role == "boat" then
+			-- Coast Guard: starts on open water near the scene, not on a road.
+			if not M.spawn_water_point(u, ax, ay, az) then
+				if u.polls > 20 then M.finish(u, "no water found near the scene") end
+				return
+			end
+		elseif not M.spawn_point(u, ax, ay, az) then
 			if u.polls > 20 then M.finish(u, "no road found near the scene") end
 			return
 		end
@@ -458,8 +464,8 @@ local function unit_poll(u: Unit, ped: string)
 				call("PED::SET_DRIVER_ABILITY", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", driver, 1.0)
 				call("PED::SET_DRIVER_RACING_MODIFIER", "h,f32->", driver, 1.0)
-				if svc.key ~= "tow" then M.lights(car :: string, true, true) end
-				M.drive_to(u, ax, ay, az)
+				if svc.key ~= "tow" and u.role ~= "boat" then M.lights(car :: string, true, true) end
+				if u.role == "boat" then M.boat_drive(u, ax, ay, az) else M.drive_to(u, ax, ay, az) end
 				u.phase, u.polls = "drive", 0
 				u.doing = if u.distraction then "to waypoint" elseif u.site ~= nil then "to the scene" else "to you"
 				log(string.format("%s unit: crew %d of %d, on the way", svc.key, n, #u.crew_models))
@@ -485,6 +491,10 @@ local function unit_poll(u: Unit, ped: string)
 	elseif u.phase == "drive" then
 		if svc.key == "tow" then
 			T.tow_poll(u, ped, px, py, pz)
+			return
+		end
+		if u.role == "boat" then
+			M.boat_poll(u, ped, ax, ay, az)
 			return
 		end
 		local car = u.car
@@ -748,7 +758,7 @@ local function unit_poll(u: Unit, ped: string)
 			-- drives over to join that scene as a backup unit instead of leaving.
 			-- The other scene keeps its own lead, heat and calls; this crew just
 			-- fights there (and shows under that scene in the panel).
-			if svc.key == "police" and done and u.role ~= "air" and u.role ~= "tank" and valid(u.car) then
+			if svc.key == "police" and done and u.role ~= "air" and u.role ~= "tank" and u.role ~= "boat" and valid(u.car) then
 				local ccx, ccy = position(u.car :: string)
 				local crew_near = false
 				for _, p in u.crew do
@@ -811,6 +821,10 @@ local function unit_poll(u: Unit, ped: string)
 		if not valid(driver) or not valid(car) then M.finish(u, "gone"); return end
 		local ok, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
 		if (ok and seated == true) or u.polls > 50 then
+			if u.role == "boat" then
+				M.finish(u, "sailing off")
+				return
+			end
 			M.lights(car :: string, false, false)
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, car, 14.0, WANDER_FLAGS, false)
 			M.finish(u, "driving off")

@@ -2,6 +2,7 @@ local U = {}
 -- Shrike phone UI: the 911 call state, input, 911/Tow contacts and the call screen drawn to the phone display.
 local C = require("@/core")
 local D = require("@/data")
+local Dir = require("@/director")
 local M = require("@/dispatch")
 local T = require("@/tow")
 type Service = any
@@ -250,7 +251,7 @@ end
 -- summed into one number; a scene's units are never mixed under another.
 -- The panel shows one scene at a time (switched with LEFT/RIGHT, paged with
 -- UP/DOWN): the player's own scene first, then waypoint scenes by distance.
-type ScenePage = { inc: any, label: string, heat: number, threats: number, lines: { string } }
+type ScenePage = { inc: any, label: string, heat: number, threats: number, shooters: number, lines: { string } }
 local function status_rows(): ({ ScenePage }, number)
 	local now = C.time.now
 	local ped = me()
@@ -297,7 +298,7 @@ local function status_rows(): ({ ScenePage }, number)
 				if #s > 28 then s = string.sub(s, 1, 26) .. ".." end
 				table.insert(lines, s)
 			end
-			table.insert(scenes, { inc = inc, label = label, heat = heat, threats = threats, lines = lines })
+			table.insert(scenes, { inc = inc, label = label, heat = heat, threats = threats, shooters = threats, lines = lines })
 		end
 	end
 	table.sort(scenes, function(a: ScenePage, b: ScenePage): boolean
@@ -865,8 +866,23 @@ local function draw_settings_screen(w: number, h: number)
 			Draw.text(string.format("%d/%d  %s", scene_sel, n, sc.label), w * 0.5, 250,
 				{ size = 25, face = "bold", color = rgb(1, 1, 1, 0.95), align = "center" })
 			Draw.text(">", w * 0.90, 250, { size = 25, face = "bold", color = rgb(0.62, 0.78, 0.96, if n > 1 then 1 else 0.3), align = "right" })
-			Draw.text(string.format("Heat %.0f   Threats %d   Units %d", sc.heat, sc.threats, #sc.lines), w * 0.10, 288,
-				{ size = 20, color = rgb(0.75, 0.82, 0.92, 0.95) })
+			-- Response tier instead of a raw heat number: five blocks filled to
+			-- the director's current tier plus its name (the director's pressure
+			-- is what actually decides the response). Five rects + a short label
+			-- and the shooter count cost about the same sprites as the old line.
+			local tier, tname = Dir.tier(sc.inc.director)
+			local gold, dim = rgb(0.98, 0.78, 0.35, 1), rgb(1, 1, 1, 0.14)
+			local bx, by, bw, bp = w * 0.10, 288, 20, 24
+			for i = 1, 5 do
+				Draw.rect(bx + (i - 1) * bp, by, bw, 22, if i <= tier then gold else dim)
+			end
+			Draw.text(tname, bx + 5 * bp + 6, by + 1, { size = 20, face = "bold",
+				color = if tier == 0 then rgb(0.62, 0.68, 0.78, 0.9)
+					elseif tier <= 2 then rgb(0.75, 0.88, 1.0, 0.98)
+					elseif tier == 3 then rgb(0.98, 0.82, 0.45, 0.98)
+					else rgb(1.0, 0.58, 0.5, 0.98) })
+			Draw.text(if sc.shooters > 0 then string.format("%d SHOOTERS", sc.shooters) else string.format("%d UNITS", #sc.lines),
+				w * 0.90, by + 1, { size = 20, color = rgb(0.75, 0.82, 0.92, 0.95), align = "right" })
 		else
 			Draw.text("No active scene", w * 0.5, 262, { size = 24, face = "bold", color = rgb(1, 1, 1, 0.85), align = "center" })
 		end

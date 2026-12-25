@@ -1,0 +1,245 @@
+-- Shrike director: scene-level response pacing, in the spirit of a co-op
+-- "director system": instead of fixed heat thresholds and a fixed pool
+-- of four vehicles / two heavy waves, it reads how heavy the fight actually is
+-- (live shooters, firepower, officers down or pinned) and sizes the response
+-- to it - how many patrol cars and heavy vans a scene deserves, how fast the
+-- waves come, when air and the tank are worth it, and when to stop feeding
+-- officers in and regroup after a wipe.
+--
+-- Pure logic, no natives: police.luau builds the snapshot and sends the units
+-- the returned plan asks for, so the whole policy is testable on its own.
+
+local Director = {}
+
+local CONFIG = {
+	-- Ground vehicles the director is willing to put on one scene. This is
+	-- also the practical ceiling for the game and the mod runtime (each unit
+	-- polls every tick and the game refuses new cars when its near-player car
+	-- limit is full), so it is a budget, not a target: a scene only reaches it
+	-- when the enemy group is big enough.
+	max_ground = 12,
+	-- Patrol cars: at least patrol_base, one per shooters_per_patrol shooters,
+	-- never more than patrol_max.
+	patrol_base = 2,
+	patrol_max = 8,
+	shooters_per_patrol = 2,
+	-- Heavy vans (SWAT/NOOSE): heavy_target is how many should be on the scene
+	-- at once - one per heavy_per_shooters live shooters, at least one at SWAT
+	-- pressure and two at NOOSE pressure, never more than heavy_max at once.
+	-- Dead vans are replaced while the fight is still big, up to
+	-- heavy_total_max per scene.
+	heavy_per_shooters = 6,
+	heavy_max = 6,
+	heavy_total_max = 16,
+	-- Pressure: shooters * 2 + arms * 3 + down * 3 + hurt + heat / 20, smoothed.
+	pressure_backup = 12.0, -- tier 2 (backup) starts here
+	pressure_swat = 20.0,
+	pressure_noose = 48.0,
+	air_pressure = 32.0,
+	tank_pressure = 80.0,
+	-- NOOSE instead of SWAT: a large group, NOOSE pressure, or rifles and
+	-- heavier on average (weapon heat: pistols 0.2, SMGs 0.7, shotguns 0.8,
+	-- rifles 1.4, heavy 2.4). The old test compared the sum of weapon heat
+	-- with 4.0, so any six-man group with ordinary guns went straight to NOOSE.
+	arms_noose_per_shooter = 1.2,
+	shooters_noose = 8,
+	-- Air support: one helicopter per shooters_per_air shooters, at most
+	-- air_max on a scene, this far apart.
+	shooters_per_air = 10,
+	air_max = 3,
+	air_gap_s = 45.0,
+	-- Tank: one, only after a heavy wave has gone in.
+	tank_max = 1,
+	-- Wave pacing.
+	wave_gap_s = 10.0, -- between heavy waves while the fight is still on
+	backup_every_s = 20.0, -- between patrol replacements
+	-- Wipe: when the officers on scene drop to wipe_cops (from at least
+	-- wipe_from), the director holds everything for regroup_s so the next
+	-- wave arrives together instead of trickling in two at a time.
+	wipe_from = 4,
+	wipe_cops = 2,
+	regroup_s = 18.0,
+	-- Threat marking: how many people around an alert are treated as hostile
+	-- at once (more shooters, more marks; capped for the tick budget).
+	mark_base = 6,
+	mark_per_pressure = 8.0,
+	mark_max = 24,
+}
+
+Director.CONFIG = CONFIG
+
+type Plan = {
+	hold: boolean,
+	hold_reason: string?,
+	heavy: boolean,
+	heavy_role: string?,
+	wave: number?,
+	heavy_target: number?,
+	heavy_alive: number?,
+	patrol: boolean,
+	air: boolean,
+	tank: boolean,
+	pressure: number,
+	event: string?,
+}
+
+type Snapshot = {
+	now: number,
+	dt: number?,
+	shooters: number?,
+	arms: number?,
+	down: number?,
+	hurt: number?,
+	heat: number?,
+	cops: number?,
+	patrol_cars: number?,
+	heavy_cars: number?,
+	dead_heavies: number?,
+	ground: number?,
+	tank_ok: boolean?,
+}
+
+local function new_state()
+	return {
+		pressure = 0.0,
+		peak = 0.0,
+		waves = 0,
+		air_sent = 0,
+		tank_sent = 0,
+		last_heavy_at = -99.0,
+		last_patrol_at = -99.0,
+		last_air_at = -99.0,
+		regroup_until = -99.0,
+		regrouped = 0,
+		last_cops = nil,
+	}
+end
+
+function Director.new()
+	return new_state()
+end
+
+function Director.reset(state)
+	table.clear(state)
+	for k, v in new_state() do state[k] = v end
+end
+
+-- Response tier for the phone panel: 0 quiet, 1 patrol, 2 backup, 3 SWAT,
+-- 4 NOOSE, 5 all in. Driven by the same pressure the director escalates on,
+-- so what the panel shows is the response the scene actually gets.
+function Director.tier(state): (number, string)
+	local p = if state ~= nil then state.pressure or 0.0 else 0.0
+	if p < 1.0 then return 0, "QUIET" end
+	if p < CONFIG.pressure_backup then return 1, "PATROL" end
+	if p < CONFIG.pressure_swat then return 2, "BACKUP" end
+	if p < CONFIG.pressure_noose then return 3, "SWAT" end
+	if p < CONFIG.tank_pressure then return 4, "NOOSE" end
+	return 5, "ALL IN"
+end
+
+-- How many people around an alert this scene may mark hostile right now.
+function Director.mark_cap(state): number
+	local pressure = if state ~= nil then state.pressure or 0.0 else 0.0
+	return math.clamp(math.floor(CONFIG.mark_base + pressure / CONFIG.mark_per_pressure), CONFIG.mark_base, CONFIG.mark_max)
+end
+
+-- One decision for the scene. Called by the scene's lead on every poll.
+function Director.step(state, s: Snapshot): Plan
+	local cfg = CONFIG
+	local now = s.now
+	local shooters = s.shooters or 0
+	local arms = s.arms or 0.0
+	local heat = s.heat or 0.0
+	local down = s.down or 0
+	local hurt = s.hurt or 0
+	local cops = s.cops or 0
+	local patrol_cars = s.patrol_cars or 0
+	local dead_heavies = s.dead_heavies or 0
+	local ground = s.ground or 0
+
+	-- Pressure: how hard the fight is right now, smoothed (rises fast, cools
+	-- slowly) so one quiet moment does not drop the response and one burst of
+	-- fire does not instantly empty the whole pool.
+	local p_now = shooters * 2.0 + arms * 3.0 + down * 3.0 + hurt * 1.0 + heat / 20.0
+	if shooters == 0 then p_now = 0.0 end
+	local dt = s.dt or 0.5
+	local k = if p_now > state.pressure then math.min(1.0, dt * 6.0) else math.min(1.0, dt * 0.5)
+	state.pressure += (p_now - state.pressure) * k
+	if state.pressure < 0.01 then state.pressure = 0.0 end
+	state.peak = math.max(state.peak or 0.0, state.pressure)
+
+	local plan: Plan = { hold = false, heavy = false, patrol = false, air = false, tank = false, pressure = state.pressure }
+
+	-- Wipe: the officers on scene are gone while the fight is still on. Hold
+	-- the next wave for regroup_s so it goes in as one group.
+	if state.last_cops ~= nil and state.last_cops >= cfg.wipe_from and cops <= cfg.wipe_cops
+		and state.pressure >= cfg.pressure_swat and now >= state.regroup_until then
+		state.regroup_until = now + cfg.regroup_s
+		state.regrouped = (state.regrouped or 0) + 1
+		state.last_heavy_at = -99.0
+		state.last_patrol_at = -99.0
+		plan.event = string.format("director: officers wiped (%d left) - holding %d s to regroup", cops, math.floor(cfg.regroup_s))
+	end
+	state.last_cops = cops
+	if now < state.regroup_until then
+		plan.hold = true
+		plan.hold_reason = "regrouping"
+		return plan
+	end
+
+	-- What the threat side deserves. heavy_target is the number of vans on
+	-- scene at once (not a lifetime cap): as long as the fight is still big,
+	-- a wiped van is replaced, up to heavy_total_max vans for the whole scene.
+	local active_heavy = math.max(0, (s.heavy_cars or 0) - dead_heavies)
+	local heavy_target = math.clamp(math.ceil(shooters / cfg.heavy_per_shooters), 0, cfg.heavy_max)
+	if state.pressure >= cfg.pressure_swat and heavy_target < 1 then heavy_target = 1 end
+	if state.pressure >= cfg.pressure_noose and heavy_target < 2 then heavy_target = 2 end
+	local patrol_target = math.clamp(math.ceil(shooters / cfg.shooters_per_patrol) + 1, cfg.patrol_base, cfg.patrol_max)
+	-- Heavy vans get their ground slots first; patrols fill what is left.
+	local patrol_desired = math.clamp(math.min(patrol_target, cfg.max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
+	plan.heavy_target = heavy_target
+	plan.heavy_alive = active_heavy
+
+	-- Heavy wave: one van at a time, wave_gap_s apart, while fewer vans than
+	-- the target are on scene; a dead van frees its slot at once
+	-- (dead_heavies is already out of ground).
+	if active_heavy < heavy_target and state.waves < cfg.heavy_total_max and ground < cfg.max_ground
+		and now - state.last_heavy_at >= cfg.wave_gap_s then
+		plan.heavy = true
+		state.waves += 1
+		state.last_heavy_at = now
+		plan.wave = state.waves
+		plan.heavy_role = if (shooters >= cfg.shooters_noose or state.pressure >= cfg.pressure_noose
+				or (shooters > 0 and arms / shooters >= cfg.arms_noose_per_shooter))
+			then "noose" else "swat"
+		-- A heavy wave is a good moment to top up the patrol cars too.
+		state.last_patrol_at = -99.0
+	end
+
+	-- Patrol replacements: keep patrol_desired cars on scene, backup_every_s apart.
+	if patrol_cars < patrol_desired and ground < cfg.max_ground and now - state.last_patrol_at >= cfg.backup_every_s then
+		plan.patrol = true
+		state.last_patrol_at = now
+	end
+
+	-- Air support: scales with the group (one helicopter per 10 shooters, at
+	-- most air_max), only once a heavy wave has gone in and the pressure holds.
+	local air_target = math.clamp(math.ceil(shooters / cfg.shooters_per_air), 0, cfg.air_max)
+	if state.pressure >= cfg.air_pressure and state.waves >= 1 and state.air_sent < air_target
+		and now - state.last_air_at >= cfg.air_gap_s then
+		plan.air = true
+		state.air_sent += 1
+		state.last_air_at = now
+	end
+
+	-- Tank: only after a heavy wave has gone in, when the fight is really heavy.
+	if s.tank_ok == true and state.pressure >= cfg.tank_pressure and state.tank_sent < cfg.tank_max
+		and state.waves >= 1 and (shooters >= 3 or arms >= 3.5 or down >= 2) then
+		plan.tank = true
+		state.tank_sent += 1
+	end
+
+	return plan
+end
+
+return Director

@@ -3,6 +3,7 @@ local P = {}
 local C = require("@/core")
 local Doors = require("@/doors")
 local M = require("@/dispatch")
+local Dir = require("@/director")
 type Unit = any
 local log = C.log
 local VERSION = C.VERSION
@@ -481,14 +482,23 @@ end
 local function tank_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc, car, driver = u.scene, u.car, u.crew[1]
 	if not valid(car) or not alive(driver) then return false end
-	local best, best_d = nil, math.huge
-	for p in hot_near(u, ped, px, py, pz, 95.0) do
-		local x, y = position(p)
-		if x ~= nil and y ~= nil then
-			local d = dist(x, y, px, py)
-			if d < best_d then best, best_d = p, d end
+	-- hot_near sweeps every ped within 95 m (three itemsets): cache the pick
+	-- for half a second instead of running the sweep on every poll.
+	local now = C.time.now
+	if u.hot_best_at == nil or now - u.hot_best_at >= 0.5 or (u.hot_best ~= nil and not alive(u.hot_best)) then
+		u.hot_best_at = now
+		local best, best_d = nil, math.huge
+		for p in hot_near(u, ped, px, py, pz, 95.0) do
+			local x, y = position(p)
+			if x ~= nil and y ~= nil then
+				local d = dist(x, y, px, py)
+				if d < best_d then best, best_d = p, d end
+			end
 		end
+		u.hot_best = best
 	end
+	local best = u.hot_best
+	if best ~= nil and not alive(best) then best = nil end
 	if best ~= nil then
 		if not sc.tank_fired then
 			sc.tank_fired = true
@@ -527,14 +537,22 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 		call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
 		heli_task(u, px, py, pz + 28.0, 20.0)
 	end
-	local best, best_d = nil, math.huge
-	for p in hot_near(u, ped, px, py, pz, 95.0) do
-		local x, y = position(p)
-		if x ~= nil and y ~= nil then
-			local d = dist(x, y, px, py)
-			if d < best_d then best, best_d = p, d end
+	-- Same 95 m sweep as the tank: cached for half a second per helicopter.
+	local now = C.time.now
+	if u.hot_best_at == nil or now - u.hot_best_at >= 0.5 or (u.hot_best ~= nil and not alive(u.hot_best)) then
+		u.hot_best_at = now
+		local best, best_d = nil, math.huge
+		for p in hot_near(u, ped, px, py, pz, 95.0) do
+			local x, y = position(p)
+			if x ~= nil and y ~= nil then
+				local d = dist(x, y, px, py)
+				if d < best_d then best, best_d = p, d end
+			end
 		end
+		u.hot_best = best
 	end
+	local best = u.hot_best
+	if best ~= nil and not alive(best) then best = nil end
 	if best ~= nil then
 		sc.acted, sc.quiet_since = true, C.time.now
 		u.doing = "firing from the air"
@@ -648,8 +666,11 @@ local function scan_shared_threats(u: Unit, ped: string, px: number, py: number,
 		table.sort(alert_cand, function(a: any, b: any): boolean return a.d < b.d end)
 		-- Only the closest few at the waypoint are marked at a time: a busy
 		-- street can have 90 people in the circle, and putting all of them into
-		-- every unit's threat list at once blows the Luau tick budget.
-		for i = 1, math.min(#alert_cand, 6) do
+		-- every unit's threat list at once blows the Luau tick budget. The
+		-- director raises that cap as the scene's pressure grows (a big armed
+		-- group needs more than six targets marked at once).
+		local mark_cap = Dir.mark_cap(inc.director)
+		for i = 1, math.min(#alert_cand, mark_cap) do
 			shared_hot[alert_cand[i].p] = now
 			marked += 1
 		end
@@ -770,9 +791,28 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 	add_near(px, py, pz, reach)
 	local gz = C.ground_z(px, py)
 	if gz ~= nil and math.abs(gz - pz) > 2.0 then add_near(px, py, gz, reach) end
+	-- Officer circles only where the anchor circle does not already cover the
+	-- ground: with twenty officers around a waypoint this used to mean twenty
+	-- more people_near sweeps per scan, which blew the Luau tick budget once
+	-- the director started sending large responses. Extra circles are spaced at
+	-- least one officer reach apart and capped at five.
+	local officer_reach = if assault then 35.0 else 25.0
+	local centers: { { number } } = { { px, py, reach } }
 	for _, o in officers do
+		if #centers > 5 then break end
 		local ox, oy, oz = position(o)
-		if ox ~= nil and oy ~= nil then add_near(ox, oy, oz or pz, if assault then 35.0 else 25.0) end
+		if ox ~= nil and oy ~= nil then
+			local covered = dist(ox, oy, px, py) <= math.max(0.0, reach - officer_reach)
+			if not covered then
+				for _, c in centers do
+					if dist(ox, oy, c[1], c[2]) < officer_reach then covered = true; break end
+				end
+			end
+			if not covered then
+				table.insert(centers, { ox, oy, officer_reach })
+				add_near(ox, oy, oz or pz, officer_reach)
+			end
+		end
 	end
 	if assault then
 		for i, sp in nearby_interiors(px, py, pz) do
@@ -788,10 +828,11 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 			local a = alerts[1]
 			ainfo = string.format("alert (%.1f, %.1f, %.1f)x%d", a.x, a.y, a.z, #alerts)
 		end
-		log(string.format("police unit: scan debug: anchor (%.1f, %.1f, %.1f) r=%.0f raw=%d non-cop=%d; %s",
-			px, py, pz, reach, #people_near(px, py, pz, reach, ped), near_n, ainfo))
+		log(string.format("police unit: scan debug: anchor (%.1f, %.1f, %.1f) r=%.0f non-cop=%d circles=%d; %s",
+			px, py, pz, reach, near_n, #centers, ainfo))
 	end
 	local seen, fresh, targets = 0, 0, 0
+	local found: { { p: string, heat: number } } = {}
 	local why_new: { string } = {}
 	for p, _v in near_set do
 		if alive(p) then
@@ -870,11 +911,13 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 				if hit then
 					targets += 1
 					sc.threats[p] = now
+					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+					local heat = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+					sc.threat_heat[p] = heat
+					found[#found + 1] = { p = p, heat = heat }
 					if is_new then
 						fresh += 1
 						if how ~= nil then table.insert(why_new, how) end
-						local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-						sc.threat_heat[p] = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
 					end
 				end
 			end
@@ -892,6 +935,12 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 			sc.dt_sum_at = now
 			log(string.format("police unit: waypoint scan: %d person(s) in range, %d target(s)", seen, targets))
 		end
+	end
+	-- Share the result with the other units of the scene so they do not each
+	-- repeat the sweep.
+	if u.incident ~= nil then
+		u.incident.dscan = found
+		u.incident.dscan_at = now
 	end
 end
 
@@ -1228,11 +1277,27 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			log("police unit: a threat (" .. (if on_you == true then "attacking you" else "shooting or fighting") .. ")")
 		end
 		sc.threats[p] = at
-		local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-		if type(w) == "number" then sc.threat_heat[p] = WEAPON_HEAT[w] or 0.8 end
+		if sc.threat_heat[p] == nil then
+			local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+			if type(w) == "number" then sc.threat_heat[p] = WEAPON_HEAT[w] or 0.8 end
+		end
 	end
 	if u.distraction == true then
-		if u.polls % 2 == 0 then distraction_scan(u, sc, ped, px, py, pz) end
+		-- One sweep per scene every ~0.9 s, run by the lead unit and shared
+		-- through the incident: every unit scanning on its own multiplied the
+		-- people_near work by the number of units and blew the tick budget.
+		if is_lead(u) and (inc == nil or inc.dscan_at == nil or C.time.now - inc.dscan_at >= 0.9) then
+			distraction_scan(u, sc, ped, px, py, pz)
+		end
+		local ds = if inc ~= nil then inc.dscan else nil
+		if ds ~= nil then
+			for _, t in ds do
+				if alive(t.p) then
+					sc.threats[t.p] = C.time.now
+					sc.threat_heat[t.p] = t.heat
+				end
+			end
+		end
 		-- Regular doors around the waypoint: let the shared door pool unlock
 		-- and open closed ones (unsupported doors such as sliding track gates
 		-- are skipped there and left to the crew's navigation instead).
@@ -1620,47 +1685,43 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if d < tgt_d then tgt, tgt_d = p, d end
 			end
 		end
-		-- Unit pool: four active ground vehicles at most. Normal heat: two
-		-- patrol cars + one heavy van; at SWAT heat a third patrol car may join
-		-- (three patrol + one heavy). Heavy waves: one initial SWAT/NOOSE wave,
-		-- then one replacement wave 45 s later if only <=4 officers are left.
-		if not player_only then
-			local wanted_heavy = (heat >= HEAT_SWAT or down >= 2 or #list >= 5)
-			-- Enemy count >= 5 calls SWAT, not NOOSE; NOOSE is for very heavy
-			-- firepower or a really large group so it does not jump straight there.
-			local heavy_role = if (arms >= 4.0 or #list >= 8) then "noose" else "swat"
-			local heavy_waves = sc.heavy_waves or 0
-			local heavy_gap = C.time.now - (sc.heavy_at or sc.swat_at or -99.0)
-			local heavy_ready = wanted_heavy and ground < 4 and (
-				(heavy_waves == 0 and alive_cops < 8)
-				or (heavy_waves == 1 and heavy_gap >= 45.0 and alive_cops <= 4)
-			)
-			local patrol_cap = if heat >= HEAT_SWAT then 3 else 2
-			if heavy_ready then
-				sc.heavy_waves = heavy_waves + 1
+		-- Director (lib/director): sizes the response to the live fight instead
+		-- of fixed pools - patrol cars and SWAT/NOOSE vans scale with the number
+		-- of shooters and their firepower, waves are spaced, air and the tank
+		-- come when the pressure justifies them, and after a wipe the next wave
+		-- holds to regroup and goes in together.
+		if not player_only and inc ~= nil then
+			inc.director = inc.director or Dir.new()
+			local plan = Dir.step(inc.director, {
+				now = C.time.now, dt = dt, shooters = #list, arms = arms, down = down, hurt = hurt,
+				heat = heat, cops = alive_cops, patrol_cars = patrol_cars, heavy_cars = heavy_cars,
+				dead_heavies = dead_heavies, ground = ground, tank_ok = OPT.tank == true,
+			})
+			if plan.event ~= nil then log("police unit: " .. plan.event) end
+			if plan.heavy then
+				sc.heavy_waves = plan.wave
 				sc.heavy_at = C.time.now
 				sc.swat_at = C.time.now
-				sc.heavy_role = heavy_role
-				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (ground %d/4, cops %d)",
-					heat, #list, arms, down, if heavy_role == "noose" then "NOOSE heavy unit" else "SWAT", sc.heavy_waves, ground, alive_cops))
-				M.send_extra(heavy_role, tgt, u.incident)
-				if sc.air_at == nil then
-					sc.air_at = C.time.now
-					log("police unit: air support requested with the heavy unit")
-					M.send_extra("air", tgt, u.incident)
-				end
-			elseif ground < 4 and patrol_cars < patrol_cap and patrol_alive < patrol_cap * 2
-				and C.time.now - (sc.backup_at or -99) >= BACKUP_EVERY_S then
+				sc.heavy_role = plan.heavy_role
+				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (vans %d/%d, ground %d/%d, cops %d)",
+					plan.pressure, #list, arms, down, if plan.heavy_role == "noose" then "NOOSE heavy unit" else "SWAT",
+					plan.wave, (plan.heavy_alive or 0) + 1, plan.heavy_target, ground, Dir.CONFIG.max_ground, alive_cops))
+				M.send_extra(plan.heavy_role, tgt, u.incident)
+			elseif plan.patrol then
 				sc.backup_at = C.time.now
-				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): a replacement patrol car requested (ground %d/4, cops %d)",
-					heat, #list, arms, down, ground, alive_cops))
+				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): a patrol car requested (ground %d/%d, cops %d)",
+					plan.pressure, #list, arms, down, ground, Dir.CONFIG.max_ground, alive_cops))
 				M.send_extra("backup", tgt, u.incident)
-			elseif (sc.heavy_waves or 0) > 0 and OPT.tank and sc.tank_at == nil and heat >= HEAT_ALL
-				and (#list >= 3 or arms >= 3.5 or down >= 2) then
+			elseif plan.tank then
 				sc.tank_at = C.time.now
-				log(string.format("police unit: heat %.0f (%d shooters, %.1f arms, %d down): tank requested (Tank support is on)",
-					heat, #list, arms, down))
+				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): tank requested (Tank support is on)",
+					plan.pressure, #list, arms, down))
 				M.send_extra("tank", tgt, u.incident)
+			end
+			if plan.air then
+				sc.air_at = C.time.now
+				log(string.format("police unit: pressure %.0f: air support requested", plan.pressure))
+				M.send_extra("air", tgt, u.incident)
 			end
 		end
 		if sc.tank_at ~= nil and C.time.now - sc.tank_at < 6 then
@@ -1690,7 +1751,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if alive(o) then officer_ped = o :: string; break end
 		end
 		if officer_ped ~= nil and officer_ped ~= ped then
-			for k = 1, math.min(#list, 6) do
+			for k = 1, math.min(#list, Dir.mark_cap(u.incident ~= nil and u.incident.director or nil)) do
 				local p = list[k]
 				if p ~= ped and p ~= officer_ped then
 					mark_hostile(p, ped, officer_ped)
