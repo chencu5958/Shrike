@@ -244,10 +244,27 @@ local WANDER_FLAGS = 0x36
 -- and destroyed in this call), with their models (upper case). Past 12 m it
 -- also asks at a quarter and half of r: by a busy road the 40 m list left out
 -- a hurt man 6 m away and the burning car (live 2026-12-19; a capped list?).
+--
+-- One scan per point per poll: every police unit of a scene asks for the same
+-- centre and radius on the same tick (threat scan, game-cop scan, bystander
+-- scan), and a 60-95 m scan of a busy street is a few hundred native calls.
+-- The result is kept for a tenth of a second, which covers every caller of
+-- one tick and expires long before the next poll (0.5 s), so a caller that
+-- keeps the table (a unit's "before" snapshot) never sees it change under it.
+-- The tables are read-only: copy one before adding to it.
+local NEAR_REUSE_S = 0.1
+local near_cache: { [string]: { at: number, t: { [string]: string } } } = {}
+local near_cache_n = 0
+
 local function near(kind: number, x: number, y: number, z: number, r: number, getter_name: string?): { [string]: string }
-	local found: { [string]: string } = {}
 	local getter = getter_name
 		or if kind == VEHICLES then "MISC::_GET_VEHICLE_FROM_INDEXED_ITEM" else "MISC::_GET_PED_FROM_INDEXED_ITEM"
+	local key = string.format("%d|%.0f|%.0f|%.0f|%.0f|%s", kind, x, y, z, r, getter)
+	local cached = near_cache[key]
+	if cached ~= nil and C.time.now - cached.at <= NEAR_REUSE_S then
+		return cached.t
+	end
+	local found: { [string]: string } = {}
 	for _, rr in (if r > 12 then { r * 0.25, r * 0.5, r } else { r }) do
 	local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
 	if not ok_set then
@@ -271,6 +288,12 @@ local function near(kind: number, x: number, y: number, z: number, r: number, ge
 	end
 	call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
 	end
+	if near_cache_n >= 96 then
+		table.clear(near_cache)
+		near_cache_n = 0
+	end
+	near_cache[key] = { at = C.time.now, t = found }
+	near_cache_n += 1
 	return found
 end
 
@@ -437,8 +460,18 @@ local function people_near(x: number, y: number, z: number, r: number, ped: stri
 	local out: { string } = {}
 	local kind = C.ped_type
 	if kind == nil then return out end
+	-- The crew set is built once per call: crew_of_any walked every unit and
+	-- crew again for each person in the list, which on a 95 m scan of a busy
+	-- street is the inner half of the cost.
+	local ours: { [string]: boolean } = {}
+	for _, u in pairs(units) do
+		for _, o in pairs(u.crew) do
+			if type(o) == "string" then ours[o] = true end
+		end
+		if type(u.k9) == "string" then ours[u.k9] = true end
+	end
 	for p in near(kind, x, y, z, r) do
-		if p ~= ped and not crew_of_any(p) then table.insert(out, p) end
+		if p ~= ped and not ours[p] then out[#out + 1] = p end
 	end
 	return out
 end

@@ -684,7 +684,11 @@ if not ok_draw or type(Draw) ~= "table" then Draw = nil end
 
 local RT_W, RT_H = 690, 1206 -- the display size the game's phone apps use
 local phone = { ent = nil :: string?, rt = -1, on = nil :: string?, was = -1, fails = 0, warm = 0 }
-local render_default: number? = nil
+-- The default script render target is 0 in 1.0.2.1. The native that used to
+-- report it (HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID) is a
+-- constant-return stub in this build (VISE's validator), so the number is
+-- taken as a constant instead of asking a stub every session.
+local RENDER_DEFAULT = 0
 
 local function rgb(r: number, g: number, b: number, a: number): { number }
 	return { math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5), a }
@@ -742,12 +746,15 @@ end
 local function phone_entity(): string?
 	local ped = me()
 	if ped == nil then return nil end
-	local okm, model = call("MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED", "h->u32", ped)
+	-- 1.0.2.1 model hashes are 64-bit (VISE: h->u64); reading them as u32 kept
+	-- only the low half, so two models sharing it read as the same phone.
+	local okm, model = call("MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED", "h->u64", ped)
 	for _, name in { "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", "ENTITY::_GET_ENTITY_ATTACHED_TO_PED_LEFT_HAND" } do
 		local ok, e = call(name, "h->h", ped)
 		if ok and valid(e) then
-			local ok2, m = call("ENTITY::GET_ENTITY_MODEL", "h->u32", e)
-			if ok2 and okm and type(m) == "number" and m ~= 0 and m == model then
+			local ok2, m = call("ENTITY::GET_ENTITY_MODEL", "h->u64", e)
+			if ok2 and okm and type(m) == "string" and type(model) == "string"
+				and m ~= "0x0000000000000000" and m == model then
 				return e
 			end
 		end
@@ -1103,10 +1110,6 @@ local function call_draw(dt: number)
 	Draw.begin_frame(dt)
 	Draw.set_screen(RT_W, RT_H)
 	if phone_attach() then
-		if render_default == nil then
-			local ok, id = call("HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID", "->i32")
-			render_default = if ok and type(id) == "number" then id else 0
-		end
 		call("HUD::SET_TEXT_RENDER_ID", "i32->", phone.rt)
 		local painter = if settings_open and call_state == "idle" then draw_settings_screen else draw_call_screen
 		local ok, err = pcall(painter, Draw.width(), 1080)
@@ -1117,8 +1120,7 @@ local function call_draw(dt: number)
 			sprite_warn_at = C.time.now
 			log(string.format("phone UI drew %d sprites this frame (kit limit 360)", used))
 		end
-		local rd: number = if render_default ~= nil then render_default else 0
-		call("HUD::SET_TEXT_RENDER_ID", "i32->", rd)
+		call("HUD::SET_TEXT_RENDER_ID", "i32->", RENDER_DEFAULT)
 		if ok and phone.on == nil then phone.warm += 1 end
 		if not ok and not warned["calldraw"] then
 			warned["calldraw"] = true

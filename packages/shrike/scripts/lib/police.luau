@@ -417,6 +417,18 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							chosen_x, chosen_y = tx, ty
 							if not taken then break end
 						end
+						-- Put the spot on the walkable navmesh before tasking it: an
+						-- angle/radius pick lands in walls, fences and canals often
+						-- enough that the officer walks at it until the 1.2 s stall
+						-- kick shoves him sideways. One query per spot (a spot is
+						-- re-picked every 10 s) is cheaper than a stuck officer, and
+						-- the game's own ped navmesh is the one the walk task uses.
+						do
+							local nx, ny = C.navmesh_point(chosen_x :: number, chosen_y :: number, az, 8.0)
+							if nx ~= nil and ny ~= nil then
+								chosen_x, chosen_y = nx, ny
+							end
+						end
 						sc.spot[o] = { x = chosen_x :: number, y = chosen_y :: number, at = now }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, chosen_x :: number, chosen_y :: number, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					end
@@ -694,22 +706,30 @@ local function hot_near(u: Unit, ped: string, px: number, py: number, pz: number
 	end
 	for _, p in people_near(px, py, pz, radius, ped) do
 		if alive(p) then
-			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-			if cop ~= true then
-				local hot = false
-				local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
-				if on_you == true then hot = true end
-				if not hot then
-					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-					if shooting == true then hot = true end
-				end
-				if not hot then
-					for _, o in officers do
-						local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-						if on_them == true then hot = true; break end
+			-- A person already known to be fighting is re-tested once every 4 s
+			-- instead of on every poll: the per-officer combat loop below is the
+			-- expensive half of this scan, and a fight outlives the 6 s an entry
+			-- stays hot for. The gap still lets a finished fight cool down, so
+			-- the scene's heat can drop again.
+			local seen_at = u.hot[p]
+			if seen_at == nil or now - seen_at >= 4.0 then
+				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
+				if cop ~= true then
+					local hot = false
+					local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+					if on_you == true then hot = true end
+					if not hot then
+						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+						if shooting == true then hot = true end
 					end
+					if not hot then
+						for _, o in officers do
+							local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
+							if on_them == true then hot = true; break end
+						end
+					end
+					if hot then u.hot[p] = now end
 				end
-				if hot then u.hot[p] = now end
 			end
 		end
 	end

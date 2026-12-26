@@ -266,6 +266,17 @@ local function scene_poll(u: Unit, ped: string, px: number, py: number, pz: numb
 	return F.ems_poll(u, ped, px, py, pz)
 end
 
+-- Body armour, on the 1.0.2.1 natives that really carry it: the six body-part
+-- zones 0..5 via PED::_FORCE_SET_PED_ARMOUR_ON_BODY_PART ("h,f32,i32,b->",
+-- verified by VISE's validator). PED::SET_PED_ARMOUR is NOT armour in this
+-- build: it is a repurposed CPedECS_C3E timer native, so the tactical officers
+-- spawned with no armour at all while the log said they had 100.
+local function set_armour(p: string, value: number)
+	for zone = 0, 5 do
+		call("PED::_FORCE_SET_PED_ARMOUR_ON_BODY_PART", "h,f32,i32,b->", p, value, zone, false)
+	end
+end
+
 local function unit_poll(u: Unit, ped: string)
 	u.polls += 1
 	if u.delay_backup ~= nil and C.time.now >= u.delay_backup then
@@ -437,7 +448,7 @@ local function unit_poll(u: Unit, ped: string)
 							call("WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED", "h,u32,u32->", p, TACTICAL_SET, LOADOUT)
 							-- Tactical officers are armoured: they hold a fight
 							-- long enough for the rest of the response to arrive.
-							call("PED::SET_PED_ARMOUR", "h,i32->", p, 100)
+							set_armour(p, 100)
 							call("PED::SET_PED_MAX_HEALTH", "h,i32->", p, 300)
 							call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", p, 300, EMPTY_HANDLE, false, false)
 						elseif svc.key == "police" then
@@ -448,7 +459,7 @@ local function unit_poll(u: Unit, ped: string)
 								if not okg or given == 0 then
 									log("police unit: the patrol shotgun item was not accepted by the game")
 								end
-								call("PED::SET_PED_ARMOUR", "h,i32->", p, 50)
+								set_armour(p, 50)
 							else
 								-- Sidearm: scripted patrol officers spawn unarmed, so
 								-- without one they show empty hands until an attack
@@ -901,6 +912,11 @@ local function unit_poll(u: Unit, ped: string)
 end
 
 local poll_left = 0.0
+-- The unit list is polled a quarter at a time on the 0.125 s ticks below: all
+-- of them on the same tick was where the 30-50 ms spike came from.
+local poll_units: { Unit } = {}
+local poll_slot_left = 0.0
+local poll_slot = 0
 local start_cleared, last_assault_at = false, -99.0
 -- Per-officer stray-bullet tolerance: a single light hit is only recorded;
 -- two hits, 20+ damage or a downed officer counts as an attack.
@@ -1177,7 +1193,8 @@ vise.on_tick(function(dt: number)
 				end
 			end
 			for _, key in drop do units[key] = nil end
-			for _, u in active do unit_poll(u, ped) end
+			-- Handed to the 0.125 s slot loop at the end of this handler.
+			poll_units = active
 			-- Drop assault tracking for officers whose unit has finished so the
 			-- per-handle tables do not grow over a long session.
 			-- Every Shrike crew member and vehicle, of every service: the John Wick
@@ -1470,6 +1487,25 @@ vise.on_tick(function(dt: number)
 			end
 		end
 		U.update_game_time()
+	end
+	-- Unit polling, a quarter of the list every 0.125 s: every unit is still
+	-- polled once per 0.5 s, in the same order and with the same poll counters,
+	-- but the scan and threat work of the whole list no longer lands on one
+	-- tick. A unit that finished between the snapshot and its slot is skipped.
+	poll_slot_left -= dt
+	if poll_slot_left <= 0 then
+		poll_slot_left = 0.125
+		poll_slot = (poll_slot + 1) % 4
+		if #poll_units > 0 then
+			local ped_slot = me()
+			if ped_slot ~= nil then
+				for i, u in poll_units do
+					if (i - 1) % 4 == poll_slot and u.phase ~= "gone" then
+						unit_poll(u, ped_slot)
+					end
+				end
+			end
+		end
 	end
 end)
 

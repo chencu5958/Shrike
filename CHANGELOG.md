@@ -4,6 +4,17 @@ All notable changes to Shrike. The mod is a fork of
 [Help Me! by keiranross](https://github.com/keiranross/HelpMe) (GPL-3.0);
 independent branch, not synced with upstream.
 
+## 2.3.1 - Changes from 2.3.0
+
+- Fixed tactical and patrol body armour: `PED::SET_PED_ARMOUR` is not armour in 1.0.2.1 (a repurposed CPedECS_C3E timer native, per VISE's validator), so SWAT/NOOSE and the shotgun patrol officer spawned with no armour at all while the code said 100 and 50. All six body zones are now set with `PED::_FORCE_SET_PED_ARMOUR_ON_BODY_PART` (`set_armour` in `main.luau`).
+- Fixed the call screen latching onto the wrong phone: model hashes are 64-bit in 1.0.2.1, but `MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED` and `ENTITY::GET_ENTITY_MODEL` were read as `u32`, so only the low half was compared. Both sides now use `h->u64`.
+- Removed a stub native from the phone drawing path: `HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID` returns a constant 0 in 1.0.2.1, so the default script render target is taken as a constant instead.
+- Performance: entity scans are cached for a tenth of a second (`near` in `core.luau`), so every unit, the threat scan, the game-cop scan and the bystander scan of one tick share one itemset pass instead of each repeating it. The cache expires long before the next 0.5 s poll, so a unit's "before" spawn snapshot never changes under it.
+- Performance: `people_near` builds the crew set once per call instead of walking every unit and crew again for each person in the list.
+- Performance: the unit list is polled a quarter at a time on 0.125 s ticks (`main.luau`): every unit is still polled once per 0.5 s, in the same order and with the same poll counters, but the per-unit scan and threat work no longer lands on one tick as a 30-50 ms spike.
+- Performance: a person already known to be fighting is re-tested every 4 s instead of on every poll. The per-officer combat loop was the expensive half of the threat scan; the 6 s cool-down still lets a finished fight go, so a scene's heat can drop again.
+- Police pathing: a search spot is put on the game's ped navmesh (`PATH::_FIND_CLOSEST_NAVMESH_POINT`) before the walk task is issued, so officers no longer walk at a wall, fence or canal until the 1.2 s stall kick shoves them sideways.
+
 ## 2.3.0 - Changes from 2.2.0
 
 - Raised the minimum VISE version to 1.0.0 (no 0.9.x compatibility) and adopted its built-in natives:
