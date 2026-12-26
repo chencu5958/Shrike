@@ -567,8 +567,13 @@ local function unit_poll(u: Unit, ped: string)
 		-- Waypoint assault: drive right up to the marker (cars used to stop up to
 		-- 50 m out and the crew then had to jog in for half a minute).
 		local wp_close_stop = u.distraction == true and OPT.assault ~= false
+		-- John Wick CQB: tactical vans drop the crew much closer (24 m instead
+		-- of 55 m) so the officers reach the fight in seconds, not a long walk.
 		local stop_m = if wp_close_stop then 14.0
-			elseif svc.key == "police" then (if tactical then SWAT_STOP_M else POLICE_STOP_M) else ARRIVE_M
+			elseif svc.key == "police" then
+				(if OPT.john_wick == true then (if tactical then 24.0 else 30.0)
+					else (if tactical then SWAT_STOP_M else POLICE_STOP_M))
+			else ARRIVE_M
 		local slow_now = type(speed) ~= "number" or speed <= 6.0
 		if stop_for_police and flat <= stop_m + 10.0 and (type(speed) == "number" and speed > 6.0) and u.polls % 2 == 0 then
 			if valid(u.crew[1]) then
@@ -1275,7 +1280,7 @@ vise.on_tick(function(dt: number)
 						end
 					end
 					if removed > 0 or cars_removed > 0 then
-						if now_c - jw_cop_log_at >= 3.0 then
+						if now_c - jw_cop_log_at >= 15.0 then
 							jw_cop_log_at = now_c
 							log(string.format("john wick mode: removed %d native police officer(s) and %d vehicle(s) near the player",
 								removed, cars_removed))
