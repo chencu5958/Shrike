@@ -182,13 +182,17 @@ local BLOCK = {
 
 -- One press registers once: just_pressed is already true only on the tick of
 -- the press, but a pad key that also arrives as its keyboard/game key (or a
--- frame that runs the tick twice) must not count as a second press.
-local last_press_at = -9.0
+-- frame that runs the tick twice) must not count as a second press. The
+-- debounce is per action: a global cooldown dropped the confirm/next press
+-- when a direction was tapped right before it.
+local last_press_at: { [string]: number } = {}
 local function pressed(key: string, pad: string, game_key: string?): boolean
-	if C.time.now - last_press_at < 0.12 then return false end
+	local now = C.time.now
+	local last = last_press_at[key]
+	if last ~= nil and now - last < 0.12 then return false end
 	local hit = vise.input.just_pressed(key) or vise.input.pad_just_pressed(pad :: any)
 		or (game_key ~= nil and vise.input.just_pressed(game_key))
-	if hit then last_press_at = C.time.now end
+	if hit then last_press_at[key] = now end
 	return hit
 end
 
@@ -600,8 +604,11 @@ local function app_tick()
 		return
 	end
 	local hit = p.app_poll(tile_id :: number)
-	if type(hit) == "number" and hit > 0 and call_state == "idle" then
-		start_call()
+	if type(hit) == "number" and hit > 0 then
+		-- A finished call screen (sent/ended) must not swallow the tap: reset
+		-- to idle first so the tile answers at once, as it does from idle.
+		if call_state == "sent" or call_state == "ended" then set_state("idle") end
+		if call_state == "idle" then start_call() end
 	end
 	if settings_tile_id == nil then
 		if C.time.now < settings_tile_next_try then return end
@@ -622,15 +629,18 @@ local function app_tick()
 		return
 	end
 	local shit = p.app_poll(settings_tile_id :: number)
-	if type(shit) == "number" and shit > 0 and call_state == "idle" then
-		settings_open = not settings_open
-		settings_sel = 1
-		settings_page = 1
-		panel_page = 1
-		unit_page = 1
-		scene_sel = 1
-		dispatch_prompt = false
-		dispatch_note = nil
+	if type(shit) == "number" and shit > 0 then
+		if call_state == "sent" or call_state == "ended" then set_state("idle") end
+		if call_state == "idle" then
+			settings_open = not settings_open
+			settings_sel = 1
+			settings_page = 1
+			panel_page = 1
+			unit_page = 1
+			scene_sel = 1
+			dispatch_prompt = false
+			dispatch_note = nil
+		end
 	end
 end
 

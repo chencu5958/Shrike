@@ -1790,6 +1790,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local plan = Dir.step(u.incident.director, {
 					now = C.time.now, dt = 0.5, shooters = 0, fleeing = fleeing,
 					ground = ground_n, patrol_cars = patrol_n, air_cars = air_n, cops = 0, heat = sc.heat or 0.0,
+					john_wick = OPT.john_wick == true,
 				})
 				if plan.event ~= nil then log("police unit: " .. plan.event) end
 				if plan.air then

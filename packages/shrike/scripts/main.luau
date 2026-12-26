@@ -920,6 +920,7 @@ local calm_log_at, calm_pull_log_at = -99.0, -99.0
 local cqb_evade_at: number? = nil
 local jw_call_at = -99.0
 local jw_cop_log_at = -99.0
+local jw_veh_sweep_at = -99.0
 local spawn_stats_seen, spawn_stats_blocked = 0, 0
 local spawn_log_at = -99.0
 local spawn_filters: { any } = {}
@@ -1174,12 +1175,16 @@ vise.on_tick(function(dt: number)
 			for _, u in active do unit_poll(u, ped) end
 			-- Drop assault tracking for officers whose unit has finished so the
 			-- per-handle tables do not grow over a long session.
+			-- Every Shrike crew member and vehicle, of every service: the John Wick
+			-- native-police cleanup must never touch a unit Shrike itself spawned.
 			local live_officers: { [string]: boolean } = {}
+			local shrike_cars: { [string]: boolean } = {}
 			for _, u in active do
-				if u.svc.key == "police" and u.phase ~= "gone" then
+				if u.phase ~= "gone" then
 					for _, o in u.crew do
 						if o ~= nil and valid(o) then live_officers[o :: string] = true end
 					end
+					if type(u.car) == "string" and valid(u.car) then shrike_cars[u.car] = true end
 				end
 			end
 			for h in pairs(officer_hp_seen) do
@@ -1229,34 +1234,59 @@ vise.on_tick(function(dt: number)
 				-- John Wick mode: the game's own dispatch spawns do not go through
 				-- the vise.spawn hooks (the log shows no non-vise spawn requests),
 				-- so native officers that do appear near the wanted player are
-				-- removed outright: only the Shrike crews fight the player.
-				if OPT.john_wick == true and wanted_c > 0 and #game_cops > 0 then
-					local removed = 0
+				-- removed outright, together with their car (unless it is a
+				-- Shrike unit's own vehicle or has Shrike crew inside). Shrike's
+				-- own spawns use VISE::_CREATE_* and are excluded by handle.
+				if OPT.john_wick == true and wanted_c > 0 then
+					local removed, cars_removed = 0, 0
 					for _, p in game_cops do
 						if alive(p) then
-							local okv, veh = call("PED::GET_VEHICLE_PED_IS_IN", "h,b->h", p, false)
+							local okv, veh = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", p, false)
 							M.free_script_entity(p)
 							removed += 1
-							if okv and type(veh) == "string" and valid(veh) then
+							if okv and type(veh) == "string" and valid(veh) and shrike_cars[veh] ~= true then
 								local ours_in = false
 								for h in pairs(live_officers) do
-									local okv2, v2 = call("PED::GET_VEHICLE_PED_IS_IN", "h,b->h", h, false)
+									local okv2, v2 = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", h, false)
 									if okv2 and v2 == veh then ours_in = true; break end
 								end
-								if not ours_in then M.free_script_entity(veh) end
+								if not ours_in then
+									M.free_script_entity(veh)
+									cars_removed += 1
+								end
 							end
 						end
 					end
-					if removed > 0 then
+					-- Empty native police cars left behind (the dispatch car spawns
+					-- before its officers): sweep nearby vehicles by model, never a
+					-- Shrike vehicle.
+					if bx ~= nil and by ~= nil and bz ~= nil and now_c - jw_veh_sweep_at >= 1.0 then
+						jw_veh_sweep_at = now_c
+						for vh, model in C.near(C.VEHICLES, bx, by, bz, 100.0) do
+							if shrike_cars[vh] ~= true then
+								local num = tonumber(model)
+								local cop_car = (num ~= nil and M.police_models[num] == true)
+									or M.police_models[string.upper(model)] == true
+								if cop_car then
+									M.free_script_entity(vh)
+									cars_removed += 1
+								end
+							end
+						end
+					end
+					if removed > 0 or cars_removed > 0 then
 						if now_c - jw_cop_log_at >= 3.0 then
 							jw_cop_log_at = now_c
-							log(string.format("john wick mode: removed %d native police officer(s) near the player", removed))
+							log(string.format("john wick mode: removed %d native police officer(s) and %d vehicle(s) near the player",
+								removed, cars_removed))
 						end
-						local still: { string } = {}
-						for _, p in game_cops do
-							if alive(p) then still[#still + 1] = p end
+						if removed > 0 then
+							local still: { string } = {}
+							for _, p in game_cops do
+								if alive(p) then still[#still + 1] = p end
+							end
+							game_cops = still
 						end
-						game_cops = still
 					end
 				end
 				local calm = wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0
