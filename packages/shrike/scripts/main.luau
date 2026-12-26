@@ -1280,7 +1280,8 @@ vise.on_tick(function(dt: number)
 						end
 					end
 					if removed > 0 or cars_removed > 0 then
-						if now_c - jw_cop_log_at >= 15.0 then
+						local log_gap = if removed > 0 then 15.0 else 30.0
+						if now_c - jw_cop_log_at >= log_gap then
 							jw_cop_log_at = now_c
 							log(string.format("john wick mode: removed %d native police officer(s) and %d vehicle(s) near the player",
 								removed, cars_removed))

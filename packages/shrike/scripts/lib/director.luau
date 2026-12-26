@@ -67,6 +67,7 @@ local CONFIG = {
 	john_wick_heavy_max = 8,
 	john_wick_heavy_batch = 2,
 	john_wick_max_ground = 14,
+	john_wick_heavy_total_max = 24,
 	-- Wipe: when the officers on scene drop to wipe_cops (from at least
 	-- wipe_from), the director holds everything for regroup_s so the next
 	-- wave arrives together instead of trickling in two at a time.
@@ -266,12 +267,13 @@ function Director.step(state, s: Snapshot): Plan
 	-- scene; a dead van frees its slot at once (dead_heavies is already out of
 	-- ground). John Wick mode sends up to john_wick_heavy_batch vans together
 	-- (two vans = eight officers at once) instead of one at a time.
-	if active_heavy < heavy_target and state.waves < cfg.heavy_total_max and ground < max_ground
+	local total_cap = if jw then cfg.john_wick_heavy_total_max else cfg.heavy_total_max
+	if active_heavy < heavy_target and state.waves < total_cap and ground < max_ground
 		and now - state.last_heavy_at >= wave_gap then
 		local batch = 1
 		if jw then
 			batch = math.clamp(math.min(cfg.john_wick_heavy_batch, heavy_target - active_heavy,
-				max_ground - ground, cfg.heavy_total_max - state.waves), 1, cfg.john_wick_heavy_batch)
+				max_ground - ground, total_cap - state.waves), 1, cfg.john_wick_heavy_batch)
 		end
 		plan.heavy = true
 		plan.heavy_count = batch
