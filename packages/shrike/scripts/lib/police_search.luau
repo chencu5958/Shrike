@@ -22,6 +22,7 @@ local EMPTY_HANDLE = C.EMPTY_HANDLE
 local SEARCH_M = C.SEARCH_M
 local SEARCH_S = C.SEARCH_S
 local SEARCH_TASK_S = C.SEARCH_TASK_S
+local off_of = Ctx.off_of
 local inside_point = Ctx.inside_point
 local inside_entity = Ctx.inside_entity
 local nearby_interiors = Ctx.nearby_interiors
@@ -29,7 +30,7 @@ local is_lead = Ctx.is_lead
 local leads_of = Ctx.leads_of
 local push_lead = Ctx.push_lead
 local air_poll = Sup.air_poll
-C.need("police_search", Ctx, "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
+C.need("police_search", Ctx, "off_of", "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
 C.need("police_search", Sup, "air_poll")
 C.need("police_search", M, "boat_drive", "drive_to", "in_water")
 C.need("police_search", Doors, "request")
@@ -80,8 +81,11 @@ end
 local function search_poll(u: Unit, px: number, py: number, pz: number, only: { [string]: boolean }?)
 	local sc = u.scene
 	local now = C.time.now
-	for k, _v in sc.spot do
-		if not alive(k) then sc.spot[k] = nil end
+	sc.off = sc.off or {}
+	-- A dead officer's record goes with him: the spot, the task and the
+	-- timers in it are all stale (DESIGN.md, section 9 step 3).
+	for k in pairs(sc.off) do
+		if not alive(k) then sc.off[k] = nil end
 	end
 	local living: { string } = {}
 	for _, o in u.crew do
@@ -105,7 +109,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 		if only ~= nil and not only[o] then continue end
 		local ox, oy, oz = position(o)
 		if ox ~= nil and oy ~= nil then
-			local s = sc.spot[o]
+			local s = off_of(sc, o).spot
 			-- A door that could not be reached in its whole task window is
 			-- remembered so the next pick goes to another building instead.
 			if s ~= nil and s.door ~= nil and now - s.at >= SEARCH_TASK_S then
@@ -155,7 +159,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 				-- entity so the game's navigation takes doors and stairs.
 				if lead_ped ~= nil and valid(lead_ped) then
 					local tx, ty, tz = position(lead_ped)
-					sc.spot[o] = { x = tx or ax, y = ty or ay, at = now }
+					off_of(sc, o).spot = { x = tx or ax, y = ty or ay, at = now }
 					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, lead_ped, 15000, 2.0, 2.0)
 				elseif inside then
 					if not sc.inside_logged then
@@ -171,7 +175,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 					local bx, by, bz = ax, ay, az
 					if officer_inside then bx, by, bz = ox, oy, oz or az end
 					if dist(ox, oy, bx, by) > 4.0 then
-						sc.spot[o] = { x = bx, y = by, at = now }
+						off_of(sc, o).spot = { x = bx, y = by, at = now }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, bx, by, bz, 1.8, EMPTY_HANDLE, false, 0, -1.0)
 					else
 						local tx, ty = bx, by
@@ -182,7 +186,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							tx, ty = cx, cy
 							if not officer_inside or inside_point(cx, cy, bz) then break end
 						end
-						sc.spot[o] = { x = tx, y = ty, at = now }
+						off_of(sc, o).spot = { x = tx, y = ty, at = now }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 1.4, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				else
@@ -197,7 +201,8 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							local d = doors[(start - 1 + k) % #doors + 1]
 							local bad = sc.bad_doors ~= nil and sc.bad_doors[d.id] ~= nil and now - sc.bad_doors[d.id] < 120.0
 							local taken = false
-							for other, os in sc.spot do
+							for other, rec in pairs(sc.off) do
+								local os = rec.spot
 								if other ~= o and os ~= nil and dist(os.x, os.y, d.x, d.y) < 8.0 then taken = true; break end
 							end
 							if not bad and not taken then door = d; break end
@@ -209,7 +214,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							sc.building_logged = true
 							log("police unit: checking an enterable building nearby")
 						end
-						sc.spot[o] = { x = door.x, y = door.y, at = now, door = door.id, fx = ox, fy = oy }
+						off_of(sc, o).spot = { x = door.x, y = door.y, at = now, door = door.id, fx = ox, fy = oy }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					else
 						local chosen_x, chosen_y = nil, nil
@@ -218,7 +223,8 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							local r = 6.0 + math.random() * (SEARCH_M - 6.0)
 							local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
 							local taken = false
-							for other, os in sc.spot do
+							for other, rec in pairs(sc.off) do
+								local os = rec.spot
 								if other ~= o and os ~= nil and dist(os.x, os.y, tx, ty) < 8.0 then taken = true; break end
 							end
 							chosen_x, chosen_y = tx, ty
@@ -236,7 +242,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 								chosen_x, chosen_y = nx, ny
 							end
 						end
-						sc.spot[o] = { x = chosen_x :: number, y = chosen_y :: number, at = now }
+						off_of(sc, o).spot = { x = chosen_x :: number, y = chosen_y :: number, at = now }
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, chosen_x :: number, chosen_y :: number, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				end

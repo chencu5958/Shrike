@@ -131,6 +131,24 @@ local function nearby_interiors(ax: number, ay: number, az: number): { any }
 	return hit.spots
 end
 
+-- One record per officer instead of seven parallel tables keyed by handle
+-- (searcher / spot / tasked / task_target / shot_at / walk_at / assault_stall):
+-- the Officer view of DESIGN.md, section 9 step 3. Reading a record creates it,
+-- so the call sites stay one line each.
+local function off_of(sc: any, h: string): any
+	local t = sc.off
+	if t == nil then
+		t = {}
+		sc.off = t
+	end
+	local r = t[h]
+	if r == nil then
+		r = {}
+		t[h] = r
+	end
+	return r
+end
+
 local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
 
 -- The crew's loadout: the same lists core measures weapon heat from, so there
@@ -191,6 +209,7 @@ local function draw_weapon(o: string, heavy: boolean?): boolean
 	return false
 end
 
+Ctx.off_of = off_of
 Ctx.interior_id_at = interior_id_at
 Ctx.inside_point = inside_point
 Ctx.is_lead = is_lead

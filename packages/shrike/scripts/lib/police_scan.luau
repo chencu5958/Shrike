@@ -190,12 +190,12 @@ end
 -- already fighting/shooting as a hostile target immediately - no hands-up
 -- warning. Adding them to sc.threats sends the normal combat loop at them with
 -- TASK_COMBAT_PED, which pulls the whole scene into a firefight and feeds heat.
-local DISTRACTION_M = 45.0
+local DISTRACTION_M = C.DISTRACTION_M -- one copy of the number: core.TUNING
 -- One radius for both ends of a waypoint threat: the sweep keeps a target up to
 -- this far from the marker, and the per-poll clean-up keeps it for the same
 -- distance. Two different radii made targets in between appear and disappear
 -- every second ("a threat lost" then "engaging" again).
-local DISTRACTION_FAR_M = DISTRACTION_M + 55.0
+local DISTRACTION_FAR_M = C.DISTRACTION_FAR_M
 local faction_groups: { [number]: boolean }? = nil
 local function faction_group(hash: number): boolean
 	if faction_groups == nil then

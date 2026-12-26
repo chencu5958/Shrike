@@ -170,6 +170,15 @@ local function k9_tick(u: Unit)
 			u.k9_before = nil
 			M.show_crew(p, "k9", 1)
 			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p, KEEP_S)
+			-- A scripted dog flees gunfire like any passer-by - it ran off the
+			-- moment a fight started. Same combat setup as the officers, the COP
+			-- relationship group so the crew is friendly, and event blocking on:
+			-- from here the dog only does what the K9 block in police_poll tasks.
+			if u.scene ~= nil then P.police_ready(u.scene, p) end
+			call("PED::SET_PED_RELATIONSHIP_GROUP_HASH", "h,u32->", p, COP_REL)
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, true)
+			call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", p, C.ALWAYS_FLEE, false)
+			call("PED::SET_PED_FLEE_ATTRIBUTES", "h,i32,b->", p, C.NEVER_FLEE, true)
 			log(string.format("%s unit: K9 police dog on scene with the handler", u.role == "noose" and "NOOSE" or "SWAT"))
 			return
 		end
@@ -794,6 +803,20 @@ local function unit_poll(u: Unit, ped: string)
 		end
 	elseif u.phase == "out" then
 		k9_tick(u)
+		-- A wiped crew is a finished unit. Without this it sat on the phone
+		-- panel showing its last status ("backup called") until the quiet
+		-- timer ran out - up to a minute of a unit that no longer existed.
+		-- keep = true hands the car and the bodies back to the game instead of
+		-- deleting them: they stay on the street and the game's own cleanup
+		-- takes them, and a released entity no longer counts as a mission one.
+		local any_alive = false
+		for _, p in u.crew do
+			if alive(p) then any_alive = true; break end
+		end
+		if not any_alive then
+			M.finish(u, "the crew is gone", true)
+			return
+		end
 		local busy = scene_poll(u, ped, ax, ay, az)
 		if not busy and u.role ~= "air" and u.role ~= "tank" and (u.polls == 4 or u.polls % 10 == 0) then
 			for i, p in u.crew do
@@ -1284,7 +1307,7 @@ vise.on_tick(function(dt: number)
 				-- calm window ends), so the ignore flag cannot be used as cover.
 				local hit_cop = false
 				for _, p in game_cops do
-					local okh, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
+					local okh, hit = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
 					if okh and hit == true then
 						call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", p)
 						hit_cop = true
@@ -1448,10 +1471,10 @@ vise.on_tick(function(dt: number)
 				if is_police or is_medic then
 					for _, o in u.crew do
 						if o ~= nil and valid(o) then
-							local ok, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, ped, false, false)
+							local ok, hit = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, ped, false, false)
 							local by_car = false
 							if not (ok and hit == true) and my_veh ~= nil then
-								local okc, vh = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, my_veh, false, false)
+								local okc, vh = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", o, my_veh, false, false)
 								by_car = okc and vh == true
 							end
 							local hs = o :: string
@@ -1462,6 +1485,12 @@ vise.on_tick(function(dt: number)
 							officer_hp_seen[hs] = if type(hnow) == "number" then hnow else hprev
 							if (ok and hit == true) or by_car then
 								call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", o)
+								-- Say it out loud once per hit: the next log then
+								-- shows whether the hit was seen at all, and which
+								-- branch it took, without guessing from the stars.
+								C.log_every("officer_hit", 2.0, string.format(
+									"wanted: the player hit a %s crew officer (dmg %.0f, punish %s)",
+									u.svc.key, dmg, tostring(OPT.wanted_punish)))
 								if is_medic then
 									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 										last_assault_at = now

@@ -4,6 +4,7 @@ local C = require("@/core")
 local Doors = require("@/doors")
 local M = require("@/dispatch")
 local Ctx = require("@/police_ctx")
+local off_of = Ctx.off_of
 local interior_id_at = Ctx.interior_id_at
 local inside_point = Ctx.inside_point
 local inside_entity = Ctx.inside_entity
@@ -21,7 +22,7 @@ local auto_support = Sup.auto_support
 local Scan = require("@/police_scan")
 local scan_shared_threats = Scan.scan_shared_threats
 local distraction_scan = Scan.distraction_scan
-local DISTRACTION_FAR_M = Scan.DISTRACTION_FAR_M
+local DISTRACTION_FAR_M = C.DISTRACTION_FAR_M
 local Search = require("@/police_search")
 local walk_direct = Search.walk_direct
 local search_poll = Search.search_poll
@@ -36,12 +37,12 @@ local COMBAT_FLAGS = Eng.COMBAT_FLAGS
 local COMBAT_THREAT = Eng.COMBAT_THREAT
 local COMBAT_DURATION = Eng.COMBAT_DURATION
 local Dir = require("@/director")
-C.need("police", Ctx, "interior_id_at", "UNARMED_WEAPON", "draw_weapon", "given_weapon", "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
+C.need("police", Ctx, "off_of", "interior_id_at", "UNARMED_WEAPON", "draw_weapon", "given_weapon", "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
 C.need("police", Sup, "air_leave", "air_poll", "auto_support", "heli_task", "tank_poll")
 C.need("police", M, "call_police", "mark_suspect", "send_extra", "send_key")
 C.need("police", Doors, "request")
 C.need("police", Dir, "CONFIG", "mark_cap", "new", "step")
-C.need("police", Scan, "DISTRACTION_FAR_M", "HOT", "distraction_scan", "scan_shared_threats")
+C.need("police", Scan, "HOT", "distraction_scan", "scan_shared_threats")
 C.need("police", Search, "pursuit_poll", "search_poll", "walk_direct", "wanted_poll")
 C.need("police", Eng, "COMBAT_DURATION", "COMBAT_FLAGS", "COMBAT_THREAT", "FIGHT_TASK", "mark_hostile", "self_target", "task_self_def")
 type Unit = any
@@ -180,7 +181,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local os = o :: string
 				local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", ped, os)
 				if c == true then attacking = true; break end
-				local okd, hit = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", os, ped, false, false)
+				local okd, hit = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", os, ped, false, false)
 				if okd and hit == true then attacking = true; break end
 			end
 		end
@@ -192,8 +193,12 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			sc.player_wanted = nil
 			sc.player_ok = nil
 			sc.self_task = {}
-			sc.tasked = {}
-			sc.task_target = {}
+			if sc.off ~= nil then
+				for _, r in pairs(sc.off) do
+					r.tasked = nil
+					r.target = nil
+				end
+			end
 			sc.calm = true
 			for _, o in u.crew do
 				if alive(o) then
@@ -229,16 +234,15 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", os, ped)
 					if c == true then
 						call("TASK::CLEAR_PED_TASKS", "h,b->", os, false)
-						sc.tasked[os] = nil
-						sc.task_target[os] = nil
+						off_of(sc, os).tasked = nil
+						off_of(sc, os).target = nil
 						off_n += 1
 					end
 				end
 			end
 			sc.calm = true
-			if off_n > 0 and is_lead(u) and C.time.now - (sc.pull_log_at or -99) >= 5.0 then
-				sc.pull_log_at = C.time.now
-				log("police unit: no wanted level - officers pulled off the player")
+			if off_n > 0 and is_lead(u) then
+				C.log_every(sc, 5.0, "police unit: no wanted level - officers pulled off the player")
 			end
 		elseif sc.calm == true then
 			sc.calm = nil
@@ -313,7 +317,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		if mx ~= nil and my ~= nil then spx, spy = mx, my end
 	end
 	for p, at in shared_hot do
-		if sc.threats[p] == nil and is_lead(u)
+		if sc.threats[p] == nil and is_lead(u) and C.DEBUG == true
 			and C.time.now - (sc.threat_log_at or -99) >= 2.5 then
 			sc.threat_log_at = C.time.now
 			local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
@@ -352,7 +356,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- diagnostic never printed: count the entries instead.
 	local held = 0
 	for _ in sc.threats do held += 1 end
-	if u.distraction == true and OPT.assault ~= false and is_lead(u) and held > 0
+	if C.DEBUG == true and u.distraction == true and OPT.assault ~= false and is_lead(u) and held > 0
 		and (sc.assault_dbg_at == nil or C.time.now - sc.assault_dbg_at >= 10.0) then
 		sc.assault_dbg_at = C.time.now
 		local parts: { string } = {}
@@ -362,7 +366,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
 				-- What it is aimed at and how far: a target 40 m away inside a
 				-- building explains a fight task that never fires.
-				local tgt = sc.task_target[o]
+				local tgt = off_of(sc, o).target
 				local td = "none"
 				if tgt ~= nil and alive(tgt) then
 					local ox2, oy2 = position(o)
@@ -417,9 +421,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			local hx, hy = position(p)
 			if hx ~= nil and hy ~= nil and near_unit(hx, hy) then
 				sc.threats[p] = at
-				if is_lead(u) and C.time.now - (sc.aid_log_at or -99) >= 5.0 then
-					sc.aid_log_at = C.time.now
-					log("police unit: a fight nearby (another scene) - joining in")
+				if is_lead(u) then
+					C.log_every(sc, 5.0, "police unit: a fight nearby (another scene) - joining in")
 				end
 			end
 		end
@@ -547,6 +550,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if C.time.now - (sc.k9_at or -99.0) >= 2.0 then
 				sc.k9_at = C.time.now
 				call("TASK::TASK_COMBAT_ANIMAL_CHARGE_PED", "h,h,i32,i32->", dog, best, 0, 0)
+				C.log_every(sc, 6.0, string.format("k9 unit: the dog is charging a threat %.0f m away", best_d))
 			end
 		elseif handler ~= nil and C.time.now - (sc.k9_at or -99.0) >= 2.5 then
 			sc.k9_at = C.time.now
@@ -746,10 +750,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 			if best ~= nil then
 					if x ~= nil and y ~= nil then push_lead(u, x, y, pz, "suspect firing at officers", p) end
-				if sc.drawn[p] == nil and is_lead(u)
-					and C.time.now - (sc.turned_log_at or -99) >= 3.0 then
-					sc.turned_log_at = C.time.now
-					log("police unit: an attacker turned on the officers")
+				if sc.drawn[p] == nil and is_lead(u) then
+					C.log_every(sc, 3.0, "police unit: an attacker turned on the officers")
 				end
 				sc.drawn[p] = C.time.now
 				-- Their own reactions off, so they keep to the officer rather than going back to you.
@@ -952,9 +954,6 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	end
 	-- With live threats, every officer fights; searching buildings only starts
 	-- in the #list == 0 branch above once the shooting is over.
-	sc.searcher = sc.searcher or {}
-	sc.task_target = sc.task_target or {}
-	sc.walk_at = sc.walk_at or {}
 	-- Assault: the targets are ordinary peds who have no reason to treat the
 	-- officers as enemies - they stand there or keep strolling while the cops
 	-- point guns and shout, and the fight task never turns into a shooting.
@@ -1006,43 +1005,43 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if u.distraction == true and OPT.assault ~= false and not self_now and not in_fight then
 				local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", ok, FIGHT_TASK)
 				local running = ok_ts and type(ts) == "number" and ts <= 2
-				local quiet_for = C.time.now - (sc.shot_at[ok] or -99)
-				local since_task = C.time.now - (sc.tasked[ok] or -99)
+				local quiet_for = C.time.now - (off_of(sc, ok).shot_at or -99)
+				local since_task = C.time.now - (off_of(sc, ok).tasked or -99)
 				-- An officer walking in to a target inside a building is busy on
 				-- purpose (the combat task cannot open doors): it has no fight
 				-- task and fires nothing, which is exactly what the stall rule
 				-- looks for. Counting that as a stall sent it off searching, the
 				-- search cleared its walk task and it never reached the target.
-				local walking_in = C.time.now - (sc.walk_at[ok] or -99) < 6.0
+				local walking_in = C.time.now - (off_of(sc, ok).walk_at or -99) < 6.0
 				if not walking_in and ((not running and since_task >= 5.0) or quiet_for >= STALL_S) then
-					sc.assault_stall = sc.assault_stall or {}
-					sc.assault_stall[ok] = sc.assault_stall[ok] or C.time.now
-					if C.time.now - sc.assault_stall[ok] >= 4.0 then stuck_search = true end
+					local rec = off_of(sc, ok)
+					rec.stall = rec.stall or C.time.now
+					if C.time.now - rec.stall >= 4.0 then stuck_search = true end
 				else
-					if sc.assault_stall ~= nil then sc.assault_stall[ok] = nil end
+					off_of(sc, ok).stall = nil
 				end
 			else
-				if sc.assault_stall ~= nil then sc.assault_stall[ok] = nil end
+				off_of(sc, ok).stall = nil
 			end
 			if self_now then
 				task_self_def(sc, ok, ped)
 			elseif (i > engage_slots and not in_fight) or stuck_search then
 				searchers[ok] = true
 				searchers_n += 1
-				if not sc.searcher[ok] then
-					sc.searcher[ok] = true
-					sc.spot[ok] = nil -- turn from the fight to a search spot right away
+				if not off_of(sc, ok).searcher then
+					off_of(sc, ok).searcher = true
+					off_of(sc, ok).spot = nil -- turn from the fight to a search spot right away
 					if stuck_search then
 						-- Drop the stalled combat task so the search walk takes over.
-						sc.task_target[ok] = nil
-						sc.tasked[ok] = nil
+						off_of(sc, ok).target = nil
+						off_of(sc, ok).tasked = nil
 						call("TASK::CLEAR_PED_TASKS", "h,b->", ok, false)
 					end
 				end
 			else
-				if sc.searcher[ok] then
-					sc.searcher[ok] = nil
-					sc.spot[ok] = nil
+				if off_of(sc, ok).searcher then
+					off_of(sc, ok).searcher = nil
+					off_of(sc, ok).spot = nil
 				end
 				local ox, oy, oz = position(ok)
 				local best, best_d = nil, math.huge
@@ -1059,7 +1058,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				-- one, but keep an officer's target while it is still an active
 				-- threat: swapping as threats jostle re-issues the combat task and
 				-- the officer never gets to fire.
-				local keep = sc.task_target[ok]
+				local keep = off_of(sc, ok).target
 				if keep ~= nil and sc.threats[keep] ~= nil then
 					best = keep
 				elseif #cands > 1 then
@@ -1069,7 +1068,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if best == ped then best = nil end
 				if best ~= nil then
 					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
-					if shooting == true then sc.shot_at[o] = C.time.now end
+					if shooting == true then off_of(sc, o).shot_at = C.time.now end
 					local tp = list_pos[best]
 					-- Assault: a target inside a building (the waypoint is in one)
 					-- cannot be reached by TASK_COMBAT_PED, which has no path
@@ -1112,10 +1111,10 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					end
 					if walk_x ~= nil and not officer_in
 						and (ox == nil or oy == nil or dist(ox, oy, walk_x, walk_y) > 4.0) then
-						if C.time.now - (sc.tasked[o] or -99) >= 2.0 then
-							sc.tasked[o] = C.time.now
-							sc.walk_at[o] = C.time.now -- walking in, not a stalled fight (see stuck_search)
-							sc.task_target[o] = nil
+						if C.time.now - (off_of(sc, o).tasked or -99) >= 2.0 then
+							off_of(sc, o).tasked = C.time.now
+							off_of(sc, o).walk_at = C.time.now -- walking in, not a stalled fight (see stuck_search)
+							off_of(sc, o).target = nil
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Ask for the doors at the doorway that actually blocks
 							-- the way in, not the ones the waypoint sweep opened.
@@ -1125,18 +1124,18 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					else
 						local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", o, FIGHT_TASK)
 						local fight_running = ok_ts and type(ts) == "number" and ts <= 2
-						local since = C.time.now - (sc.tasked[o] or -99)
+						local since = C.time.now - (off_of(sc, o).tasked or -99)
 						-- Again when: the target changed, no combat task is running,
 						-- or the running one stalled (nothing fired for STALL_S).
 						-- Never re-issue a running task on the same target: that
 						-- restarts it and the AI never gets to aim and fire (the
 						-- trainer's fighter tick does the same check with task 21).
-						local stalled = since >= STALL_S and C.time.now - (sc.shot_at[o] or -99) >= STALL_S
-						local retarget = sc.task_target[o] ~= best
+						local stalled = since >= STALL_S and C.time.now - (off_of(sc, o).shot_at or -99) >= STALL_S
+						local retarget = off_of(sc, o).target ~= best
 						if retarget or (not fight_running and since >= ENGAGE_AGAIN_S)
 							or (fight_running and stalled and since >= RETARGET_S) then
-							sc.tasked[o] = C.time.now
-							sc.task_target[o] = best
+							off_of(sc, o).tasked = C.time.now
+							off_of(sc, o).target = best
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Native combat task handles cover, firing and closing in;
 							-- the old aiming-walk task often advanced without shooting.
@@ -1220,7 +1219,7 @@ local function crash_suspect(victim: string, ped: string, pz: number, now: numbe
 				local d = drv :: string
 				local _, cop = call("PED::_IS_PED_A_COP", "h->b", d)
 				if cop ~= true then
-					local _, damaged = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
+					local _, damaged = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
 					local tr = veh_track[v]
 					local fast = tr ~= nil and tr.spd >= 6.0
 					if damaged == true or fast then
@@ -1245,7 +1244,7 @@ local function player_caused_crash(victim: string, ped: string, pz: number): boo
 	for v in near(VEHICLES, x, y, pz, 25.0) do
 		local okd, drv = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", v, -1)
 		if okd and valid(drv) and drv == ped then
-			local _, damaged = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
+			local _, damaged = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", victim, v, false, false)
 			local tr = veh_track[v]
 			if damaged == true or (tr ~= nil and tr.spd >= 6.0) then return true end
 		end
@@ -1277,8 +1276,14 @@ local function melee_tick(ped: string, px: number, py: number, pz: number, wante
 		if not alive(p) or d > 25.0 or (now - melee_fight.last_hit > 4.0 and fighting ~= true) then
 			melee_fight = nil
 		else
-			local _, hurt_you = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
-			if hurt_you == true then melee_fight.last_hit = now end
+			local _, hurt_you = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
+			if hurt_you == true then
+				melee_fight.last_hit = now
+				-- "has been damaged by" stays true until it is cleared, so read
+				-- it as "hit since the last poll": clear the player's record
+				-- after every hit, or one punch would keep the fight alive.
+				call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped)
+			end
 		end
 	end
 	if melee_fight == nil and not player_armed and in_veh ~= true then
@@ -1288,8 +1293,9 @@ local function melee_tick(ped: string, px: number, py: number, pz: number, wante
 				if cop ~= true then
 					local _, gun = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, GUN_FLAG)
 					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-					local _, hurt_you = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
-					local _, you_hurt = call("ENTITY::_IS_ENTITY_LAST_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
+					local _, hurt_you = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", ped, p, false, false)
+					if hurt_you == true then call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped) end
+					local _, you_hurt = call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", "h,h,b,b->b", p, ped, false, false)
 					if gun ~= true and shooting ~= true and hurt_you == true and you_hurt ~= true then
 						melee_fight = { p = p, start = now, last_hit = now, baseline = wanted_now,
 							called = false, enlisted = {}, cleared_at = nil }

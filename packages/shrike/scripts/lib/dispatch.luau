@@ -195,6 +195,13 @@ end
 local function release_script_entity(h: any)
 	if not valid(h) then return end
 	local hs = h :: string
+	-- The crew were spawned with a 10 minute "do not clean this ped up" block
+	-- (KEEP_S). Clear it when the ped goes back to the game, or a corpse or a
+	-- leftover officer keeps counting against the entity budget for ten
+	-- minutes after the unit is gone; the game can then take it once it is out
+	-- of view. Vehicles do not carry that block, so only peds get this call.
+	local _, kind = call("ENTITY::GET_ENTITY_TYPE", "h->i32", hs)
+	if kind == 1 then call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", hs, 0.0) end
 	call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", hs, false, true)
 	local b = buffer.create(16)
 	buffer.writestring(b, 0, hs, 16)

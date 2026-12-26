@@ -25,7 +25,7 @@ local function self_target(sc: any, o: string, ped: string, px: number, py: numb
 	if d > drop then
 		if sc.self_task[o] ~= nil then
 			sc.self_task[o] = nil
-			sc.tasked[o] = nil
+			if sc.off ~= nil and sc.off[o] ~= nil then sc.off[o].tasked = nil end
 			call("TASK::CLEAR_PED_TASKS", "h,b->", o, false)
 		end
 		return false

@@ -354,6 +354,8 @@ end
 local THREAT_M = 70.0
 local THREAT_FAR_M = 130.0
 local THREAT_COOL_S = 20.0 -- a threat that hasn't fought or shot this long is let go (then searched for)
+local DISTRACTION_M = 45.0 -- waypoint assault: how far from the waypoint the sweep looks
+local DISTRACTION_FAR_M = DISTRACTION_M + 55.0 -- a threat this far from a waypoint is out of the sweep
 local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a threat was lost) this long
 local SEARCH_M = 30.0 -- search spots this far around the anchor
 local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
@@ -607,6 +609,23 @@ local function need(name: string, mod: any, ...: string)
 end
 
 C.log = log
+-- Diagnostics: the debug lines (assault state, drive traces, "a threat lost"
+-- reasons) are what make a log unreadable in a long session. DEBUG = false
+-- silences them; the normal lines (a call, a unit on scene, a door, a fight
+-- starting) stay. log_every throttles a line that would otherwise repeat.
+C.DEBUG = true
+local log_at: { [any]: number } = {}
+local function log_every(key: any, every: number, line: string): boolean
+	if C.DEBUG ~= true then return false end
+	local now = C.time.now
+	local last = log_at[key]
+	if last ~= nil and now - last < every then return false end
+	log_at[key] = now
+	log(line)
+	return true
+end
+C.log_every = log_every
+
 C.need = need
 C.VERSION = VERSION
 C.OPT = OPT
@@ -679,6 +698,8 @@ C.AGAIN_S = AGAIN_S
 C.THREAT_M = THREAT_M
 C.THREAT_FAR_M = THREAT_FAR_M
 C.THREAT_COOL_S = THREAT_COOL_S
+C.DISTRACTION_M = DISTRACTION_M
+C.DISTRACTION_FAR_M = DISTRACTION_FAR_M
 C.SEARCH_S = SEARCH_S
 C.SEARCH_M = SEARCH_M
 C.SEARCH_TASK_S = SEARCH_TASK_S
@@ -709,4 +730,30 @@ C.QUIET_AFTER_S = QUIET_AFTER_S
 C.MAX_SCENE_S = MAX_SCENE_S
 C.EMPTY_HANDLE = EMPTY_HANDLE
 C.GUN = GUN
+
+-- Every number the behaviour depends on, in one table (DESIGN.md, section 9
+-- step 5): the Rust Core reads this as its config instead of re-deriving the
+-- constants from the Luau. The director's pacing numbers are the other half of
+-- the same idea and already live in one table of their own (director.CONFIG).
+C.TUNING = {
+	-- threat list and engagement (DESIGN.md section 2)
+	threat_m = THREAT_M,
+	threat_far_m = THREAT_FAR_M,
+	threat_cool_s = THREAT_COOL_S,
+	distraction_m = DISTRACTION_M,
+	distraction_far_m = DISTRACTION_FAR_M,
+	engage_again_s = ENGAGE_AGAIN_S,
+	retarget_s = RETARGET_S,
+	stall_s = STALL_S,
+	-- searching
+	search_s = SEARCH_S,
+	search_m = SEARCH_M,
+	search_task_s = SEARCH_TASK_S,
+	-- scene pacing and heat
+	heat_cool = HEAT_COOL,
+	arrive_m = ARRIVE_M,
+	stay_s = STAY_S,
+	keep_s = KEEP_S,
+	again_s = AGAIN_S,
+}
 return C
