@@ -124,13 +124,13 @@ local SETTINGS_ROWS = {
 	{ key = "cannon", label = "Water cannon", detail = "Driver aims the water cannon" },
 	{ key = "tow", label = "Tow contact", detail = "Show Tow Truck contact" },
 	{ key = "tow_fixed", label = "Fixed tow", detail = "Carry the car if hook fails" },
+	{ key = "bystander", label = "Bystander 911", detail = "Passers-by can call 911 near you" },
 	{ key = "auto_ems", label = "Auto EMS", detail = "Ambulance if officers hurt" },
 	{ key = "auto_fire", label = "Auto fire", detail = "Fire dept for nearby fires" },
 	{ key = "wanted_punish", label = "Wanted stars", detail = "Stars when you attack officers" },
 	{ key = "assault", label = "Waypoint assault", detail = "Waypoint police go in guns out" },
 	{ key = "exempt", label = "Crash exempt", detail = "Your crashes are not reported" },
 	{ key = "k9", label = "K9 unit", detail = "Police dog with SWAT/NOOSE" },
-	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
 }
 local SETTINGS_RESET = #SETTINGS_ROWS + 1
 local SETTINGS_ABOUT = SETTINGS_RESET + 1
@@ -138,6 +138,7 @@ local SETTINGS_ABOUT = SETTINGS_RESET + 1
 -- ordinary settings so they are easy to switch off when they misbehave.
 local BETA_ROWS = {
 	{ key = "coast_guard", label = "Coast Guard", detail = "Boats for water calls and water waypoints" },
+	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
 }
 -- Long "doing" strings shortened for the unit list (each letter is one sprite,
 -- and the kit drops anything past 360 a frame).

@@ -36,7 +36,8 @@ local people_near = C.people_near
 local health = C.health
 local fires_at = C.fires_at
 local weapon_heat = C.weapon_heat
-local WEAPON_HEAT = C.WEAPON_HEAT
+local law_state = C.law_state
+local wanted_state = C.wanted_state
 local units = C.units
 local COUNT = C.COUNT
 local time = C.time
@@ -898,6 +899,12 @@ local function raise_wanted(ped: string, lvl: number)
 	table.clear(calm_cops)
 	call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 	call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl)
+	-- VISE 1.0.0 law introspection reads CPedECS_C4A directly: confirm the game
+	-- actually took the stars (a suppressed incident used to drop them silently).
+	local real = law_state(ped)
+	if real < lvl then
+		log(string.format("wanted: the game did not take %d stars (law reads %d)", lvl, real))
+	end
 end
 
 vise.on_tick(function(dt: number)
@@ -957,8 +964,9 @@ vise.on_tick(function(dt: number)
 			-- Calm-down watchdog for the game's own police.
 			do
 				local now_c = C.time.now
-				local _, wlc = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-				local wanted_c = if type(wlc) == "number" then wlc else 0
+				-- Real wanted state via VISE 1.0.0 law introspection: the native
+				-- wanted read can say 0 while the incident is suppressed.
+				local wanted_c, pursuers_c = wanted_state(ped)
 				local bx, by, bz = position(ped)
 				local game_cops: { string } = {}
 				if bx ~= nil and by ~= nil and bz ~= nil then
@@ -987,7 +995,7 @@ vise.on_tick(function(dt: number)
 						log("player attacked a game police officer: wanted level 2")
 					end
 				end
-				local calm = wanted_c == 0 and now_c - last_assault_at >= 3.0
+				local calm = wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0
 				if calm then
 					local pulled = 0
 					local fighting = false
@@ -1095,8 +1103,7 @@ vise.on_tick(function(dt: number)
 								if is_medic then
 									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 										last_assault_at = now
-										local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-										local cur = if type(w) == "number" then w else 0
+										local cur = wanted_state(ped)
 										local lvl = math.max(cur, if not alive(o) or dmg >= 20.0 then 3 else 2)
 										if lvl > cur then raise_wanted(ped, lvl) end
 										log(string.format("player attacked the medics/firefighters: wanted level %d", lvl))
@@ -1111,8 +1118,7 @@ vise.on_tick(function(dt: number)
 									officer_hits[hs] = 0
 									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 										last_assault_at = now
-										local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-										local cur = if type(w) == "number" then w else 0
+										local cur = wanted_state(ped)
 										local lvl = math.max(cur, 1)
 										if lvl > cur then raise_wanted(ped, lvl) end
 										log(string.format("player hit the responding officers: wanted level %d (warning)", lvl))
@@ -1129,15 +1135,14 @@ vise.on_tick(function(dt: number)
 										local wanted_ok = false
 										if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 											last_assault_at = now
-											local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-											local cur = if type(w) == "number" then w else 0
+											local cur = wanted_state(ped)
 											local lvl = math.max(cur, 2)
 											if lvl > cur then raise_wanted(ped, lvl) end
 											wanted_ok = lvl >= 1
 											log(string.format("player attacked the responding officers: wanted level %d", lvl))
 										else
-											local _, w2 = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-											wanted_ok = type(w2) == "number" and w2 >= 1
+											local w2 = wanted_state(ped)
+											wanted_ok = w2 >= 1
 										end
 										if wanted_ok then
 											-- Only the scene whose officers were attacked

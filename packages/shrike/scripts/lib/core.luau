@@ -42,6 +42,10 @@ local SETTINGS = {
 	-- the area (wider scan, guns in hand) instead of only searching. false:
 	-- they search and only fight when they run into armed/hostile people.
 	distraction_assault = true,
+	-- Bystander reports: passers-by call 911 on their own when they see a
+	-- burning car, carjacking, bad crash, armed stranger or a brawl near you.
+	-- false: only calls you make (and the response director) bring units out.
+	bystander_reports = true,
 	-- Player crash exemption: a bad crash caused by your own vehicle is not
 	-- reported by bystanders (no police, no EMS, nobody named). false: the
 	-- bystander reports it like any other crash (you are still never named as
@@ -87,6 +91,7 @@ local OPT = {
 	tank = flag("tank_support", false),
 	k9 = flag("k9_support", true),
 	assault = flag("distraction_assault", true),
+	bystander = flag("bystander_reports", true),
 	exempt = flag("player_crash_exempt", true),
 	coast_guard = flag("coast_guard", true),
 }
@@ -133,6 +138,29 @@ end
 local function me(): string?
 	local ok, ped = call("PLAYER::PLAYER_PED_ID", "->h")
 	return if ok and valid(ped) then ped else nil
+end
+
+-- VISE 1.0.0 law introspection (CPedECS_C4A): the real wanted level, score and
+-- pursuer count stay readable even while the wanted incident is suppressed
+-- (PLAYER::GET_PLAYER_WANTED_LEVEL reads 0 then). Requires VISE 1.0.0+.
+local function law_state(ped: string): (number, number, number)
+	local ok, b, lvl, score, pursuers = pcall(vise.native.call, "VISE::_LAW_GET_PED_STATE", "h->b,i32,i32,i32", ped)
+	if ok and b == true then
+		return (if type(lvl) == "number" then lvl else 0),
+			(if type(score) == "number" then score else 0),
+			(if type(pursuers) == "number" then pursuers else 0)
+	end
+	return 0, 0, 0
+end
+
+-- The player's real wanted state: the game native plus law introspection.
+-- Returns level, pursuers.
+local function wanted_state(ped: string): (number, number)
+	local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+	local lvl = if type(w) == "number" then w else 0
+	local ll, _, pursuers = law_state(ped)
+	if ll > lvl then lvl = ll end
+	return lvl, pursuers
 end
 
 local function position(e: string): (number?, number?, number?)
@@ -293,6 +321,45 @@ weapon_heat({ 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB371
 weapon_heat({ 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }, 1.2) -- snipers
 weapon_heat({ 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }, 2.4) -- heavy, LMGs, launchers
 weapon_heat({ 0x82ACE2D4, 0xC24E18BF, 0x517AB3F0, 0x25EAE03C }, 2.6) -- explosives
+-- VISE 1.0.0 weapon info fields: a weapon missing from WEAPON_HEAT (modded or
+-- new) is classified by its weapon group (GROUP_*) and carry class instead of
+-- being treated as an unknown gun. Cached per weapon hash.
+local WEAPON_GROUP_HEAT: { [number]: number } = {
+	[0xD49321D4] = 0.1, -- GROUP_MELEE
+	[0x5C4C5883] = 0.1, -- GROUP_THROWN
+	[0x18D5FA97] = 0.2, -- GROUP_PISTOL
+	[0xBE5B8969] = 0.2, -- GROUP_REVOLVER
+	[0xC6E9A5C5] = 0.7, -- GROUP_SMG
+	[0x33431399] = 0.8, -- GROUP_SHOTGUN
+	[0x39D5C192] = 1.4, -- GROUP_RIFLE
+	[0xB7BBD827] = 1.2, -- GROUP_SNIPER
+	[0x992827F7] = 2.4, -- GROUP_LAUNCHER
+}
+local WEAPON_FIELD_GROUP_HASH = 0x31A9E426 -- joaat("group_hash")
+local WEAPON_FIELD_CARRY_CLASS = 0x42CC7C4B -- joaat("carry_class")
+local weapon_heat_cache: { [number]: number } = {}
+local function weapon_heat_of(w: any): number
+	if type(w) ~= "number" then return 0.8 end
+	local known = WEAPON_HEAT[w]
+	if known ~= nil then return known end
+	local cached = weapon_heat_cache[w]
+	if cached ~= nil then return cached end
+	local heat = 0.8
+	local ok, found, group = call("VISE::_WEAPON_INFO_GET_U32", "u32,u32->b,u32", w, WEAPON_FIELD_GROUP_HASH)
+	if ok and found == true and type(group) == "number" then
+		local g = WEAPON_GROUP_HEAT[group]
+		if g ~= nil then
+			heat = g
+		else
+			local okc, fc, carry = call("VISE::_WEAPON_INFO_GET_U32", "u32,u32->b,u32", w, WEAPON_FIELD_CARRY_CLASS)
+			if okc and fc == true and type(carry) == "number" then
+				heat = if carry >= 3 then 1.0 elseif carry <= 1 then 0.3 else 0.6
+			end
+		end
+	end
+	weapon_heat_cache[w] = heat
+	return heat
+end
 local ENGAGE_AGAIN_S = 4.0
 local RETARGET_S = 10.0 -- an officer gets the nearest threat again this often
 local STALL_S = 6.0 -- an officer who hasn't fired this long is sent in again
@@ -466,6 +533,8 @@ C.call = call
 C.valid = valid
 C.play = play
 C.me = me
+C.law_state = law_state
+C.wanted_state = wanted_state
 C.position = position
 C.dist = dist
 C.near = near
@@ -480,6 +549,7 @@ C.people_near = people_near
 C.health = health
 C.fires_at = fires_at
 C.weapon_heat = weapon_heat
+C.weapon_heat_of = weapon_heat_of
 C.WEAPON_HEAT = WEAPON_HEAT
 C.units = units
 C.incidents = incidents

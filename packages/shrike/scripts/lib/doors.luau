@@ -1,74 +1,149 @@
 local D = {}
--- Shared doorway map and incremental door checks for every unit.
---
--- A crew walking into a building or a yard is stopped by a closed (or locked)
--- door. Opening it needs the game's own door system. Bulk door-hash scans over
--- hundreds of hashes fault the game, so doors are found the slow way instead:
--- a unit asks for an area, a queue pool walks the object list near that area a
--- couple of objects per tick and looks each one up once. Results live in one
--- shared map keyed by the object handle, so every AI (and every later call at
--- the same place) reuses them. Natives (GTA VI 1.0.2.1 door report):
--- OBJECT::_IS_PROP_A_DOOR, OBJECT::_GET_DOOR_FROM_ENTITY, OBJECT::IS_DOOR_CLOSED,
--- OBJECT::_REQUEST_SET_DOOR_FLAGS (unlock: mask 1, value 0),
--- OBJECT::_SET_DOOR_OPEN_RATIO (open: ratio 1.0, mode 2).
+-- Shared doorway cache and opener for every unit, built on VISE 1.0.0's
+-- guarded world door table instead of scanning objects:
+--   VISE::_DOOR_SNAPSHOT / _DOOR_SNAPSHOT_AT  list the game's doors (u64 ids)
+--   VISE::_DOOR_GET_POS                      world position of a streamed door
+--   VISE::_DOOR_GET_INFO                     flags, open ratio, target ratio
+-- Door positions are static, so the table is read once (spread over frames) and
+-- every later request just filters the cached list. Doors are unlocked/opened
+-- by id with OBJECT::_REQUEST_SET_DOOR_FLAGS (mask 1, value 0) and
+-- OBJECT::_SET_DOOR_OPEN_RATIO (ratio 1.0, mode 2).
 local C = require("@/core")
 local call = C.call
 local log = C.log
-local valid = C.valid
 
--- Entity list types to look through for objects (the list type that returns
--- items through MISC::_GET_OBJECT_FROM_INDEXED_ITEM is found on first use).
-local OBJECT_KINDS = { 3, 4 }
-local CHECK_PER_TICK = 8 -- objects looked at per script tick at most
-local QUEUE_MAX = 8
 local RESCAN_S = 30.0
-local CACHE_MAX = 512
-local NEAR_JOB_M = 12.0 -- a request this close to one already queued/running is the same job
+local NEAR_JOB_M = 12.0
+local SCAN_PER_TICK = 48
+local QUEUE_MAX = 8
+local SNAPSHOT_RETRY_S = 5.0
+local JOB_TIMEOUT_S = 15.0
+local DOOR_LOCKED = 0x00000001
+local DOOR_BROKEN_MASK = 0x00280000
+local DOOR_BROKEN_VALUE = 0x00080000
+local DOOR_HARD_LOCKED = 0x01000001
 
-type DoorState = { id: string?, closed: boolean?, opened: boolean?, at: number }
-local map: { [string]: DoorState } = {}
-local map_n = 0
+type Door = {
+	id: any,
+	x: number,
+	y: number,
+	z: number,
+	flags: number,
+	open: number,
+	target: number,
+	opened: boolean?,
+}
+
+local snapshot_at = -99.0
+local count = 0
+local scanned = 0
+local doors: { [any]: Door } = {}
+local door_list: { Door } = {}
+local opened_ids: { [any]: boolean } = {}
 local queue: { { x: number, y: number, z: number, r: number } } = {}
 local job_at: { [string]: number } = {}
-local active: any = nil -- current area scan: { x, y, z, items, i, seen, doors, closed, opened_n }
-local kind_logged = false
-local area_log_at = -99.0
+local active: any = nil
+local logged_snapshot = false
 
-local function itemset_objects(kind: number, x: number, y: number, z: number, r: number): { string }
-	local out: { string } = {}
-	local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
-	if not ok_set then return out end
-	if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", x, y, z, r, set, kind) then
-		local ok_n, n = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
-		if ok_n and type(n) == "number" then
-			local last = math.min(n, 160) - 1
-			for i = 0, last do
-				local ok_i, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
-				if ok_i then
-					local ok_e, e = call("MISC::_GET_OBJECT_FROM_INDEXED_ITEM", "i32->h", item)
-					if ok_e and valid(e) then table.insert(out, e) end
+local function take_snapshot(now: number)
+	local ok, n = call("VISE::_DOOR_SNAPSHOT", "->i32")
+	if not ok or type(n) ~= "number" or n < 0 then
+		snapshot_at = now
+		return false
+	end
+	count = n
+	scanned = 0
+	doors = {}
+	door_list = {}
+	snapshot_at = now
+	if not logged_snapshot then
+		logged_snapshot = true
+		log(string.format("doors: VISE door table has %d door(s)", count))
+	end
+	return true
+end
+
+-- Read up to SCAN_PER_TICK doors from the table: id -> position + flags. Doors
+-- whose object is not streamed in yet stay unresolved and are retried on the
+-- next scan (the table is rescanned when a new area asks).
+local function scan_step(now: number)
+	if count <= 0 or scanned >= count then return end
+	local budget = SCAN_PER_TICK
+	while budget > 0 and scanned < count do
+		local i = scanned
+		scanned += 1
+		budget -= 1
+		local ok_id, id = call("VISE::_DOOR_SNAPSHOT_AT", "i32->u64", i)
+		if ok_id and (type(id) == "string" or type(id) == "number") then
+			local existing = doors[id]
+			if existing == nil then
+				-- b + v3 is four return values, so read it without the 3-value
+				-- call wrapper (which would drop z).
+				local okp, b, x, y, z = pcall(vise.native.call, "VISE::_DOOR_GET_POS", "u64->b,v3", id)
+				if okp and b == true and type(x) == "number" and type(y) == "number" and type(z) == "number" then
+					local ok, b, flags, open, target = pcall(vise.native.call, "VISE::_DOOR_GET_INFO", "u64->b,u32,f32,f32", id)
+					if ok and b == true then
+						local d: Door = {
+							id = id, x = x, y = y, z = z,
+							flags = if type(flags) == "number" then flags else 0,
+							open = if type(open) == "number" then open else 0.0,
+							target = if type(target) == "number" then target else 0.0,
+						}
+						d.opened = opened_ids[id]
+						doors[id] = d
+						table.insert(door_list, d)
+					end
 				end
 			end
 		end
 	end
-	call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
-	return out
 end
 
 -- Ask for the doors around a point (shared by every AI; the same cell is
 -- re-queued only once every RESCAN_S, a request next to one already queued
 -- or running is skipped, and the queue holds a few areas).
 function D.request(x: number, y: number, z: number, r: number)
+	local now = C.time.now
 	local key = string.format("%d:%d:%d", math.floor(x / 10.0), math.floor(y / 10.0), math.floor(z / 4.0))
 	local last = job_at[key]
-	if last ~= nil and C.time.now - last < RESCAN_S then return end
+	if last ~= nil and now - last < RESCAN_S then return end
 	if active ~= nil and math.abs(active.x - x) <= NEAR_JOB_M and math.abs(active.y - y) <= NEAR_JOB_M then return end
 	for _, q in queue do
 		if math.abs(q.x - x) <= NEAR_JOB_M and math.abs(q.y - y) <= NEAR_JOB_M then return end
 	end
 	if #queue >= QUEUE_MAX then return end
-	job_at[key] = C.time.now
+	job_at[key] = now
 	table.insert(queue, { x = x, y = y, z = z, r = r })
+end
+
+local function run_job(a: any)
+	local checked, closed, opened_n = 0, 0, 0
+	for _, d in door_list do
+		local dx, dy, dz = d.x - a.x, d.y - a.y, d.z - a.z
+		if dx * dx + dy * dy + dz * dz <= a.r * a.r then
+			checked += 1
+			local is_closed = d.open < 0.5 or d.target < 0.5
+			local is_locked = bit32.band(d.flags, DOOR_LOCKED) ~= 0
+			if is_closed or is_locked then
+				closed += 1
+				-- Doors that cannot be unlocked (broken or hard locked) refuse.
+				local broken = bit32.band(d.flags, DOOR_BROKEN_MASK) == DOOR_BROKEN_VALUE
+				local hard = bit32.band(d.flags, DOOR_HARD_LOCKED) == DOOR_HARD_LOCKED
+				if not d.opened and not broken and not hard then
+					call("OBJECT::_REQUEST_SET_DOOR_FLAGS", "u64,b,i32,i32,i32->", d.id, true, 1, 0, 0)
+					call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", d.id, 1.0, false, 2)
+					d.opened = true
+					opened_ids[d.id] = true
+					opened_n += 1
+					if opened_n == 1 or opened_n % 5 == 0 then
+						log(string.format("doors: unlocking and opening a closed door near (%.0f, %.0f)", a.x, a.y))
+					end
+				end
+			end
+		end
+	end
+	log(string.format("doors: checked %d door(s) within %.0f m near (%.0f, %.0f): %d closed, %d opened",
+		checked, a.r, a.x, a.y, closed, opened_n))
 end
 
 function D.tick()
@@ -78,89 +153,36 @@ function D.tick()
 			if now - at > 60.0 then job_at[k] = nil end
 		end
 	end
+	if #queue == 0 and active == nil and scanned >= count then return end
+	-- Snapshot the door table when an area asks (rate limited if it fails).
+	if count <= 0 or (scanned >= count and active == nil and #queue > 0 and now - snapshot_at >= RESCAN_S) then
+		if now - snapshot_at >= SNAPSHOT_RETRY_S then take_snapshot(now) end
+	end
+	if count <= 0 then return end
+	scan_step(now)
 	if active == nil then
 		if #queue == 0 then return end
 		-- Start the most specific queued area first (a small door spot before a
-		-- wide waypoint sweep): one entity query, then the per-object door
-		-- checks are spread over the next ticks.
+		-- wide waypoint sweep).
 		local bi = 1
 		for i = 2, #queue do
 			if queue[i].r < queue[bi].r then bi = i end
 		end
 		local q = table.remove(queue, bi)
-		local items: { string }? = nil
-		local kind_used = 0
-		for _, k in OBJECT_KINDS do
-			local list = itemset_objects(k, q.x, q.y, q.z, q.r)
-			if not kind_logged then
-				log(string.format("doors: area scan kind %d -> %d object(s) within %.0f m", k, #list, q.r))
-			end
-			if #list > 0 then items = list; kind_used = k; break end
-		end
-		kind_logged = true
-		if items == nil then return end
-		if now - area_log_at >= 5.0 then
-			area_log_at = now
-			log(string.format("doors: scanning %d object(s) near (%.0f, %.0f) within %.0f m (kind %d)",
-				#items, q.x, q.y, q.r, kind_used))
-		end
-		active = { x = q.x, y = q.y, z = q.z, r = q.r, items = items, i = 1, seen = 0, doors = 0, closed = 0, opened_n = 0 }
-		return
+		active = { x = q.x, y = q.y, z = q.z, r = q.r, since = now }
 	end
-	local a = active
-	-- A small area (the car blocked at a gate) finishes quickly; wide sweeps
-	-- stay gentle on the frame.
-	local budget = if a.r ~= nil and a.r <= 25.0 then 24 else CHECK_PER_TICK
-	while budget > 0 and a.i <= #a.items do
-		local h = a.items[a.i]
-		a.i += 1
-		budget -= 1
-		if valid(h) then
-			a.seen += 1
-			pcall(function()
-				local ok_d, is_door = call("OBJECT::_IS_PROP_A_DOOR", "h->b", h)
-				if not (ok_d and is_door == true) then return end
-				a.doors += 1
-				local ok_id, id = call("OBJECT::_GET_DOOR_FROM_ENTITY", "h->u64", h)
-				if not (ok_id and (type(id) == "string" or type(id) == "number")) then return end
-				local ok_c, closed = call("OBJECT::IS_DOOR_CLOSED", "u64->b", id)
-				local st = map[h]
-				if st == nil then
-					if map_n >= CACHE_MAX then
-						table.clear(map)
-						map_n = 0
-					end
-					map_n += 1
-					st = { at = now }
-					map[h] = st
-				end
-				st.id, st.at = id :: string, now
-				st.closed = ok_c and closed == true
-				if st.closed then
-					a.closed += 1
-					-- Doors that cannot be unlocked (fully locked) merely refuse.
-					if not st.opened then
-						call("OBJECT::_REQUEST_SET_DOOR_FLAGS", "u64,b,i32,i32,i32->", id, true, 1, 0, 0)
-						call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", id, 1.0, false, 2)
-						st.opened = true
-						a.opened_n += 1
-						if a.opened_n == 1 or a.opened_n % 5 == 0 then
-							log(string.format("doors: unlocking and opening a closed door near (%.0f, %.0f)", a.x, a.y))
-						end
-					end
-				end
-			end)
+	if active ~= nil then
+		-- Wait until the table scan has resolved every id (a second or two on
+		-- the first request; instant afterwards), then open the doors around
+		-- the area in one pass.
+		if scanned >= count then
+			run_job(active)
+			active = nil
+		elseif now - active.since > JOB_TIMEOUT_S then
+			log(string.format("doors: door table scan timed out near (%.0f, %.0f)", active.x, active.y))
+			active = nil
 		end
-	end
-	if a.i > #a.items then
-		if a.doors > 0 then
-			log(string.format("doors: checked %d object(s) near (%.0f, %.0f): %d door(s), %d closed, %d opened",
-				a.seen, a.x, a.y, a.doors, a.closed, a.opened_n))
-		end
-		active = nil
 	end
 end
-
-D.map = map
 
 return D

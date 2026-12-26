@@ -1,9 +1,48 @@
 # Upgrading Shrike
 
+## 2.2.0 -> 2.3.0 (in-place update, VISE 1.0.0 required)
+
+2.3.0 keeps the same one-folder package layout, entry point and settings, but
+**requires VISE 1.0.0 or newer** (no backward compatibility with 0.9.x): it
+uses VISE 1.0.0's built-in natives `VISE::_LAW_*`, `VISE::_WEAPON_INFO_*` and
+`VISE::_DOOR_*`.
+
+1. Update VISE to 1.0.0 or newer, then close the game.
+2. Replace `packages/shrike/` with the `shrike` folder from
+   `Shrike-2.3.0.zip`: delete the old `packages/shrike/` first, or unzip over
+   it.
+3. Start the game. `vise.log` should contain `shrike: loaded, version 2.3.0`
+   and the Shrike panel footer should read `v2.3.0`.
+
+Saved settings carry over; no setting was added, renamed or removed.
+
+| File | Change in 2.3.0 |
+| --- | --- |
+| `vise.mod.json` | `version` is now `2.3.0` |
+| `scripts/lib/core.luau` | VISE 1.0.0 wrappers: `law_state` / `wanted_state` (real wanted level, score, pursuers) and `weapon_heat_of` (group/carry-class classification for weapons missing from the table) |
+| `scripts/lib/main.luau` | wanted guard and wanted raises use the real law state (stars and pursuers); logs when the game refuses to take stars |
+| `scripts/lib/police.luau` | threat and armed checks use `weapon_heat_of`; wanted checks use `wanted_state` |
+| `scripts/lib/doors.luau` | rewritten on the VISE 1.0.0 door table (`_DOOR_SNAPSHOT` / `_DOOR_GET_POS` / `_DOOR_GET_INFO`), cached positions, doors unlocked/opened by id; no object scanning |
+
+Behaviour changes:
+
+- The calm watchdog reads the real wanted level and pursuer count from
+  `CPedECS_C4A`, so it no longer pulls game police off while stars or pursuers
+  are still active, even if `GET_PLAYER_WANTED_LEVEL` reads 0.
+- Weapons not in Shrike's fixed table (modded or new weapons) are classified by
+  their game weapon group (`GROUP_RIFLE`, `GROUP_PISTOL`, ...) and carry class
+  instead of defaulting to a plain gun.
+- Door handling uses the game's door table once (about 1,250 doors, cached
+  positions) instead of scanning nearby objects with itemsets; doors that are
+  not streamed in are picked up on the next rescan.
+
+Rollback: restore the 2.2.0 `packages/shrike/` folder; 2.2.0 runs on VISE
+0.9.x and 1.0.0.
+
 ## 2.1.0 -> 2.2.0 (in-place update)
 
 2.2.0 keeps the same one-folder package layout, entry point and requirements
-as 2.1.0 (VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1). There are no file
+as 2.1.0 (VISE 0.9.x; GTA VI 1.0.2.1). There are no file
 moves and no removed or renamed settings.
 
 ### Steps
@@ -15,30 +54,33 @@ moves and no removed or renamed settings.
 3. Start the game. `vise.log` should contain `shrike: loaded, version 2.2.0`
    and the Shrike panel footer should read `v2.2.0`.
 4. Open the **Shrike** app: Settings is now paged (6 rows a page, `PAGE 1/2`);
-   the new **Crash exempt** row is on the first page.
+   the new **Bystander 911** and **Crash exempt** rows are in the list, and the
+   **Tank** row moved to the **Beta** tab (next to Coast Guard).
 
 ### What changed in the package
 
 | Path | Change |
 |---|---|
 | `vise.mod.json` | `version` is now `2.2.0` |
-| `scripts/lib/core.luau` | new setting `player_crash_exempt` (default on); version fallback now read from generated `about.luau` |
-| `scripts/lib/police.luau` | bystander suspect attribution (`crash_suspect`, `player_caused_crash`), `wanted_poll` arrest flow, wanted leads followed but not shot by air/boat |
+| `scripts/lib/core.luau` | new settings `bystander_reports` and `player_crash_exempt` (both default on); version fallback now read from generated `about.luau` |
+| `scripts/lib/police.luau` | `bystander_reports` gate on bystander reports; bystander suspect attribution (`crash_suspect`, `player_caused_crash`), `wanted_poll` arrest flow, wanted leads followed but not shot by air/boat |
 | `scripts/lib/dispatch.luau` | `M.mark_suspect`, `M.call_police` returns the unit, `water_z` forward declaration (fixes a 911 call crash) |
-| `scripts/lib/phone_ui.luau` | paged Settings page (6 rows a page, detail box, pinned Reset/About), Crash exempt row |
+| `scripts/lib/phone_ui.luau` | paged Settings page (6 rows a page, detail box, pinned Reset/About), Bystander 911 and Crash exempt rows, Tank moved to the Beta tab |
 | `scripts/main.luau` | redeploy clears pursuit/hold and route log flags of the old scene |
 
 ### Settings
 
-Saved settings from 2.1.0 are kept as they are (`vise.storage`). One option is
-added:
+Saved settings from 2.1.0 are kept as they are (`vise.storage`). Two options
+are added:
 
 | Key | 2.1.0 | 2.2.0 |
 |---|---|---|
-| `player_crash_exempt` | no | yes (Settings page, default on) |
+| `bystander_reports` | no | yes (Settings page: Bystander 911, default on) |
+| `player_crash_exempt` | no | yes (Settings page: Crash exempt, default on) |
 
-No setting was renamed or removed. **Reset all settings** now also resets
-`player_crash_exempt`.
+No setting was renamed or removed. The **Tank** switch moved from Settings to
+the **Beta** tab (same key `tank_support`, still off by default). **Reset all
+settings** now also resets `bystander_reports` and `player_crash_exempt`.
 
 ### Behaviour changes to expect
 
@@ -48,6 +90,10 @@ No setting was renamed or removed. **Reset all settings** now also resets
   arrest them (drive after their car, order a stopped driver out, run them down
   on foot); the suspect is never the player. If the suspect turns hostile they
   become a normal threat.
+- With `bystander_reports` on (default), passers-by keep calling 911 near you
+  for burning cars, carjackings, bad crashes, armed strangers and brawls, so
+  units can turn up without you calling. Turn **Bystander 911** off to stop all
+  of them; calls you make and the response director still work.
 - With `player_crash_exempt` on (default), a crash caused by the player's own
   vehicle is skipped entirely (no bystander report, no police or EMS). Turn it
   off if you want bystanders to report your crashes too.
@@ -62,13 +108,13 @@ No setting was renamed or removed. **Reset all settings** now also resets
 2. Delete `packages/shrike/`.
 3. Extract `Shrike-2.1.0.zip` so `packages/shrike/vise.mod.json` exists again,
    and start the game. Saved settings still apply; the
-   `setting_player_crash_exempt` entry in VISE storage is simply ignored by
-   2.1.0.
+   `setting_bystander_reports` and `setting_player_crash_exempt` entries in VISE
+   storage are simply ignored by 2.1.0, and the tank is back in Settings.
 
 ## 2.0.0 -> 2.1.0 (in-place update)
 
 2.1.0 keeps the same one-folder package layout, entry point and requirements
-as 2.0.0 (VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1). There are no file
+as 2.0.0 (VISE 0.9.x; GTA VI 1.0.2.1). There are no file
 moves and no removed or renamed settings.
 
 ### Steps
@@ -166,14 +212,14 @@ Package root must contain `vise.mod.json`:
 
 ### Requirements
 
-- VISE **v0.9.1 or newer** is required for `packages/` discovery (introduced
-  in VISE 0.9.1). Developed and tested on **v0.9.10**. 2.0.0 will not load on
-  VISE 0.9.0.
+- VISE **v1.0.0 or newer** is required since 2.3.0 (VISE 1.0.0 built-in
+  natives). 2.0.0-2.2.0 required VISE 0.9.1+ for `packages/` discovery and
+  were developed on v0.9.10; 2.0.0 will not load on VISE 0.9.0.
 - GTA VI **1.0.2.1** on PC.
 
 ### Steps
 
-1. Update VISE to v0.9.1 or newer (v0.9.10 recommended).
+1. Update VISE to v1.0.0 or newer.
 2. Close the game.
 3. Delete the 1.0.0 flat install from the VISE `scripts` folder:
    - `scripts/shrike.luau`
@@ -232,7 +278,7 @@ The log prefix stays `shrike:` and the test export stays `vise.exports`
 
 | Symptom | Cause / fix |
 |---|---|
-| Package not loaded | `vise.mod.json` is not at the package root (for example nested one folder too deep), or VISE is older than 0.9.1. Check `vise.log`. |
+| Package not loaded | `vise.mod.json` is not at the package root (for example nested one folder too deep), or VISE is older than 1.0.0 (2.3.0 requires VISE 1.0.0+). Check `vise.log`. |
 | Two 911 tiles or duplicate units | Old `scripts/shrike.luau` and/or `scripts/shrike/` still present. Remove them and restart. |
 | File edit to `core.luau` has no effect | A value saved from the Shrike Settings page overrides the file default. Use **Reset all settings** in the app, or delete the `setting_*` entries from VISE storage. |
 | Call screen missing | The held phone entity was not found; calls still work by sound (existing limitation). |

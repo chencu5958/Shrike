@@ -68,72 +68,74 @@ operator's voice and phone sounds in `packages/shrike/assets/`.
 ## Install
 
 You need GTA VI **1.0.2.1** on PC and
-[VISE](https://github.com/letilav0/VISE) **v0.9.1** or newer (developed and
-tested against **v0.9.10**). The one-folder package layout (`packages/`) needs
-VISE v0.9.1; the 911 call screen draws through VISE's bundled `ui_kit_draw`
-library (present since v0.4.0); the phone Contacts integration needs v0.9.0.
+[VISE](https://github.com/letilav0/VISE) **v1.0.0** or newer (developed and
+tested against **v1.0.0**). 2.3.0 uses VISE 1.0.0's built-in natives
+(`VISE::_LAW_*`, `VISE::_WEAPON_INFO_*`, `VISE::_DOOR_*`) and does not support
+older VISE builds.
 
-1. Install VISE into your game folder by following its README.
+1. Install VISE 1.0.0 into your game folder by following its README.
 2. Download the latest `Shrike-*.zip` from this repository's releases and
    place its `shrike` folder inside VISE's `packages` folder (beside
    `scripts/`), so that `packages/shrike/vise.mod.json` sits inside the
    package root.
 3. Start the game. VISE discovers packages at startup.
 
+### Upgrading from 2.2.0
+
+2.3.0 keeps the same one-folder package layout and settings, but requires
+**VISE 1.0.0 or newer** (no longer 0.9.x):
+
+1. Update VISE to 1.0.0 or newer, then close the game.
+2. Replace `packages/shrike/` with the `shrike` folder from
+   `Shrike-2.3.0.zip` (delete the old folder first, or unzip over it).
+3. Start the game. `vise.log` should show `shrike: loaded, version 2.3.0` and
+   the panel footer should read `v2.3.0`.
+
+No setting was added, renamed or removed. Under the hood 2.3.0 uses VISE 1.0.0
+law introspection (real wanted level, score and pursuers), verified weapon info
+fields (modded/new weapons classified by group) and the guarded world door
+table (no object scanning).
+
 ### Upgrading from 2.1.0
 
-2.2.0 keeps the same one-folder package layout and the same requirements
-(VISE v0.9.1+, tested on v0.9.10; GTA VI 1.0.2.1), so it is an in-place swap:
-
-1. Close the game.
-2. Replace `packages/shrike/` with the `shrike` folder from
-   `Shrike-2.2.0.zip` (delete the old folder first, or unzip over it).
-3. Start the game. `vise.log` should show `shrike: loaded, version 2.2.0` and
-   the panel footer should read `v2.2.0`.
-
-Saved settings carry over. One setting is added: `player_crash_exempt` (default
-on, shown as **Crash exempt** in Settings). No setting was renamed or removed.
-The Settings page is now paged (6 rows a page with a `PAGE` counter).
+2.2.0 kept the one-folder package layout. Since 2.3.0 needs VISE 1.0.0, update
+VISE first, then replace `packages/shrike/` with `Shrike-2.3.0.zip`. Saved
+settings carry over; `bystander_reports` (**Bystander 911**, default on) and
+`player_crash_exempt` (**Crash exempt**, default on) are added; the Settings
+page is paged (6 rows a page, 2 pages) and the tank moved to the **Beta** tab.
 
 ### Upgrading from 2.0.0
 
-2.0.0 and later keep the same one-folder package layout and the same
-requirements, so it is an in-place swap:
-
-1. Close the game.
-2. Replace `packages/shrike/` with the `shrike` folder from
-   `Shrike-2.2.0.zip` (delete the old folder first, or unzip over it).
-3. Start the game. `vise.log` should show `shrike: loaded, version 2.2.0` and
-   the panel footer should read `v2.2.0`.
-
-Saved settings carry over. Two settings are added since 2.0.0: `coast_guard`
-(default on, shown on the **Beta** tab) and `player_crash_exempt` (default on,
-**Crash exempt** in Settings). No setting was renamed or removed; **Reset all
-settings** also resets the BETA options.
+Update VISE to 1.0.0 or newer, then replace `packages/shrike/` with
+`Shrike-2.3.0.zip`. Saved settings carry over. Settings added since 2.0.0:
+`coast_guard` (**Beta** tab), `bystander_reports` (**Bystander 911**) and
+`player_crash_exempt` (**Crash exempt**), all on by default. No setting was
+renamed or removed; **Reset all settings** also resets the BETA options. The
+tank moved to the **Beta** tab.
 
 ### Upgrading from 1.0.0
 
-1.0.0 was two loose items in `scripts/` and needs VISE 0.9.0; 2.0.0 and later
-are packages under `packages/` and need VISE 0.9.1+. Leaving the old files in
-place loads a second copy of the mod.
+1.0.0 was two loose items in `scripts/`; 2.0.0 and later are packages under
+`packages/`. Leaving the old files in place loads a second copy of the mod.
 
-1. Update VISE to v0.9.1 or newer, then close the game.
+1. Update VISE to 1.0.0 or newer, then close the game.
 2. Delete `scripts/shrike.luau` and `scripts/shrike/` from the VISE install.
-3. Unzip `Shrike-2.2.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
+3. Unzip `Shrike-2.3.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
    exists, and start the game.
 4. Re-apply your settings: edits in the old `SETTINGS` block at the top of
    `scripts/shrike.luau` are not migrated. Use the **Settings** page in the new
    **Shrike** phone app, or edit `SETTINGS` in
    `packages/shrike/scripts/lib/core.luau`.
 
-Settings that are new or changed since 1.0.0: `tank_support` is off by default,
-`k9_support`, `distraction_assault`, `coast_guard` and `player_crash_exempt`
-are on by default, `native_dispatch` is removed, and `auto_ambulance`,
+Settings that are new or changed since 1.0.0: `tank_support` is off by default
+(and lives on the **Beta** tab), `k9_support`, `distraction_assault`,
+`coast_guard`, `bystander_reports` and `player_crash_exempt` are on by
+default, `native_dispatch` is removed, and `auto_ambulance`,
 `auto_fire_department` and `wanted_punishment` are added (all on by default).
 
 ### Upgrading from Help Me!
 
-Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.2.0, so
+Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.3.0, so
 Help Me! and Shrike do not load together.
 
 Full steps, path map, settings table, rollback and troubleshooting:
@@ -270,10 +272,13 @@ director's tier as five blocks: `QUIET`, `PATROL`, `BACKUP`, `SWAT`, `NOOSE`,
   wanted stars clears the ignore flag first, so the game's police respond
   again. Hurt or dead medics and firefighters count as heavy pressure and
   raise the wanted level just like attacking officers.
-- **Bystander reports**: when nothing else is going on near you, a passer-by
-  reports a burning car (fire department), an NPC-on-NPC carjacking (police),
-  a bad crash with a dead or badly hurt civilian beside a car (police + EMS) or
-  an unarmed passer-by beating you up (police). For a bad crash the other
+- **Bystander reports** (Settings: **Bystander 911**, on by default): when
+  nothing else is going on near you, a passer-by reports a burning car (fire
+  department), an NPC-on-NPC carjacking (police), a bad crash with a dead or
+  badly hurt civilian beside a car (police + EMS), an armed stranger on the
+  street (police) or an unarmed passer-by beating you up (police). Turn
+  **Bystander 911** off to stop all of these so only calls you make bring units
+  out. For a bad crash the other
   driver is named as the suspect when the game shows that vehicle damaged the
   victim or it was moving fast; for a carjacking it is the driver who took the
   car. The victim's own car, police and the player are never named. Officers
@@ -302,9 +307,9 @@ if you go far away, or after four minutes.
 
 ## Coast Guard (BETA)
 
-Coast Guard boats are the first BETA feature: they have their own switch,
-`coast_guard` (on by default, marked experimental), on the **Beta** tab of the
-Shrike panel. Turn it off if a boat misbehaves.
+Coast Guard boats live on the **Beta** tab alongside the optional tank: they
+have their own switch, `coast_guard` (on by default, marked experimental), on
+the **Beta** tab of the Shrike panel. Turn it off if a boat misbehaves.
 
 - A 911 police call made while you are in or beside the water, and a waypoint
   on water or on an island / far bank, sends a Coast Guard boat with two
@@ -354,6 +359,10 @@ including the BETA ones). Experimental options live on the **Beta** tab.
   take the car, the truck leaves without it).
 - `native_dispatch` was removed: pure 911 calls always made the game's LAW
   spawn call refuse, so all Shrike units are Lua units now.
+- `bystander_reports`: passers-by call 911 on their own when they see a
+  burning car, carjacking, bad crash, armed stranger or a brawl near you. On by
+  default; shown as **Bystander 911** in Settings. Off: only calls you make
+  (and the response director) bring units out.
 - `auto_ambulance`: automatically send an ambulance when an officer on a
   police call is hurt or down (once, and again if the ambulance leaves while
   someone is still hurt).
@@ -370,7 +379,8 @@ including the BETA ones). Experimental options live on the **Beta** tab.
   clears the police-ignore flag first so the game's police respond too. This
   option only controls the stars; the game handles the wanted response itself.
 - `tank_support`: allow the tank as an optional last resort at the highest
-  director pressure, after a heavy wave. Off by default.
+  director pressure, after a heavy wave. Off by default; shown on the **Beta**
+  tab.
 - `k9_support`: SWAT/NOOSE units are joined by a scripted K9 dog, brought out
   on dry ground beside the handler; it follows the handler and charges live
   threats near them. On by default.
@@ -387,15 +397,15 @@ including the BETA ones). Experimental options live on the **Beta** tab.
   tab.
 
 The Settings page in the Shrike app shows these as: Medic kneel, Fire hose,
-Water cannon, Tow contact, Fixed tow, Auto EMS, Auto fire, Wanted stars,
-Waypoint assault, Crash exempt, K9 unit and Tank (6 rows a page), plus **Reset
-all settings** and **About Shrike** pinned below the list. The Beta tab shows:
-Coast Guard.
+Water cannon, Tow contact, Fixed tow, Bystander 911, Auto EMS, Auto fire,
+Wanted stars, Waypoint assault, Crash exempt and K9 unit (6 rows a page, 2
+pages), plus **Reset all settings** and **About Shrike** pinned below the list.
+The Beta tab shows: Coast Guard and Tank.
 
 ## Version, manifest and About
 
 The version comes from `packages/shrike/vise.mod.json` (`version`, currently
-`2.2.0`): `core.luau` reads `vise.mod.version` at runtime (falling back to the
+`2.3.0`): `core.luau` reads `vise.mod.version` at runtime (falling back to the
 generated `about.luau`), and the panel footer, startup log and About page all
 follow it. The manifest also carries a custom `meta` block (`author`,
 `license`, `source`, `upstream`, `tagline`, `note`); VISE ignores unknown

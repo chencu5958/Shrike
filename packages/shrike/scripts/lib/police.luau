@@ -26,7 +26,8 @@ local people_near = C.people_near
 local health = C.health
 local fires_at = C.fires_at
 local weapon_heat = C.weapon_heat
-local WEAPON_HEAT = C.WEAPON_HEAT
+local weapon_heat_of = C.weapon_heat_of
+local wanted_state = C.wanted_state
 local units = C.units
 local COUNT = C.COUNT
 local time = C.time
@@ -991,7 +992,7 @@ local function scan_shared_threats(u: Unit, ped: string, px: number, py: number,
 				local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
 				if armed == true then
 					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					local heat = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+					local heat = weapon_heat_of(w)
 					table.insert(armed_near, { p = p, heat = heat })
 				end
 			end
@@ -1208,7 +1209,7 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 					targets += 1
 					sc.threats[p] = now
 					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					local heat = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+					local heat = weapon_heat_of(w)
 					sc.threat_heat[p] = heat
 					found[#found + 1] = { p = p, heat = heat }
 					if is_new then
@@ -1431,8 +1432,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				if alive(o) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o :: string, false) end
 			end
 		end
-		local _, wl = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-		local wl_now = if type(wl) == "number" then wl else 0
+		local wl_now = wanted_state(ped)
 		sc.player_wanted = wl_now
 		local attacking = false
 		for _, o in u.crew do
@@ -1476,8 +1476,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- with the player (the engine's wanted response can latch onto a wanted
 	-- player on its own). Pull such officers off and back to the unit's job.
 	if sc.player_assault ~= true then
-		local _, wl2 = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-		local wl_now2 = if type(wl2) == "number" then wl2 else 0
+		local wl_now2 = wanted_state(ped)
 		if wl_now2 == 0 then
 			local off_n = 0
 			for _, o in u.crew do
@@ -1583,7 +1582,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		sc.threats[p] = at
 		if sc.threat_heat[p] == nil then
 			local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-			if type(w) == "number" then sc.threat_heat[p] = WEAPON_HEAT[w] or 0.8 end
+			if w ~= nil then sc.threat_heat[p] = weapon_heat_of(w) end
 		end
 	end
 	if u.distraction == true then
@@ -1687,7 +1686,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		local arms = 0.0
 		for _, p in list do arms += sc.threat_heat[p] or 0.8 end
 		local _, pw = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", ped)
-		local pheat = if type(pw) == "number" then (WEAPON_HEAT[pw] or 1.2) else 1.2
+		local pheat = if type(pw) == "number" then math.max(weapon_heat_of(pw), 1.2) else 1.2
 		local _, pshoot = call("PED::IS_PED_SHOOTING", "h->b", ped)
 		if pshoot == true then pheat += 1.0 end
 		sc.player_ok = (#list == 0) or (pheat >= arms)
@@ -1879,8 +1878,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- as the player has any stars, native police belong to the game's wanted AI.
 	if is_lead(u) and u.polls % 4 == 0 then
 		sc.enlisted = sc.enlisted or {}
-		local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-		local wanted_now = if type(w) == "number" then w else 0
+		local wanted_now = wanted_state(ped)
 		if wanted_now == 0 then
 			for _, p in people_near(px, py, pz, 50.0, ped) do
 				if alive(p) and not sc.enlisted[p] then
@@ -2040,8 +2038,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		-- wanted stars, no armed suspects around), this is a normal wanted
 		-- matter: the game's own police handle the player, and Shrike does not
 		-- call SWAT, NOOSE, a tank or a helicopter after a 2-star player.
-		local _, wl = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-		local wanted_now = if type(wl) == "number" then wl else 0
+		local wanted_now = wanted_state(ped)
 		local player_only = (#list == 0 and (sc.player_assault == true or wanted_now > 0))
 		local gain = 0.0
 		if player_only then
@@ -2451,8 +2448,9 @@ end
 
 -- A passer-by near an armed stranger on the street calls 911 after a moment.
 function P.bystander_tick(ped: string, px: number, py: number, pz: number)
-	local _, w = call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-	local wanted_now = if type(w) == "number" then w else 0
+	-- Setting: bystander reports off means only calls you make bring units out.
+	if not OPT.bystander then return end
+	local wanted_now = wanted_state(ped)
 	local mf = melee_tick(ped, px, py, pz, wanted_now)
 	-- A police scene close to the player handles its own bystander reports;
 	-- a scene in another area does not silence reports where the player is.
@@ -2596,7 +2594,7 @@ function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 				local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
 				if armed == true then
 					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					local heat = if type(w) == "number" then (WEAPON_HEAT[w] or 0.8) else 0.8
+					local heat = weapon_heat_of(w)
 					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
 					local danger = heat >= 0.7 or shooting == true
 					if not danger then
