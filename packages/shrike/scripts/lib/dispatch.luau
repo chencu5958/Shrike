@@ -1488,6 +1488,7 @@ M.scene_end = scene_end
 M.drive_to = drive_to
 M.bail_out = bail_out
 M.navmesh_failed = navmesh_failed
+M.drive_reset = drive_reset
 M.reposition = reposition
 M.SWAT_MODELS = SWAT_MODELS
 M.TACTICAL_SET = TACTICAL_SET

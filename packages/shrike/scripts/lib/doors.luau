@@ -34,6 +34,8 @@ type Door = {
 	open: number,
 	target: number,
 	opened: boolean?,
+	forced_at: number?,
+	attempts: number?,
 }
 
 local snapshot_at = -99.0
@@ -46,6 +48,12 @@ local doors: { [any]: any } = {} -- id -> Door, or false when not streamed in ye
 local door_list: { Door } = {}
 local opened_ids: { [any]: boolean } = {}
 local force_logged = false
+-- Doors that were asked to open, read back a moment later: the two calls are
+-- fire-and-forget, so "asked" is not "opened". Without the readback the crew
+-- stood in front of a door the game had refused while the log said it opened.
+local pending: { Door } = {}
+local open_ok = 0
+local open_fail = 0
 local queue: { { x: number, y: number, z: number, r: number } } = {}
 local job_at: { [string]: number } = {}
 local active: any = nil
@@ -142,6 +150,7 @@ function D.request(x: number, y: number, z: number, r: number)
 end
 
 local function run_job(a: any)
+	local now = C.time.now
 	local checked, closed, opened_n = 0, 0, 0
 	for _, d in door_list do
 		local dx, dy, dz = d.x - a.x, d.y - a.y, d.z - a.z
@@ -163,6 +172,8 @@ local function run_job(a: any)
 					call("OBJECT::_REQUEST_SET_DOOR_FLAGS", "u64,b,i32,i32,i32->", d.id, true, 1, 0, 0)
 					call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", d.id, 1.0, false, 2)
 					d.opened = true
+					d.forced_at = now
+					table.insert(pending, d)
 					opened_ids[d.id] = true
 					opened_n += 1
 					if broken or hard then
@@ -182,8 +193,42 @@ local function run_job(a: any)
 		checked, a.r, a.x, a.y, closed, opened_n))
 end
 
+-- Read the forced doors back once the game had time to move them (~1.2 s). A
+-- door that is still shut was refused: drop it from the opened set so a later
+-- pass tries again, up to three times, and say so in the log.
+local function verify_pending(now: number)
+	if #pending == 0 then return end
+	for i = #pending, 1, -1 do
+		local d = pending[i]
+		if now - (d.forced_at or now) < 1.2 then continue end
+		table.remove(pending, i)
+		local ok, ok_i, flags, open = pcall(vise.native.call, "VISE::_DOOR_GET_INFO", "u64->b,u32,f32,f32", d.id)
+		local ratio = if ok and ok_i == true and type(open) == "number" then open else -1.0
+		local fl = if type(flags) == "number" then flags else d.flags
+		if ratio >= 0.5 then
+			d.open = ratio
+			open_ok += 1
+			if open_ok <= 3 then
+				log(string.format("doors: forced door is open (ratio %.2f, flags 0x%X)", ratio, fl))
+			end
+		else
+			open_fail += 1
+			d.attempts = (d.attempts or 0) + 1
+			if open_fail <= 5 then
+				log(string.format("doors: forced door did NOT open (ratio %s, target %.2f, flags 0x%X, try %d)",
+					if ratio < 0.0 then "?" else string.format("%.2f", ratio), d.target, fl, d.attempts))
+			end
+			if d.attempts < 3 then
+				d.opened = false
+				opened_ids[d.id] = nil
+			end
+		end
+	end
+end
+
 function D.tick()
 	local now = C.time.now
+	verify_pending(now)
 	if #job_at > 200 then
 		for k, at in job_at do
 			if now - at > 60.0 then job_at[k] = nil end

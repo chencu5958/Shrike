@@ -519,7 +519,7 @@ local function unit_poll(u: Unit, ped: string)
 			log(string.format("%s unit: %s, moving in", svc.key,
 				if u.zone_unsafe == true then "staging timed out" else "the scene is safe"))
 			u.phase, u.polls = "drive", 0
-			u.stuck_n, u.prog_at = 0, nil
+			M.drive_reset(u)
 			if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end
 			M.drive_to(u, ax, ay, az)
 		else
@@ -559,6 +559,19 @@ local function unit_poll(u: Unit, ped: string)
 				if gz2 ~= nil and math.abs(az - gz2) <= 3.0 then on_z = false end
 			end
 			same_level = on_z
+		end
+		-- Mutual aid: this call has nothing to do and a fight is next door;
+		-- move the site and let the normal drive logic take the crew there.
+		if svc.key == "police" then
+			local aid = P.aid_target(u, cx, cy, cz or az)
+			if aid ~= nil then
+				u.aid_at = C.time.now
+				u.site = { x = aid[1], y = aid[2], z = aid[3] }
+				u.doing = "mutual aid"
+				log(string.format("police unit: mutual aid - a fight %.0f m away, diverting", dist(cx, cy, aid[1], aid[2])))
+				M.drive_reset(u)
+				return
+			end
 		end
 		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
 		local stopped = type(speed) ~= "number" or speed <= STOP_V
@@ -643,14 +656,14 @@ local function unit_poll(u: Unit, ped: string)
 			local crawling = type(speed) ~= "number" or speed <= 3.0
 			if u.distraction == true and OPT.assault ~= false and flat <= 60.0 and crawling
 				and u.role ~= "tank" and u.role ~= "air" then
-				if u.wp_flat_min == nil or flat < u.wp_flat_min - 2.0 then
-					u.wp_flat_min, u.wp_flat_at = flat, C.time.now
-				elseif C.time.now - (u.wp_flat_at or C.time.now) >= 4.0 then
+				if flat < u.drive.best - 2.0 then
+					u.drive.best, u.drive.best_at = flat, C.time.now
+				elseif C.time.now - u.drive.best_at >= 4.0 then
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
 			else
-				u.wp_flat_min, u.wp_flat_at = nil, nil
+				u.drive.best, u.drive.best_at = math.huge, 0.0
 			end
 			-- Waypoint assault: a car that cannot get in (a closed gate, a yard,
 			-- a doorway) does not sit there pushing at it. Once the drive has
@@ -666,16 +679,16 @@ local function unit_poll(u: Unit, ped: string)
 				-- A door the pool does not recognise (e.g. a sliding track gate)
 				-- is simply left to the crew's own navigation once on foot.
 				Doors.request(cx, cy, cz, 18.0)
-				u.slow_n = (u.slow_n or 0) + 1
+				u.drive.slow += 1
 				-- At a fixed waypoint the crew walks in even from a different
 				-- level when the car is already this close (a ramp or overpass
 				-- beside the marker, or a marker height off the street).
-				if u.slow_n >= 6 and (same_level or (u.distraction == true and flat <= 60.0)) then
+				if u.drive.slow >= 6 and (same_level or (u.distraction == true and flat <= 60.0)) then
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
 			else
-				u.slow_n = 0
+				u.drive.slow = 0
 			end
 			-- The car reached the road nearest its target and cannot drive further
 			-- (indoors, off the road, a yard, or the waypoint's own road): they
@@ -689,10 +702,10 @@ local function unit_poll(u: Unit, ped: string)
 				-- the short final straight leg to it once before getting out;
 				-- from a road farther than that, park and walk instead.
 				if u.distraction == true and OPT.assault ~= false and flat > 25.0 and flat <= 45.0
-					and u.node_done ~= true then
-					u.node_done = true
+					and u.drive.node ~= true then
+					u.drive.node = true
 					M.drive_to(u, ax, ay, az)
-					u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+					u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
 				else
 					M.bail_out(u, ped, ax, ay, az, flat, "stopped short")
 					return
@@ -701,51 +714,51 @@ local function unit_poll(u: Unit, ped: string)
 			if u.go_x ~= nil and u.go_y ~= nil and dist(cx, cy, u.go_x, u.go_y) <= 25.0
 				and dist(cx, cy, ax, ay) > 55.0 then
 				M.drive_to(u, ax, ay, az) -- the next leg toward you
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+				u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
 			end
 			if u.polls % 4 == 0 and dist(u.aim_x, u.aim_y, ax, ay) > 20 then
 				M.drive_to(u, ax, ay, az) -- you moved: the new place
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+				u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
 			end
 			-- A car that hasn't moved (traffic, a fence, a bad turn): the driver is sent on again.
-			if u.prog_at == nil then
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
-			elseif C.time.now - u.prog_at >= STUCK_S then
-				local moved = dist(cx, cy, u.prog_x :: number, u.prog_y :: number)
+			if u.drive.at == 0.0 then
+				u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
+			elseif C.time.now - u.drive.at >= STUCK_S then
+				local moved = dist(cx, cy, u.drive.at_x, u.drive.at_y)
 				-- Below STUCK_M, or wedged against something (a gate, a fence) with
 				-- the engine pushing but barely any ground covered.
 				if moved < STUCK_M or (moved < 8.0 and type(speed) == "number" and speed <= 1.0) then
-					if u.repos_tried ~= true and u.role ~= "tank" and u.role ~= "air"
+					if u.drive.repos ~= true and u.role ~= "tank" and u.role ~= "air"
 						and not (u.distraction == true and OPT.assault ~= false) then
-						u.repos_tried = true
+						u.drive.repos = true
 						if M.reposition(u, ax, ay, az) then
-							u.stuck_n = 0
-							u.prog_x, u.prog_y, u.prog_at = nil, nil, nil
+							u.drive.stalls = 0
+							u.drive.at_x, u.drive.at_y, u.drive.at = 0.0, 0.0, 0.0
 							log(string.format("%s unit (%s): stuck %.0f m from the scene, moved to another street once",
 								svc.key, u.who or "", flat))
 							return
 						end
 					end
-					u.stuck_n = (u.stuck_n or 0) + 1
+					u.drive.stalls += 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local assault_wp = u.distraction == true and OPT.assault ~= false
 					-- The car stalled on the navmesh drive (drive_to): send it on
 					-- with the road legs once before giving up on it - one task
 					-- type, then the other.
-					if u.stuck_n == 1 and u.relay ~= true then
-						u.relay = true
-						if u.nav_drive == true then M.navmesh_failed() end
+					if u.drive.stalls == 1 and u.drive.fell_back ~= true then
+						u.drive.fell_back = true
+						if u.drive.mode == "nav" then M.navmesh_failed() end
 						log(string.format("%s unit (%s): the navmesh drive is not getting there, back to road legs",
 							svc.key, u.who or ""))
 						M.drive_to(u, ax, ay, az)
-						u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+						u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
 						return
 					end
 					local bail_n = if quick or assault_wp then 1 else 3
 					-- A waypoint's road may be a long walk away; a normal call
 					-- keeps the 7f8ec85 walk limit (160 m).
 					local bail_m = if u.distraction == true then STUCK_WALK_M else 160.0
-					if u.stuck_n >= bail_n and u.role ~= "tank" and u.role ~= "air" then
+					if u.drive.stalls >= bail_n and u.role ~= "tank" and u.role ~= "air" then
 						-- Close to a fixed waypoint, get out and walk even when the
 						-- car sits at another height (a ramp/overpass beside the
 						-- marker): the crew's own navigation reaches the marker,
@@ -771,9 +784,9 @@ local function unit_poll(u: Unit, ped: string)
 					log(string.format("%s unit (%s): the car is stuck %.0f m from the scene, sent on again", svc.key, u.who or "", flat))
 					M.drive_to(u, ax, ay, az)
 				else
-					u.stuck_n = 0
+					u.drive.stalls = 0
 				end
-				u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+				u.drive.at_x, u.drive.at_y, u.drive.at = cx, cy, C.time.now
 			end
 			if u.polls > 360 then
 				M.finish(u, if u.distraction then "did not reach the waypoint in 3 minutes" else "did not reach you in 3 minutes")
@@ -872,14 +885,14 @@ local function unit_poll(u: Unit, ped: string)
 					u.distraction = tinc.distraction == true
 					u.walked = false
 					u.go_x, u.go_y = nil, nil
-					u.stuck_n, u.slow_n, u.node_done, u.repos_tried = 0, 0, nil, nil
-					u.prog_at, u.aim_x, u.aim_y = nil, nil, nil
+					M.drive_reset(u)
+					u.aim_x, u.aim_y = nil, nil
 					-- The new scene is not a chase: a leftover pursuit or its
 					-- 30 s hold would exempt this crew from the far/left check
 					-- right after arriving.
 					u.pursuit, u.pursuit_hold = nil, nil
 					-- Fresh drive leg: relay/log state from the old one does not carry.
-					u.blind_n, u.straight_logged, u.blind_cap_logged = 0, nil, nil
+					u.straight_logged = nil
 					u.scene = nil
 					u.doing = "helping at another scene"
 					if valid(u.car) then call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", u.car, false) end

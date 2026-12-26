@@ -3,7 +3,47 @@ local P = {}
 local C = require("@/core")
 local Doors = require("@/doors")
 local M = require("@/dispatch")
+local Ctx = require("@/police_ctx")
+local interior_id_at = Ctx.interior_id_at
+local inside_point = Ctx.inside_point
+local inside_entity = Ctx.inside_entity
+local nearby_interiors = Ctx.nearby_interiors
+local draw_weapon = Ctx.draw_weapon
+local given_weapon = Ctx.given_weapon
+local is_lead = Ctx.is_lead
+local leads_of = Ctx.leads_of
+local push_lead = Ctx.push_lead
+local UNARMED_WEAPON = Ctx.UNARMED_WEAPON
+local Sup = require("@/police_support")
+local tank_poll = Sup.tank_poll
+local air_poll = Sup.air_poll
+local auto_support = Sup.auto_support
+local Scan = require("@/police_scan")
+local scan_shared_threats = Scan.scan_shared_threats
+local distraction_scan = Scan.distraction_scan
+local DISTRACTION_FAR_M = Scan.DISTRACTION_FAR_M
+local Search = require("@/police_search")
+local walk_direct = Search.walk_direct
+local search_poll = Search.search_poll
+local pursuit_poll = Search.pursuit_poll
+local wanted_poll = Search.wanted_poll
+local Eng = require("@/police_engage")
+local self_target = Eng.self_target
+local task_self_def = Eng.task_self_def
+local mark_hostile = Eng.mark_hostile
+local FIGHT_TASK = Eng.FIGHT_TASK
+local COMBAT_FLAGS = Eng.COMBAT_FLAGS
+local COMBAT_THREAT = Eng.COMBAT_THREAT
+local COMBAT_DURATION = Eng.COMBAT_DURATION
 local Dir = require("@/director")
+C.need("police", Ctx, "interior_id_at", "UNARMED_WEAPON", "draw_weapon", "given_weapon", "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
+C.need("police", Sup, "air_leave", "air_poll", "auto_support", "heli_task", "tank_poll")
+C.need("police", M, "call_police", "mark_suspect", "send_extra", "send_key")
+C.need("police", Doors, "request")
+C.need("police", Dir, "CONFIG", "mark_cap", "new", "step")
+C.need("police", Scan, "DISTRACTION_FAR_M", "HOT", "distraction_scan", "scan_shared_threats")
+C.need("police", Search, "pursuit_poll", "search_poll", "walk_direct", "wanted_poll")
+C.need("police", Eng, "COMBAT_DURATION", "COMBAT_FLAGS", "COMBAT_THREAT", "FIGHT_TASK", "mark_hostile", "self_target", "task_self_def")
 type Unit = any
 local log = C.log
 local VERSION = C.VERSION
@@ -28,17 +68,9 @@ local fires_at = C.fires_at
 local weapon_heat = C.weapon_heat
 local weapon_heat_of = C.weapon_heat_of
 local wanted_state = C.wanted_state
-local units = C.units
 local COUNT = C.COUNT
 local time = C.time
 local ped_type = C.ped_type
--- The unit that runs its scene (heat, escalation, support calls, main logs)
--- is the one called for that scene; if every officer in it is down, lead_tick
--- hands that role to the next police unit of the same scene. Each scene (an
--- incident: a call to the player or a fixed waypoint site) has its own lead.
-local function is_lead(u: Unit): boolean
-	return u.lead == true
-end
 local VEHICLES = C.VEHICLES
 local FIND_M = C.FIND_M
 local SPAWN_M = C.SPAWN_M
@@ -117,1419 +149,8 @@ local function police_ready(sc: any, o: string)
 	call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o, false)
 end
 
--- Last-known spots of one scene: an officer down, a suspect last seen, or
--- someone shooting at officers. Every police unit of that scene reads its own
--- list, so spots never leak into another area's response.
-type Lead = { x: number, y: number, z: number, at: number, kind: string, ped: string? }
-local function leads_of(u: Unit): { Lead }
-	local inc = u.incident
-	if inc == nil then return {} end
-	return inc.leads
-end
-local function push_lead(u: Unit, x: number, y: number, z: number, kind: string, who: string?)
-	local inc = u.incident
-	if inc == nil then return end
-	local shared_leads = inc.leads
-	local now = C.time.now
-	for _, l in shared_leads do
-		if dist(l.x, l.y, x, y) <= 8.0 and now - l.at <= 20.0 then
-			l.x, l.y, l.z, l.at, l.kind, l.ped = x, y, z, now, kind, who
-			return
-		end
-	end
-	table.insert(shared_leads, { x = x, y = y, z = z, at = now, kind = kind, ped = who })
-	if #shared_leads > 12 then table.remove(shared_leads, 1) end
-end
-
--- Is a point or ped inside a building/interior? Used to send searches through
--- the doors and up the stairs instead of around the outside wall.
-local function interior_id_at(x: number, y: number, z: number): number
-	local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", x, y, z)
-	if ok and type(id) == "number" and id > 0 then return id end
-	return 0
-end
-
-local function inside_point(x: number, y: number, z: number): boolean
-	if interior_id_at(x, y, z) > 0 then return true end
-	local ok, outside = call("INTERIOR::IS_COLLISION_MARKED_OUTSIDE", "v3->b", x, y, z)
-	return ok and outside == false
-end
-
-local function inside_entity(e: string?): boolean
-	if not valid(e) then return false end
-	local x, y, z = position(e :: string)
-	if x == nil or y == nil or z == nil then return false end
-	return inside_point(x, y, z)
-end
-
--- Enterable buildings around a point: scan a 4 m grid out to 24 m for interior
--- ids and keep the nearest probe of each interior (the entrance side).
--- Scanning runs a few probes per tick so it never stalls the frame; each cell
--- keeps its partial results, so officers can head to the first building found
--- while the rest of the grid is still being checked.
-local INTERIOR_STEP = 4.0
-local INTERIOR_RADIUS = 24.0
-local interior_cache: { [string]: any } = {}
-local interior_cache_n = 0
-
-local function interior_points(ax: number, ay: number): { { number } }
-	local pts = {}
-	local n = math.floor(INTERIOR_RADIUS / INTERIOR_STEP)
-	for gy = -n, n do
-		for gx = -n, n do
-			local ox, oy = gx * INTERIOR_STEP, gy * INTERIOR_STEP
-			local d = math.sqrt(ox * ox + oy * oy)
-			if d <= INTERIOR_RADIUS then table.insert(pts, { ax + ox, ay + oy, d }) end
-		end
-	end
-	table.sort(pts, function(a: any, b: any): boolean return a[3] < b[3] end)
-	return pts
-end
-
-local function nearby_interiors(ax: number, ay: number, az: number): { any }
-	local key = string.format("%d:%d:%d", math.floor(ax / 8.0), math.floor(ay / 8.0), math.floor(az / 4.0))
-	local now = C.time.now
-	local hit = interior_cache[key]
-	if hit == nil or now - hit.at > 20.0 then
-		if hit == nil then
-			if interior_cache_n >= 32 then
-				table.clear(interior_cache)
-				interior_cache_n = 0
-			end
-			interior_cache_n += 1
-		end
-		hit = { at = now, spots = {}, by_id = {}, pts = interior_points(ax, ay), next_i = 1, next_at = 0.0, done = false, az = az }
-		interior_cache[key] = hit
-	end
-	if not hit.done and now >= hit.next_at then
-		hit.next_at = now + 0.4
-		local last = math.min(hit.next_i + 7, #hit.pts)
-		for i = hit.next_i, last do
-			local pt = hit.pts[i]
-			local ok, id = call("INTERIOR::GET_INTERIOR_AT_COORDS", "v3->i32", pt[1], pt[2], hit.az + 1.0)
-			if ok and type(id) == "number" and id > 0 then
-				local okr, ready = call("INTERIOR::IS_INTERIOR_READY", "i32->b", id)
-				if okr and ready == true then
-					local prev = hit.by_id[id]
-					if prev == nil or pt[3] < prev.d then
-						hit.by_id[id] = { x = pt[1], y = pt[2], z = hit.az + 0.5, id = id, d = pt[3] }
-					end
-				end
-			end
-		end
-		hit.next_i = last + 1
-		if hit.next_i > #hit.pts then hit.done = true end
-		local spots = {}
-		for _, sp in hit.by_id do table.insert(spots, sp) end
-		table.sort(spots, function(a: any, b: any): boolean return a.d < b.d end)
-		hit.spots = spots
-	end
-	return hit.spots
-end
-
--- Walk straight at a point instead of along the game's navmesh route: used by
--- waypoint assault so a wide gate or yard opening the map pathing does not
--- connect is still walked through. Short straight hops keep the aim on the
--- opening; if the ped makes no gain for 1.2 s it is glided straight at the
--- point for a burst (the navmesh is refusing the gap, not the wall).
-local function walk_direct(sc: any, o: string, tx: number, ty: number, tz: number, speed: number)
-	local ox, oy, oz = position(o)
-	if ox == nil or oy == nil then return end
-	local now = C.time.now
-	local d = dist(ox, oy, tx, ty)
-	sc.walk = sc.walk or {}
-	local w = sc.walk[o]
-	if d <= 1.6 then
-		sc.walk[o] = nil
-		return
-	end
-	if w == nil or dist(w.tx, w.ty, tx, ty) > 2.0 or now - w.at > 4.0 then
-		w = { tx = tx, ty = ty, at = now, best = d, stall_at = now, hop_at = -9.0 }
-		sc.walk[o] = w
-	end
-	local ux, uy = (tx - ox) / d, (ty - oy) / d
-	if d < w.best - 0.35 then
-		w.best, w.stall_at = d, now
-	end
-	if now - w.stall_at >= 1.2 then
-		call("TASK::CLEAR_PED_TASKS", "h,b->", o, false)
-		call("ENTITY::SET_ENTITY_VELOCITY", "h,v3->", o, ux * speed, uy * speed, 0.0)
-		w.stall_at = now - 0.45
-		w.hop_at = now + 0.3
-		return
-	end
-	if now - w.hop_at >= 0.45 then
-		w.hop_at = now
-		local hop = math.min(d, 5.0)
-		call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o,
-			ox + ux * hop, oy + uy * hop, oz or tz, speed, EMPTY_HANDLE, false, 0, -1.0)
-	end
-end
-
--- With no one to fight: officers fan out in different directions around the
--- anchors (you, where threats were last seen, shared leads) instead of all
--- picking the same corner. If the spot is inside a building they go through
--- the door to the exact 3D point and search room by room at that floor level.
-local function search_poll(u: Unit, px: number, py: number, pz: number, only: { [string]: boolean }?)
-	local sc = u.scene
-	local now = C.time.now
-	for k, _v in sc.spot do
-		if not alive(k) then sc.spot[k] = nil end
-	end
-	local living: { string } = {}
-	for _, o in u.crew do
-		if alive(o) then table.insert(living, o :: string) end
-	end
-	-- Number all searching officers so their directions are spread over the
-	-- whole circle, across units of the same scene too.
-	local total, base = 0, 0
-	for _, v in C.units_in(u.incident, "police") do
-		if v.phase == "out" and v.scene ~= nil and v.role ~= "tank" and v.role ~= "air" then
-			for _, o in v.crew do
-				if alive(o) then
-					total += 1
-					if v ~= u then base += 1 end
-				end
-			end
-		end
-	end
-	local spin = (now * 0.35) % (math.pi * 2)
-	for i, o in living do
-		if only ~= nil and not only[o] then continue end
-		local ox, oy, oz = position(o)
-		if ox ~= nil and oy ~= nil then
-			local s = sc.spot[o]
-			-- A door that could not be reached in its whole task window is
-			-- remembered so the next pick goes to another building instead.
-			if s ~= nil and s.door ~= nil and now - s.at >= SEARCH_TASK_S then
-				if dist(ox, oy, s.x, s.y) > 6.0 and (s.fx == nil or dist(ox, oy, s.fx, s.fy) <= 3.0) then
-					sc.bad_doors = sc.bad_doors or {}
-					sc.bad_doors[s.door] = now
-					if is_lead(u) and not sc.bad_logged then
-						sc.bad_logged = true
-						log("police unit: a building could not be entered, trying another")
-					end
-				end
-			end
-			local arrived = s ~= nil and dist(ox, oy, s.x, s.y) <= 2.0
-			-- Wait a few seconds after reaching a spot before moving on, so
-			-- the game gets a real look around instead of re-tasking every tick.
-			local dwell_ok = s == nil or now - s.at >= 3.5
-			if s == nil or now - s.at >= SEARCH_TASK_S or (arrived and dwell_ok) then
-				-- Candidate anchors: where threats were lost, shared leads, else you.
-				local cands: { any } = {}
-				for _, a in sc.anchors do
-					table.insert(cands, { x = a[1], y = a[2], z = a[3] })
-				end
-				for _, l in leads_of(u) do
-					if now - l.at <= 120.0 and dist(l.x, l.y, px, py) <= 140.0 then
-						table.insert(cands, { x = l.x, y = l.y, z = l.z, ped = l.ped })
-					end
-				end
-				local ax, ay, az, lead_ped = px, py, pz, nil
-				if #cands > 0 then
-					table.sort(cands, function(a: any, b: any): boolean
-						return dist(ox, oy, a.x, a.y) < dist(ox, oy, b.x, b.y)
-					end)
-					local pick = cands[((base + i - 1) % #cands) + 1]
-					ax, ay, az, lead_ped = pick.x, pick.y, pick.z, pick.ped
-				end
-				local gidx = base + i
-				local n = math.max(total, 1)
-				local inside = inside_point(ax, ay, az)
-				-- Already in a building while the anchor is outside: keep
-				-- searching this building around where the officer is now,
-				-- instead of turning round and walking back to the street.
-				if inside_entity(o) and not inside then
-					ax, ay, az = ox, oy, oz or az
-					inside = true
-				end
-				-- A lead with an entity (suspect, body) still around: walk to the
-				-- entity so the game's navigation takes doors and stairs.
-				if lead_ped ~= nil and valid(lead_ped) then
-					local tx, ty, tz = position(lead_ped)
-					sc.spot[o] = { x = tx or ax, y = ty or ay, at = now }
-					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, lead_ped, 15000, 2.0, 2.0)
-				elseif inside then
-					if not sc.inside_logged then
-						sc.inside_logged = true
-						log("police unit: searching inside a building")
-					end
-					Doors.request(ax, ay, az, 30.0)
-					-- First walk to the exact spot inside (same floor Z), then
-					-- move between rooms around it instead of standing outside.
-					-- The game's own navigation handles the doors, gates and
-					-- stairs; pushing there by hand only bounced off the walls.
-					local officer_inside = inside_entity(o)
-					local bx, by, bz = ax, ay, az
-					if officer_inside then bx, by, bz = ox, oy, oz or az end
-					if dist(ox, oy, bx, by) > 4.0 then
-						sc.spot[o] = { x = bx, y = by, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, bx, by, bz, 1.8, EMPTY_HANDLE, false, 0, -1.0)
-					else
-						local tx, ty = bx, by
-						for try = 0, 3 do
-							local ang = (gidx - 1) * (math.pi * 2 / n) + spin + try * 1.2 + math.random() * 0.4
-							local r = 1.2 + math.random() * 2.8
-							local cx, cy = bx + math.cos(ang) * r, by + math.sin(ang) * r
-							tx, ty = cx, cy
-							if not officer_inside or inside_point(cx, cy, bz) then break end
-						end
-						sc.spot[o] = { x = tx, y = ty, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 1.4, EMPTY_HANDLE, false, 0, -1.0)
-					end
-				else
-					-- Outside: every other officer goes to check an enterable
-					-- building nearby (interior probes), the rest fan out in
-					-- different directions on the street.
-					local door = nil
-					local doors = nearby_interiors(ax, ay, az)
-					if #doors > 0 and i % 2 == 1 then
-						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
-						for k = 0, #doors - 1 do
-							local d = doors[(start - 1 + k) % #doors + 1]
-							local bad = sc.bad_doors ~= nil and sc.bad_doors[d.id] ~= nil and now - sc.bad_doors[d.id] < 120.0
-							local taken = false
-							for other, os in sc.spot do
-								if other ~= o and os ~= nil and dist(os.x, os.y, d.x, d.y) < 8.0 then taken = true; break end
-							end
-							if not bad and not taken then door = d; break end
-						end
-					end
-					if door ~= nil then
-						Doors.request(door.x, door.y, door.z, 12.0)
-						if not sc.building_logged then
-							sc.building_logged = true
-							log("police unit: checking an enterable building nearby")
-						end
-						sc.spot[o] = { x = door.x, y = door.y, at = now, door = door.id, fx = ox, fy = oy }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.0, EMPTY_HANDLE, false, 0, -1.0)
-					else
-						local chosen_x, chosen_y = nil, nil
-						for try = 0, 3 do
-							local ang = (gidx - 1) * (math.pi * 2 / n) + spin + try * 1.1 + math.random() * 0.4
-							local r = 6.0 + math.random() * (SEARCH_M - 6.0)
-							local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
-							local taken = false
-							for other, os in sc.spot do
-								if other ~= o and os ~= nil and dist(os.x, os.y, tx, ty) < 8.0 then taken = true; break end
-							end
-							chosen_x, chosen_y = tx, ty
-							if not taken then break end
-						end
-						-- Put the spot on the walkable navmesh before tasking it: an
-						-- angle/radius pick lands in walls, fences and canals often
-						-- enough that the officer walks at it until the 1.2 s stall
-						-- kick shoves him sideways. One query per spot (a spot is
-						-- re-picked every 10 s) is cheaper than a stuck officer, and
-						-- the game's own ped navmesh is the one the walk task uses.
-						do
-							local nx, ny = C.navmesh_point(chosen_x :: number, chosen_y :: number, az, 8.0)
-							if nx ~= nil and ny ~= nil then
-								chosen_x, chosen_y = nx, ny
-							end
-						end
-						sc.spot[o] = { x = chosen_x :: number, y = chosen_y :: number, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, chosen_x :: number, chosen_y :: number, az, 2.0, EMPTY_HANDLE, false, 0, -1.0)
-					end
-				end
-			end
-		end
-	end
-end
-
--- Fleeing suspects: when the shooting stops but a fresh suspect lead is far
--- away (they ran or drove off), the crew gets back into its car and drives
--- after the nearest one instead of walking. On arrival, or if they are lost,
--- the normal search / fight code takes over again. Returns true while driving.
-local function pursuit_poll(u: Unit, px: number, py: number, pz: number): boolean
-	local sc = u.scene
-	local now = C.time.now
-	-- The tank is too slow to chase anyone; the helicopter chases in air_poll.
-	if u.role == "air" or u.role == "tank" then return false end
-	local car = u.car
-	if car == nil or not valid(car) then return false end
-	local driver = u.crew[1]
-	if driver == nil or not alive(driver) then return false end
-	local dx, dy = position(driver)
-	local cx, cy = position(car)
-	if dx == nil or dy == nil or cx == nil or cy == nil then return false end
-	local is_boat = u.role == "boat" or u.boat == true
-	-- Nearest recent suspect lead far enough from the crew to be worth chasing.
-	-- A live ped is only followed while the crew has line of sight to it;
-	-- otherwise the stored last-seen spot is used (no wallhack tracking).
-	local tx, ty, tz, best_d, seen_ped, seen_wanted = nil, nil, nil, math.huge, nil, false
-	for _, l in leads_of(u) do
-		if now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then
-			local lx, ly, lz = l.x, l.y, l.z
-			local seen = nil
-			if l.ped ~= nil and valid(l.ped) and alive(l.ped) then
-				local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", driver, l.ped, true, true)
-				if los == true then
-					local x, y, z = position(l.ped)
-					if x ~= nil and y ~= nil then lx, ly, lz = x, y, z or lz; seen = l.ped end
-				end
-			end
-			local d = dist(dx, dy, lx, ly)
-			if d > 50.0 and d < best_d then
-				tx, ty, tz, best_d, seen_ped = lx, ly, lz, d, seen
-				-- A wanted suspect (hit-and-run driver, carjacker) is chased and
-				-- arrested, not shot at from the boat.
-				seen_wanted = string.find(l.kind, "wanted") ~= nil
-			end
-		end
-	end
-	if tx == nil then
-		u.pursuit = nil
-		return false
-	end
-	-- Coast Guard boat: only chases along the water (a suspect in the water or
-	-- on another boat); the crew stays aboard and the gunner fires from it.
-	if is_boat then
-		if not M.in_water(tx, ty, tz) then
-			u.pursuit = nil
-			return false
-		end
-		u.pursuit = { tx = tx, ty = ty, tz = tz }
-		if u.polls % 8 == 0 then M.boat_drive(u, tx, ty, tz) end
-		if u.polls % 4 == 0 and seen_ped ~= nil and not seen_wanted and valid(u.crew[2]) then
-			call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", u.crew[2], seen_ped, 2.0)
-		end
-		if is_lead(u) and u.pursuit_logged ~= true then
-			u.pursuit_logged = true
-			log("coast guard: chasing a fleeing suspect on the water")
-		end
-		return true
-	end
-	local living: { string } = {}
-	for _, o in u.crew do
-		if alive(o) then table.insert(living, o :: string) end
-	end
-	if #living == 0 then return false end
-	local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
-	if seated == true then
-		u.pursuit = { tx = tx, ty = ty, tz = tz }
-		if best_d <= 28.0 then
-			-- Caught up: get out and take them on foot.
-			for _, o in living do
-				call("TASK::TASK_LEAVE_VEHICLE", "h,h,i32,h,u64,i32->", o, car, 0, EMPTY_HANDLE, 0, 0)
-			end
-			u.pursuit = nil
-			u.pursuit_hold = now + 30.0
-			sc.search_from = now
-			sc.anchors[1] = { tx, ty, tz }
-			if is_lead(u) then log("police unit: caught up with the fleeing suspect, getting out") end
-			return false
-		end
-		if u.polls % 4 == 0 then M.drive_to(u, tx, ty, tz) end
-		return true
-	end
-	-- Not in the car: only chase if the car is parked close by.
-	if dist(dx, dy, cx, cy) > 60.0 then
-		u.pursuit = nil
-		return false
-	end
-	if u.pursuit == nil then
-		u.pursuit = { tx = tx, ty = ty, tz = tz }
-		if is_lead(u) then log("police unit: getting back in the car to chase a fleeing suspect") end
-	end
-	if u.polls % 4 == 0 then
-		for i, o in living do
-			local seat = if i == 1 then -1 else i - 2
-			call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", o, car, -1, seat, 2.0, 1)
-		end
-	end
-	return true
-end
-
--- A named suspect from a bystander report (the other driver in a bad crash, a
--- carjacker): not armed, so the crew goes in to arrest instead of shooting.
--- The suspect is shared as a "wanted suspect" lead so the pursuit code can
--- follow them on foot, in a car, from the air or by boat (with line of sight,
--- never shooting); once an officer is on top of them the game's arrest task
--- takes over and the scene winds down shortly after the arrest.
-local function wanted_poll(u: Unit, sc: any, inc: any, px: number, py: number, pz: number): boolean
-	if inc == nil or inc.wanted_ped == nil then return false end
-	local w = inc.wanted_ped
-	local now = C.time.now
-	local sp = w.ped
-	local label = if w.reason ~= nil then w.reason else "wanted"
-	if not valid(sp) or not alive(sp) then
-		inc.wanted_ped = nil
-		if is_lead(u) then log(string.format("police unit: the %s suspect is down", label)) end
-		return false
-	end
-	local sx, sy, sz = position(sp)
-	if sx == nil or sy == nil then return false end
-	if now - w.at > 120.0 then
-		inc.wanted_ped = nil
-		if is_lead(u) then log(string.format("police unit: the %s suspect got away", label)) end
-		return false
-	end
-	-- Keep the suspect in the scene's lead list so pursuit_poll / air_poll can
-	-- chase them; the "wanted" kind tells them to follow, not shoot.
-	if is_lead(u) and (w.lead_at == nil or now - w.lead_at >= 1.5) then
-		w.lead_at = now
-		push_lead(u, sx, sy, sz or pz, "wanted suspect", sp)
-	end
-	local _, sp_in_veh = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", sp, false, true, false)
-	local living: { string } = {}
-	for _, o in u.crew do
-		if alive(o) then table.insert(living, o :: string) end
-	end
-	if #living == 0 then return false end
-	local best, best_d = nil, math.huge
-	for _, o in living do
-		local ox, oy = position(o)
-		if ox ~= nil and oy ~= nil then
-			local d = dist(ox, oy, sx, sy)
-			if d < best_d then best, best_d = o, d end
-		end
-	end
-	if best == nil then return false end
-	-- Arrest in progress: hold them while the arrest sequence plays, then count
-	-- them as in custody once the officer has stayed on them for a few seconds.
-	if w.arrest_at ~= nil then
-		if now - w.arrest_at >= 5.0 and best_d <= 4.5 then
-			inc.wanted_ped = nil
-			sc.search_from = now - SEARCH_S + 8.0
-			-- Drop the fresh chase lead so the director does not keep sending
-			-- air/patrol after a suspect already in custody.
-			for i = #inc.leads, 1, -1 do
-				if string.find(inc.leads[i].kind, "wanted") ~= nil then table.remove(inc.leads, i) end
-			end
-			if is_lead(u) then log(string.format("police unit: the %s suspect was arrested", label)) end
-			u.doing = "suspect arrested"
-			return true
-		elseif now - w.arrest_at >= 6.0 and best_d > 4.5 then
-			w.arrest_at = nil -- the suspect slipped away from the arresting officer
-		else
-			u.doing = "arresting the suspect"
-			return true
-		end
-	end
-	if sp_in_veh == true then
-		-- Suspect is in a car: pull them over. When their car has stopped and
-		-- an officer is close, order the driver out; while it is moving, drive
-		-- after it (the crew gets back into its own car first).
-		local okv, spv = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", sp, false)
-		local sp_speed = 0.0
-		if okv and valid(spv) then
-			local _, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", spv)
-			if type(v) == "number" then sp_speed = v end
-		end
-		if sp_speed < 1.5 then
-			if best_d <= 14.0 then
-				if u.polls % 6 == 0 and okv and valid(spv) then
-					call("TASK::TASK_LEAVE_VEHICLE", "h,h,i32,h,u64,i32->", sp, spv, 0, EMPTY_HANDLE, 0, 0)
-				end
-				-- The crew may have got back into its own car for the chase:
-				-- get them out so they can walk up and cuff the driver.
-				if u.polls % 5 == 0 and u.car ~= nil and valid(u.car) then
-					for _, o in living do
-						local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", o, u.car)
-						if seated == true then
-							call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", o, 0, 0)
-						end
-					end
-				end
-				if best_d > 2.6 and u.polls % 5 == 0 then
-					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", best, sp, 15000, 2.0, 3.0)
-				end
-				u.doing = "moving in to arrest the suspect"
-				return true
-			end
-		else
-			local car = u.car
-			local driver = u.crew[1]
-			if car ~= nil and valid(car) and driver ~= nil and alive(driver) then
-				local dx, dy = position(driver)
-				local cx, cy = position(car)
-				if dx ~= nil and dy ~= nil and cx ~= nil and cy ~= nil then
-					local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", driver, car)
-					if seated == true then
-						if u.polls % 4 == 0 then M.drive_to(u, sx, sy, sz or pz) end
-						u.doing = "chasing the suspect's car"
-						return true
-					elseif dist(dx, dy, cx, cy) <= 60.0 then
-						if u.polls % 4 == 0 then
-							for i, o in living do
-								local seat = if i == 1 then -1 else i - 2
-								call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", o, car, -1, seat, 2.0, 1)
-							end
-						end
-						u.doing = "getting back in the car"
-						return true
-					end
-				end
-			end
-		end
-	end
-	-- On foot (or the stopped car is out of reach): close in and cuff them.
-	if u.car ~= nil and valid(u.car) and u.polls % 5 == 0 then
-		for _, o in living do
-			local _, seated = call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", o, u.car)
-			if seated == true then
-				call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", o, 0, 0)
-			end
-		end
-	end
-	if best_d > 2.6 then
-		if u.polls % 5 == 0 then
-			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", best, sp, 15000, 2.0, 3.0)
-		end
-		u.doing = "chasing the suspect on foot"
-		return true
-	end
-	w.arrest_at = now
-	call("AUDIO::STOP_PED_SPEAKING", "h,b->", best, true)
-	call("TASK::TASK_ARREST_PED", "h,h->", best, sp)
-	if is_lead(u) then log(string.format("police unit: arresting the %s suspect", label)) end
-	u.doing = "arresting the suspect"
-	return true
-end
 
 -- Peds fighting the player or any officer, or shooting, remembered for a few seconds.
-local function hot_near(u: Unit, ped: string, px: number, py: number, pz: number, radius: number): { [string]: number }
-	u.hot = u.hot or {}
-	local now = C.time.now
-	for p, at in u.hot do
-		if now - at > 6.0 or not alive(p) then u.hot[p] = nil end
-	end
-	local officers: { string } = {}
-	for _, v in C.units_in(u.incident, "police") do
-		if v.phase == "out" then
-			for _, o in v.crew do
-				if alive(o) then officers[#officers + 1] = o :: string end
-			end
-		end
-	end
-	for _, p in people_near(px, py, pz, radius, ped) do
-		if alive(p) then
-			-- A person already known to be fighting is re-tested once every 4 s
-			-- instead of on every poll: the per-officer combat loop below is the
-			-- expensive half of this scan, and a fight outlives the 6 s an entry
-			-- stays hot for. The gap still lets a finished fight cool down, so
-			-- the scene's heat can drop again.
-			local seen_at = u.hot[p]
-			if seen_at == nil or now - seen_at >= 4.0 then
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop ~= true then
-					local hot = false
-					local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
-					if on_you == true then hot = true end
-					if not hot then
-						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-						if shooting == true then hot = true end
-					end
-					if not hot then
-						for _, o in officers do
-							local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-							if on_them == true then hot = true; break end
-						end
-					end
-					if hot then u.hot[p] = now end
-				end
-			end
-		end
-	end
-	-- Threats tracked by the police units of the same scene (distraction targets
-	-- included) count for the tank and the helicopter gunships too, within
-	-- their scan radius.
-	for _, v in C.units_in(u.incident, "police") do
-		if v.scene ~= nil and not v.scene.ended then
-			for p, at in v.scene.threats do
-				local x, y = position(p)
-				if alive(p) and now - at <= THREAT_COOL_S and x ~= nil and y ~= nil and dist(x, y, px, py) <= radius then
-					u.hot[p] = now
-				end
-			end
-		end
-	end
-	return u.hot
-end
-
--- The tank: its driver stays in it and fires the cannon at whoever is
--- attacking you or shoot near you.
-local function tank_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
-	local sc, car, driver = u.scene, u.car, u.crew[1]
-	if not valid(car) or not alive(driver) then return false end
-	-- hot_near sweeps every ped within 95 m (three itemsets): cache the pick
-	-- for half a second instead of running the sweep on every poll.
-	local now = C.time.now
-	if u.hot_best_at == nil or now - u.hot_best_at >= 0.5 or (u.hot_best ~= nil and not alive(u.hot_best)) then
-		u.hot_best_at = now
-		local best, best_d = nil, math.huge
-		for p in hot_near(u, ped, px, py, pz, 95.0) do
-			local x, y = position(p)
-			if x ~= nil and y ~= nil then
-				local d = dist(x, y, px, py)
-				if d < best_d then best, best_d = p, d end
-			end
-		end
-		u.hot_best = best
-	end
-	local best = u.hot_best
-	if best ~= nil and not alive(best) then best = nil end
-	if best ~= nil then
-		-- No line of sight, no shot: a tank kept firing through the wall of
-		-- the building the target had just run into.
-		local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, best, true, true)
-		if los ~= true then
-			u.doing = "no shot: no line of sight"
-			return true
-		end
-		if not sc.tank_fired then
-			sc.tank_fired = true
-			log("tank unit: firing on a threat")
-		end
-		sc.acted, sc.quiet_since = true, C.time.now
-		u.doing = "firing the cannon"
-		if u.polls % 2 == 0 then
-			call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", driver, best, 2.0)
-		end
-		call("VEHICLE::SET_VEHICLE_SHOOT_AT_TARGET", "h,h,h,b,b->", car :: string, driver, best, true, true)
-		return true
-	end
-	u.doing = if sc.acted then "securing" else "looking around"
-	return C.time.now - sc.quiet_since < QUIET_AFTER_S
-end
-
--- Fly the helicopter to a point over you (mission 4: follow/hold there).
-local function heli_task(u: Unit, px: number, py: number, pz: number, speed: number, target_ped: string?)
-	local pilot, car = u.crew[1], u.car
-	if valid(pilot) and valid(car) then
-		-- Mission 4 follows a target entity: give it the player on a normal call;
-		-- a distraction helicopter holds over the waypoint instead. A chase
-		-- passes the fleeing suspect as target_ped.
-		local target = target_ped or (if u.site ~= nil then EMPTY_HANDLE else (me() or EMPTY_HANDLE))
-		call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
-			pilot, car, EMPTY_HANDLE, target, px, py, pz, 4, speed, 20.0, -1.0, 80.0, 40.0, 10,
-			0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-	end
-end
-
--- Send the helicopter away before the unit is released. A released helicopter
--- keeps its task, and a follow task would keep it over the player forever, so
--- it gets a far point to fly to first; the game owns it from there and culls
--- it once it is out of range.
-function P.air_leave(u: Unit)
-	local pilot, car = u.crew[1], u.car
-	if not (valid(pilot) and valid(car)) then return end
-	local x, y, z = position(car :: string)
-	if x == nil or y == nil then return end
-	local a = math.random() * math.pi * 2
-	call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
-		pilot, car, EMPTY_HANDLE, EMPTY_HANDLE, x + math.cos(a) * 700.0, y + math.sin(a) * 700.0,
-		(z or 60.0) + 120.0, 4, 45.0, 60.0, 200.0, 0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-end
-
--- The helicopter: it hovers over you and its gunners fire at the attackers.
-local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
-	local sc, car = u.scene, u.car
-	if not valid(car) or not alive(u.crew[1]) then return false end
-	if u.polls % 8 == 0 then
-		call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
-		-- A player under a bridge, in a tunnel or indoors stands lower than the
-		-- structure over them: following that height down pushes the
-		-- helicopter into the deck. Hold the last commanded height instead and
-		-- stay at least 45 m up while they are inside.
-		local want = pz + 28.0
-		if inside_point(px, py, pz) then
-			want = math.max(u.air_z or want, pz + 45.0)
-		end
-		u.air_z = want
-		heli_task(u, px, py, want, 20.0)
-	end
-	-- Same 95 m sweep as the tank: cached for half a second per helicopter.
-	local now = C.time.now
-	if u.hot_best_at == nil or now - u.hot_best_at >= 0.5 or (u.hot_best ~= nil and not alive(u.hot_best)) then
-		u.hot_best_at = now
-		local best, best_d = nil, math.huge
-		for p in hot_near(u, ped, px, py, pz, 95.0) do
-			local x, y = position(p)
-			if x ~= nil and y ~= nil then
-				local d = dist(x, y, px, py)
-				if d < best_d then best, best_d = p, d end
-			end
-		end
-		u.hot_best = best
-	end
-	local best = u.hot_best
-	if best ~= nil and not alive(best) then best = nil end
-	if best ~= nil then
-		-- No line of sight, no shot: the gunners kept firing at a target that
-		-- had already run inside, straight through the roof.
-		local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, best, true, true)
-		if los ~= true then
-			u.doing = "no shot from the air: no line of sight"
-			return true
-		end
-		sc.acted, sc.quiet_since = true, C.time.now
-		u.doing = "firing from the air"
-		if u.polls % 4 == 0 then
-			for i = 2, #u.crew do
-				local g = u.crew[i]
-				if alive(g) then
-					call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", g, best, 2.0)
-				end
-			end
-		end
-		return true
-	end
-	-- Nobody to shoot: chase a fleeing suspect lead. The aircrew only keeps
-	-- following the live ped while it has line of sight from the helicopter;
-	-- otherwise it flies to the last seen spot and looks around there (no
-	-- wallhack tracking).
-	local now2 = C.time.now
-	local hx2, hy2 = position(car :: string)
-	local lead, lead_d = nil, math.huge
-	if hx2 ~= nil and hy2 ~= nil then
-		for _, l in leads_of(u) do
-			if now2 - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then
-				local lx, ly, lz = l.x, l.y, l.z
-				local seen = nil
-				if l.ped ~= nil and valid(l.ped) and alive(l.ped) then
-					local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, l.ped, true, true)
-					if los == true then
-						local x, y, z = position(l.ped)
-						if x ~= nil and y ~= nil then lx, ly, lz = x, y, z or lz; seen = l.ped end
-					end
-				end
-				local d = dist(hx2, hy2, lx, ly)
-				if d > 35.0 and d < lead_d then
-					lead, lead_d = { x = lx, y = ly, z = lz, ped = seen, d = d, wanted = string.find(l.kind, "wanted") ~= nil }, d
-				end
-			end
-		end
-	end
-	if lead ~= nil then
-		sc.acted, sc.quiet_since = true, C.time.now
-		u.pursuit = { tx = lead.x, ty = lead.y, tz = lead.z }
-		u.doing = "chasing a fleeing suspect from the air"
-		if u.polls % 8 == 0 then
-			heli_task(u, lead.x, lead.y, lead.z + 25.0, 22.0, (if lead.ped ~= nil then lead.ped else EMPTY_HANDLE))
-		end
-		if lead.d <= 45.0 and lead.ped ~= nil and lead.wanted ~= true then
-			for i = 2, #u.crew do
-				local g = u.crew[i]
-				if alive(g) then
-					call("TASK::TASK_VEHICLE_SHOOT_AT_PED", "h,h,f32->", g, lead.ped, 2.0)
-				end
-			end
-		end
-		return true
-	end
-	u.pursuit = nil
-	u.doing = if sc.acted then "searching from the air" else "overhead"
-	return C.time.now - sc.quiet_since < SEARCH_S
-end
-
--- One shared look around the scene's anchor and every officer of that scene:
--- a fight that starts near one unit is seen by all of them (and by the heat).
--- The lists live on the incident, so scenes in different areas never share
--- threats or armed suspects.
-local function scan_shared_threats(u: Unit, ped: string, px: number, py: number, pz: number)
-	local inc = u.incident
-	if inc == nil then return end
-	local shared_hot, shared_suspects = inc.hot, inc.suspects
-	local now = C.time.now
-	if now - inc.last_scan < 1.1 then return end
-	inc.last_scan = now
-	for p, at in shared_hot do
-		if not alive(p) or now - at > THREAT_COOL_S then shared_hot[p] = nil end
-	end
-	for p, at in shared_suspects do
-		if not alive(p) or now - at > 8.0 then shared_suspects[p] = nil end
-	end
-	for i = #inc.leads, 1, -1 do
-		if now - inc.leads[i].at > 120.0 then table.remove(inc.leads, i) end
-	end
-	local cops: { string } = {}
-	for _, v in C.units_in(inc, "police") do
-		if v.phase == "out" then
-			for _, o in v.crew do
-				if alive(o) then cops[#cops + 1] = o :: string end
-			end
-		end
-	end
-	local centers = { { px, py, pz } }
-	for _, o in cops do
-		if #centers >= 6 then break end
-		local ox, oy, oz = position(o)
-		if ox ~= nil and oy ~= nil and oz ~= nil then
-			local far = true
-			for _, c in centers do
-				if dist(ox, oy, c[1], c[2]) < 35.0 then far = false; break end
-			end
-			if far then table.insert(centers, { ox, oy, oz }) end
-		end
-	end
-	for _, c in centers do
-		for _, p in people_near(c[1], c[2], c[3], THREAT_M, ped) do
-			if alive(p) then
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop ~= true then
-					local hot = false
-					local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
-					if on_you == true then hot = true end
-					if not hot then
-						local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-						if shooting == true then hot = true end
-					end
-					if not hot then
-						for _, o in cops do
-							local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-							if on_them == true then hot = true; break end
-						end
-					end
-					if hot then shared_hot[p] = now end
-				end
-			end
-		end
-	end
-	-- Waypoint assault alerts of this scene (kept fresh by the assault unit):
-	-- the waypoint is a disturbance in progress, so anyone around it who is
-	-- not police goes into this scene's hot list at once, for its units.
-	local alerts = inc.alerts
-	if alerts ~= nil then
-		for i = #alerts, 1, -1 do
-			if now - alerts[i].at > 30.0 then table.remove(alerts, i) end
-		end
-		local marked, seen_n = 0, 0
-		local alert_seen: { [string]: boolean } = {}
-		local alert_cand: { { p: string, d: number } } = {}
-		local function alert_people(ax2: number, ay2: number, az2: number)
-			for _, p in people_near(ax2, ay2, az2, 35.0, ped) do
-				if alive(p) and alert_seen[p] == nil then
-					local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-					if cop ~= true then
-						alert_seen[p] = true
-						local x, y = position(p)
-						local d = if x ~= nil and y ~= nil then dist(x, y, ax2, ay2) else 99.0
-						table.insert(alert_cand, { p = p, d = d })
-					end
-				end
-			end
-		end
-		for _, a in alerts do
-			alert_people(a.x, a.y, a.z)
-			local agz = C.ground_z(a.x, a.y)
-			if agz ~= nil and math.abs(agz - a.z) > 2.0 then alert_people(a.x, a.y, agz) end
-		end
-		seen_n = #alert_cand
-		table.sort(alert_cand, function(a: any, b: any): boolean return a.d < b.d end)
-		-- Only the closest few at the waypoint are marked at a time: a busy
-		-- street can have 90 people in the circle, and putting all of them into
-		-- every unit's threat list at once blows the Luau tick budget. The
-		-- director raises that cap as the scene's pressure grows (a big armed
-		-- group needs more than six targets marked at once).
-		local mark_cap = Dir.mark_cap(inc.director)
-		for i = 1, math.min(#alert_cand, mark_cap) do
-			shared_hot[alert_cand[i].p] = now
-			marked += 1
-		end
-		if marked > 0 and now - inc.alert_log_at >= 10.0 then
-			inc.alert_log_at = now
-			log(string.format("police unit: assault alert at the waypoint: %d closest of %d near it treated as hostile", marked, seen_n))
-		end
-	end
-	-- Armed people around the caller: only long guns / armed groups / already
-	-- fighting ped count as suspects; a lone holstered pistol is left alone.
-	local ours: { [string]: boolean } = { [ped] = true }
-	for _, v in units do
-		for _, o in v.crew do
-			if o ~= nil then ours[o :: string] = true end
-		end
-	end
-	local armed_near: { { p: string, heat: number } } = {}
-	for _, p in people_near(px, py, pz, 45.0, ped) do
-		if alive(p) and p ~= ped and not ours[p] then
-			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-			if cop ~= true then
-				local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
-				if armed == true then
-					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					local heat = weapon_heat_of(w)
-					table.insert(armed_near, { p = p, heat = heat })
-				end
-			end
-		end
-	end
-	for _, a in armed_near do
-		local danger = a.heat >= 0.7 or shared_hot[a.p] ~= nil
-		if not danger then
-			local x, y = position(a.p)
-			if x ~= nil and y ~= nil then
-				for _, b in armed_near do
-					if b.p ~= a.p then
-						local bx, by = position(b.p)
-						if bx ~= nil and by ~= nil and dist(x, y, bx, by) <= 15.0 then danger = true; break end
-					end
-				end
-			end
-		end
-		if danger then shared_suspects[a.p] = now end
-	end
-end
-
--- Waypoint distraction: the officers were told there are armed criminals at
--- the map waypoint, so they scan a wider 45 m circle around the site and treat
--- anyone who is armed (even a holstered pistol), in a gang/security group, or
--- already fighting/shooting as a hostile target immediately - no hands-up
--- warning. Adding them to sc.threats sends the normal combat loop at them with
--- TASK_COMBAT_PED, which pulls the whole scene into a firefight and feeds heat.
-local DISTRACTION_M = 45.0
--- One radius for both ends of a waypoint threat: the sweep keeps a target up to
--- this far from the marker, and the per-poll clean-up keeps it for the same
--- distance. Two different radii made targets in between appear and disappear
--- every second ("a threat lost" then "engaging" again).
-local DISTRACTION_FAR_M = DISTRACTION_M + 55.0
-local faction_groups: { [number]: boolean }? = nil
-local function faction_group(hash: number): boolean
-	if faction_groups == nil then
-		faction_groups = {}
-		local joaat = (vise :: any).joaat
-		if type(joaat) == "function" then
-			local names = {
-				"AMBIENT_GANG_BALLAS", "AMBIENT_GANG_FAMILY", "AMBIENT_GANG_MARABUNTE", "AMBIENT_GANG_SALVA",
-				"AMBIENT_GANG_LOST", "AMBIENT_GANG_MEXICAN", "AMBIENT_GANG_WEICHENG", "AMBIENT_GANG_HILLBILLY",
-				"SECURITY_GUARD", "SECUROBOB",
-				"GANG_1", "GANG_2", "GANG_9", "GANG_10", "GANG_11", "GANG_12", "GANG_13", "GANG_14",
-				"GANG_15", "GANG_16", "GANG_17", "GANG_18", "GANG_19", "GANG_20", "GANG_21", "GANG_22",
-				"GANG_23", "GANG_24", "GANG_25", "GANG_26", "GANG_27", "GANG_28", "GANG_29", "GANG_30",
-				"GANG_31", "GANG_32", "GANG_33", "GANG_34", "GANG_35", "GANG_36", "GANG_37", "GANG_38",
-				"GANG_39", "GANG_40",
-			}
-			for _, n in names do
-				local ok, h = pcall(joaat, n)
-				if ok and type(h) == "number" then faction_groups[h] = true end
-			end
-		end
-	end
-	return faction_groups[hash] == true
-end
-
-local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: number, pz: number)
-	local now = C.time.now
-	local officers: { string } = {}
-	for _, v in C.units_in(u.incident, "police") do
-		if v.phase == "out" then
-			for _, o in v.crew do
-				if alive(o) then officers[#officers + 1] = o :: string end
-			end
-		end
-	end
-	-- Everyone in range of the waypoint or of any officer on it: officers that
-	-- walked into a building see the people inside (at their own interior spot),
-	-- and a gang a little off the marker is still caught by the crew next to it.
-	-- Assault mode (option) sweeps a wider circle around the waypoint, at the
-	-- terrain height too, and into the interior spots of the buildings there.
-	local assault = OPT.assault ~= false
-	local reach = if assault then DISTRACTION_M + 15.0 else DISTRACTION_M
-	local near_set: { [string]: boolean } = {}
-	local near_n = 0
-	local function add_near(x: number, y: number, z: number, r: number)
-		if near_n >= 24 then return end -- keep each scan to a few dozen non-police people
-		-- people_near returns an array: a one-variable loop would give the
-		-- indices (1..n), not the ped handles.
-		for _, p in people_near(x, y, z, r, ped) do
-			if near_n >= 24 then break end
-			if near_set[p] == nil then
-				-- Filter police here: the list order from the game is arbitrary
-				-- (hash order), so capping before filtering filled the 24 slots
-				-- with nothing but ambient cops at a police-heavy spot and the
-				-- scan reported 0 people with a crowd standing around.
-				local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-				if cop ~= true then
-					near_set[p] = true
-					near_n += 1
-				end
-			end
-		end
-	end
-	add_near(px, py, pz, reach)
-	local gz = C.ground_z(px, py)
-	if gz ~= nil and math.abs(gz - pz) > 2.0 then add_near(px, py, gz, reach) end
-	-- Officer circles only where the anchor circle does not already cover the
-	-- ground: with twenty officers around a waypoint this used to mean twenty
-	-- more people_near sweeps per scan, which blew the Luau tick budget once
-	-- the director started sending large responses. Extra circles are spaced at
-	-- least one officer reach apart and capped at five.
-	local officer_reach = if assault then 35.0 else 25.0
-	local centers: { { number } } = { { px, py, reach } }
-	for _, o in officers do
-		if #centers > 5 then break end
-		local ox, oy, oz = position(o)
-		if ox ~= nil and oy ~= nil then
-			local covered = dist(ox, oy, px, py) <= math.max(0.0, reach - officer_reach)
-			if not covered then
-				for _, c in centers do
-					if dist(ox, oy, c[1], c[2]) < officer_reach then covered = true; break end
-				end
-			end
-			if not covered then
-				table.insert(centers, { ox, oy, officer_reach })
-				add_near(ox, oy, oz or pz, officer_reach)
-			end
-		end
-	end
-	if assault then
-		for i, sp in nearby_interiors(px, py, pz) do
-			if i > 3 then break end
-			add_near(sp.x, sp.y, sp.z, 15.0)
-		end
-	end
-	if sc.dt_dbg == nil then
-		sc.dt_dbg = true
-		local ainfo = "no alert"
-		local alerts = if u.incident ~= nil then u.incident.alerts else nil
-		if alerts ~= nil and #alerts > 0 then
-			local a = alerts[1]
-			ainfo = string.format("alert (%.1f, %.1f, %.1f)x%d", a.x, a.y, a.z, #alerts)
-		end
-		log(string.format("police unit: scan debug: anchor (%.1f, %.1f, %.1f) r=%.0f non-cop=%d circles=%d; %s",
-			px, py, pz, reach, near_n, #centers, ainfo))
-	end
-	local seen, fresh, targets = 0, 0, 0
-	local found: { { p: string, heat: number } } = {}
-	local why_new: { string } = {}
-	for p, _v in near_set do
-		if alive(p) then
-			local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
-			if cop ~= true then
-				seen += 1
-				local is_new = sc.threats[p] == nil
-				local hit = not is_new
-				local how: string? = nil
-				if is_new then
-					if OPT.assault ~= false then
-						-- Assault mode: attack the area itself. Anyone at the
-						-- waypoint who is not police is a target, like bodyguards
-						-- told to clear the place; no need to ask the game about
-						-- each one (keeps a 90-person crowd within the tick budget).
-						hit, how = true, "in the area"
-					else
-						local armed, grp, rel_you, rel_cop = nil, nil, nil, nil
-						local _, a = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, 7)
-						armed = a
-						local _, g = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
-						grp = g
-						local _, ry = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, ped)
-						rel_you = ry
-						for _, o in officers do
-							local _, r = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->u32", p, o)
-							if type(r) == "number" and (rel_cop == nil or r > rel_cop) then rel_cop = r end
-						end
-						if armed == true then how = "armed"
-						elseif type(grp) == "number" and faction_group(grp) then how = "faction"
-						-- Hostile toward the player or toward the police (4 = dislike,
-						-- 5 = hate): gang members who happen to be unarmed are still
-						-- targets, and our officers are in the COP group so any gang
-						-- that hates the police shows up here whatever its group name.
-						elseif type(rel_you) == "number" and rel_you >= 4 then how = "hostile to you"
-						elseif type(rel_cop) == "number" and rel_cop >= 4 then how = "hostile to police"
-						end
-						if how == nil then
-							local _, sel = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-							if type(sel) == "number" and sel ~= 0 and sel ~= 0xA2719263 then how = "weapon in hand" end
-						end
-						if how == nil then
-							local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
-							local _, melee = call("PED::IS_PED_IN_MELEE_COMBAT", "h->b", p)
-							if shooting == true then how = "shooting"
-							elseif melee == true then how = "fighting"
-							end
-						end
-						if how == nil then
-							-- Weapon up and aiming = provoking, even before a shot.
-							local _, aiming = call("PED::_IS_PED_AIMING", "h->b", p)
-							if aiming == true then how = "aiming at you" end
-						end
-						if how == nil then
-							for _, o in officers do
-								local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-								if c == true then how = "in combat with police"; break end
-							end
-						end
-						if how ~= nil then hit = true end
-						if not hit and is_lead(u) then
-							-- What the game says about people at the waypoint who were
-							-- not taken as targets (first few a dispatch), so a missed
-							-- gang shows its group hash and relations in the log.
-							sc.dt_seen = sc.dt_seen or {}
-							sc.dt_n = sc.dt_n or 0
-							if sc.dt_seen[p] == nil and sc.dt_n < 8 then
-								sc.dt_seen[p] = true
-								sc.dt_n += 1
-								log(string.format("police unit: waypoint ped skipped: group 0x%X armed=%s relYou=%s relCop=%s",
-									if type(grp) == "number" then grp else 0, tostring(armed), tostring(rel_you), tostring(rel_cop)))
-							end
-						end
-					end
-				end
-				if hit then
-					-- A person found through an interior spot can sit in interior
-					-- space hundreds of metres away in world coordinates: the
-					-- debug showed an officer walking at a target 170 m off that
-					-- was "inside" a building. Nobody can drive or walk to that,
-					-- so it never enters the list.
-					local tx2, ty2 = position(p)
-					if tx2 == nil or ty2 == nil or dist(tx2, ty2, px, py) <= DISTRACTION_FAR_M then
-						targets += 1
-						sc.threats[p] = now
-						local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-						local heat = weapon_heat_of(w)
-						sc.threat_heat[p] = heat
-						found[#found + 1] = { p = p, heat = heat }
-						if is_new then
-							fresh += 1
-							if how ~= nil then table.insert(why_new, how) end
-						end
-					end
-				end
-			end
-		end
-	end
-	if is_lead(u) then
-		if fresh > 0 and now - (sc.dt_log_at or -99.0) >= 2.0 then
-			sc.dt_log_at = now
-			log(string.format("police unit: %d armed/gang target(s) at the waypoint (%s), no warning - engaging",
-				fresh, if #why_new > 0 then table.concat(why_new, ", ") else "threat"))
-		end
-		-- A summary line every 10 s (and once at the start) so a waypoint with
-		-- nobody to fight, or a missed gang, is clear from the log.
-		if sc.dt_sum_at == nil or now - sc.dt_sum_at >= 10.0 then
-			sc.dt_sum_at = now
-			log(string.format("police unit: waypoint scan: %d person(s) in range, %d target(s)", seen, targets))
-		end
-	end
-	-- Share the result with the other units of the scene so they do not each
-	-- repeat the sweep.
-	if u.incident ~= nil then
-		u.incident.dscan = found
-		u.incident.dscan_at = now
-	end
-end
-
--- Off-scene support from the fight: hurt or down officers get an ambulance;
--- officers, police cars, you or the ground nearby on fire get the fire
--- department. Each is called once, and again only after the earlier unit left.
-local function auto_support(u: Unit, sc: any, px: number, py: number, pz: number)
-	if not is_lead(u) then return end
-	local now = C.time.now
-	local down_ped, hurt_ped, down, hurt, burning = nil, nil, 0, 0, false
-	local function on_fire(e: string?): boolean
-		if not valid(e) then return false end
-		local _, on = call("FIRE::IS_ENTITY_ON_FIRE", "h->b", e :: string)
-		return on == true
-	end
-	if on_fire(me()) and u.site == nil then burning = true end
-	for _, v in C.units_in(u.incident, "police") do
-		if v.phase ~= "gone" then
-			if on_fire(v.car) then burning = true end
-			for _, o in v.crew do
-				if o ~= nil then
-					local ok = o :: string
-					if not alive(ok) then
-						down += 1
-						down_ped = down_ped or ok
-					else
-						if on_fire(ok) then burning = true end
-						local h, m = health(ok)
-						if h ~= nil and m ~= nil and m > 0 and h / m < 0.8 then
-							hurt += 1
-							hurt_ped = hurt_ped or ok
-						end
-					end
-				end
-			end
-		end
-	end
-	if not burning and fires_at(px, py, pz, 35.0) > 0 then burning = true end
-	-- Support goes to this scene's own site (nil: the player), and only when
-	-- this scene has no such unit out already - another area's crew does not
-	-- count, and is not replaced either.
-	local site = u.site
-	if OPT.auto_fire and burning and (sc.fire_at == nil or now - sc.fire_at >= 60.0)
-		and C.active_in(u.incident, "fire") == nil then
-		if M.send_key("fire", site) then
-			sc.fire_at = now
-			log("police unit: something is on fire, calling the fire department")
-		end
-	end
-	if OPT.auto_ems and (hurt > 0 or (down > 0 and sc.ems_at == nil))
-		and (sc.ems_at == nil or now - sc.ems_at >= 60.0)
-		and C.active_in(u.incident, "ems") == nil then
-		if M.send_key("ems", site, { patient = down_ped or hurt_ped }) then
-			sc.ems_at = now
-			log("police unit: an officer is hurt or down, calling an ambulance")
-		end
-	end
-end
-
--- Player self-defence stays outside the gang threat list and heat: after the
--- player hurts officers, officers within 25 m with line of sight return fire.
--- While the player is actually wanted for it (stars on), they keep at it and
--- pursue up to 70 m instead of stopping at 40 m, so a wanted player is chased.
-local function self_target(sc: any, o: string, ped: string, px: number, py: number): boolean
-	if sc.player_assault ~= true then return false end
-	-- Dispatch call: only turn on the player while he outguns (or matches) the
-	-- other people in the fight; if the other shooters carry more firepower the
-	-- crew finishes them first, then deals with the player.
-	if sc.player_ok ~= true then return false end
-	local chasing = (sc.player_wanted or 0) > 0
-	local fresh = C.time.now - (sc.player_attacked_at or -99) <= 4.0
-	if not fresh and not chasing then return false end
-	local ox, oy = position(o)
-	if ox == nil or oy == nil then return false end
-	local d = dist(ox, oy, px, py)
-	sc.self_task = sc.self_task or {}
-	local drop = if chasing then 75.0 else 40.0
-	if d > drop then
-		if sc.self_task[o] ~= nil then
-			sc.self_task[o] = nil
-			sc.tasked[o] = nil
-			call("TASK::CLEAR_PED_TASKS", "h,b->", o, false)
-		end
-		return false
-	end
-	if d > (if chasing then 70.0 else 25.0) then return false end
-	local ok, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", o, ped, true, true)
-	return ok and los == true
-end
-
--- TASK_COMBAT_PED arguments in this build (rage.tools layout): combatFlags 0,
--- threatFlags 16 (advance and shoot rather than take cover), duration -1
--- (until done, in ms — the trainer's working call), last arg 0.
-local COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION = 0, 16, -1
--- TASK_COMBAT_PED's script task id in this build (the trainer pins it to 21).
-local FIGHT_TASK = 21
-
-local function task_self_def(sc: any, o: string, ped: string)
-	sc.self_task = sc.self_task or {}
-	if C.time.now - (sc.self_task[o] or -99) < 1.5 then return end
-	if not sc.self_logged then
-		sc.self_logged = true
-		log("police unit: the player is flagged as attacking the officers, defending against the player")
-	end
-	sc.self_task[o] = C.time.now
-	call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
-end
-
-local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
-
--- The crew's loadout: the same lists core measures weapon heat from, so there
--- is one copy of the hashes.
-local PISTOLS = C.PISTOLS
-local RIFLES = C.RIFLES
-local arm_at: { [string]: number } = {}
-local given_weapon: { [string]: number } = {}
-local arm_n = 0
-local arm_logged = false
-
--- Give a weapon and remember its hash. A scripted ped spawns with whatever its
--- outfit carries, and these outfits carry nothing (the assault debug printed
--- NO GUN for every officer), so they stood in the open with their fists out.
--- VISE::_GIVE_ITEM_TO_PED runs the game's own give task; the item lands a few
--- frames later.
-local function give_gun(o: string, heavy: boolean): number?
-	if C.time.now - (arm_at[o] or -99.0) < 10.0 then return given_weapon[o] end
-	arm_at[o] = C.time.now
-	if given_weapon[o] == nil and arm_n >= 128 then
-		table.clear(arm_at)
-		table.clear(given_weapon)
-		arm_n = 0
-	end
-	for _, w in (if heavy then RIFLES else PISTOLS) do
-		local ok, res = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", o, w, 1)
-		if ok and res == 1 then
-			given_weapon[o] = w
-			arm_n += 1
-			if not arm_logged then
-				arm_logged = true
-				log(string.format("police unit: the crew carried no weapon, giving one (0x%X)", w))
-			end
-			return w
-		end
-	end
-	return nil
-end
-
--- Take out the best weapon the ped carries (waypoint crews go in hot), and give
--- one first if the outfit came empty. A weapon handed over by the give task can
--- leave GET_BEST_PED_WEAPON at 0 even though the ped owns it and would draw it
--- in combat (VISE cookbook), so the hash we gave is selected directly instead
--- of trusting that answer - that is why the crew kept reading NO GUN and never
--- fired even after the give.
-local function draw_weapon(o: string, heavy: boolean?): boolean
-	local ok, w = call("WEAPON::GET_BEST_PED_WEAPON", "h,b->u32", o, false)
-	if ok and type(w) == "number" and w ~= 0 and w ~= UNARMED_WEAPON then
-		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, w, true, 0, false, false, 0)
-		return true
-	end
-	local have = given_weapon[o]
-	if have == nil then have = give_gun(o, heavy == true) end
-	if have ~= nil then
-		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, have, true, 0, false, false, 0)
-		return true
-	end
-	return false
-end
-
--- HATE propagation for waypoint assault (verified VI natives: relationship
--- groups are the only relationship that propagates - single-ped pairs are not
--- used in this build). A script-owned group is registered and set to HATE
--- (5) against the game's COP group both ways; a provoked target is moved into
--- that group, so every member of the group and every officer (Shrike's or the
--- game's own, all in COP) is mutually hostile from then on. The group is set
--- to IGNORE (3) toward the player's group so the fight stays cop-vs-target
--- and the player is never turned on by this mechanism.
-local COP_GROUP = 0xA49E591C
-local HOSTILE_GROUP = 0x5A1E0A11
-local hostile_ready = false
-local hostile_ok = false
-local hostile_checked = false
-local function mark_hostile(p: string, ped: string, officer: string?)
-	if not hostile_ready then
-		hostile_ready = true
-		-- ADD_RELATIONSHIP_GROUP layout (1.0.2.1): +0x00 u32 groupHash32,
-		-- +0x08 u32* outHash -> BOOL. The second slot is an out pointer, so it
-		-- needs a buffer passed by address; calling it without one wrote the
-		-- out hash to address 0 and faulted the native trampoline.
-		-- (_IS_REGISTERED_RELATIONSHIP_GROUP read back false for our script
-		-- group even after the add, so trust the add's own BOOL and verify the
-		-- effect below through GET_RELATIONSHIP_BETWEEN_PEDS.)
-		local ob = buffer.create(16)
-		local oka = call("PED::ADD_RELATIONSHIP_GROUP", "u32,buf->b", HOSTILE_GROUP, ob)
-		hostile_ok = oka == true
-		if hostile_ok then
-			call("PED::SET_RELATIONSHIP_BETWEEN_GROUPS", "i32,u32,u32->", 5, HOSTILE_GROUP, COP_GROUP)
-			call("PED::SET_RELATIONSHIP_BETWEEN_GROUPS", "i32,u32,u32->", 5, COP_GROUP, HOSTILE_GROUP)
-			local okp, pgrp = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", ped)
-			if okp and type(pgrp) == "number" and pgrp ~= 0 and pgrp ~= HOSTILE_GROUP and pgrp ~= COP_GROUP then
-				call("PED::SET_RELATIONSHIP_BETWEEN_GROUPS", "i32,u32,u32->", 3, HOSTILE_GROUP, pgrp)
-				call("PED::SET_RELATIONSHIP_BETWEEN_GROUPS", "i32,u32,u32->", 3, pgrp, HOSTILE_GROUP)
-			end
-		end
-		log(string.format("police unit: hostile relationship group ready (added=%s)", tostring(hostile_ok)))
-	end
-	if not hostile_ok then return end
-	local okp, pgrp = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
-	if okp and type(pgrp) == "number" and pgrp ~= HOSTILE_GROUP and pgrp ~= COP_GROUP then
-		call("PED::SET_PED_RELATIONSHIP_GROUP_HASH", "h,u32->", p, HOSTILE_GROUP)
-		if not hostile_checked and officer ~= nil then
-			hostile_checked = true
-			local okg, g = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", p)
-			local okr, rel = call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->i32", p, officer)
-			log(string.format("police unit: hostile group check: target group 0x%X, target->officer relation %s",
-				if okg and type(g) == "number" then g else 0,
-				if okr and type(rel) == "number" then tostring(rel) else "?"))
-		end
-	end
-end
-
 local function police_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc = u.scene
 	-- Ready from the start, so they react to being shot at at once (the tank's
@@ -1786,6 +407,22 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if dist(cp[1], cp[2], x, y) <= far_m then return true end
 		end
 		return false
+	end
+	-- Mutual aid: a fight another scene is in is picked up by this crew too
+	-- when it is within reach. The scan list is per incident, so a crew called
+	-- for something else used to stand next to a firefight and see nothing;
+	-- every scan also writes its hot peds to one module-wide list.
+	for p, at in Scan.HOT do
+		if sc.threats[p] == nil and C.time.now - at <= THREAT_COOL_S then
+			local hx, hy = position(p)
+			if hx ~= nil and hy ~= nil and near_unit(hx, hy) then
+				sc.threats[p] = at
+				if is_lead(u) and C.time.now - (sc.aid_log_at or -99) >= 5.0 then
+					sc.aid_log_at = C.time.now
+					log("police unit: a fight nearby (another scene) - joining in")
+				end
+			end
+		end
 	end
 	local list: { string } = {}
 	local list_pos: { [string]: { number } } = {}
@@ -2450,18 +1087,40 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					-- navigation regardless of the fight flag; fight once inside.
 					local officer_in = inside_t and ox ~= nil and oy ~= nil
 						and inside_point(ox, oy, oz or tp[3])
-					if inside_t and not officer_in
-						and (ox == nil or oy == nil or dist(ox, oy, tp[1], tp[2]) > 4.0) then
+					-- A ped inside an interior can report its position in the
+					-- interior's own space, hundreds of metres from the building
+					-- (the log showed "target=169 m inside"): walking to those
+					-- coordinates never arrives, and the officer stays on a walk
+					-- task with no target for the rest of the call (fightTask=7,
+					-- target=none). Walk to the entrance of that interior instead -
+					-- nearby_interiors has it in world space - and let the game's
+					-- own navigation take the officer through the door.
+					local walk_x, walk_y, walk_z = nil, nil, nil
+					if inside_t then
+						local tid = interior_id_at(tp[1], tp[2], tp[3])
+						for _, sp in nearby_interiors(px, py, pz) do
+							if sp.id == tid then walk_x, walk_y, walk_z = sp.x, sp.y, sp.z break end
+						end
+						if walk_x == nil and dist(tp[1], tp[2], px, py) <= 45.0 then
+							walk_x, walk_y, walk_z = tp[1], tp[2], tp[3]
+						elseif walk_x == nil and not sc.far_logged then
+							sc.far_logged = true
+							if is_lead(u) then
+								log("police unit: a target is inside an interior that is not at the waypoint - not walking to its coordinates")
+							end
+						end
+					end
+					if walk_x ~= nil and not officer_in
+						and (ox == nil or oy == nil or dist(ox, oy, walk_x, walk_y) > 4.0) then
 						if C.time.now - (sc.tasked[o] or -99) >= 2.0 then
 							sc.tasked[o] = C.time.now
 							sc.walk_at[o] = C.time.now -- walking in, not a stalled fight (see stuck_search)
 							sc.task_target[o] = nil
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-							-- Ask for the doors at the officer's own feet: the doorway
-							-- that blocks the way in is that one, not the ones the
-							-- waypoint sweep happened to open 40 m away.
-							Doors.request(ox or tp[1], oy or tp[2], (oz or tp[3]) - 1.0, 10.0)
-							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tp[1], tp[2], tp[3], 1.8, EMPTY_HANDLE, false, 0, -1.0)
+							-- Ask for the doors at the doorway that actually blocks
+							-- the way in, not the ones the waypoint sweep opened.
+							Doors.request(walk_x, walk_y, walk_z - 1.0, 12.0)
+							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, walk_x, walk_y, walk_z, 1.8, EMPTY_HANDLE, false, 0, -1.0)
 						end
 					else
 						local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", o, FIGHT_TASK)
@@ -2654,22 +1313,58 @@ local function melee_tick(ped: string, px: number, py: number, pz: number, wante
 	return melee_fight
 end
 
+-- Mutual aid: a police crew whose own call has nothing to do is sent to a
+-- fight another scene is in. The target is the nearest ped some scan has
+-- marked hot (police_scan.HOT); the caller only moves u.site, so the normal
+-- drive, arrival and scene-start code takes the crew there - nothing here
+-- spawns a unit or issues a task of its own.
+local AID_M = 200.0      -- how far a fight still counts as next door
+local AID_MIN_M = 40.0   -- closer than this the crew is already in it
+local AID_AGAIN_S = 25.0 -- do not chase the same fight twice in a row
+
+function P.aid_target(u: any, px: number, py: number, pz: number): { number }?
+	if u.distraction == true or u.role == "air" or u.role == "tank" or u.foot == true then return nil end
+	local inc = u.incident
+	if inc ~= nil and next(inc.hot) ~= nil then return nil end -- its own call is live
+	if C.time.now - (u.aid_at or -99.0) < AID_AGAIN_S then return nil end
+	local best, best_d = nil, AID_M
+	for p, at in Scan.HOT do
+		if C.time.now - at <= THREAT_COOL_S then
+			local x, y, z = position(p)
+			if x ~= nil and y ~= nil then
+				local d = dist(x, y, px, py)
+				if d > AID_MIN_M and d < best_d then best, best_d = { x, y, z or pz }, d end
+			end
+		end
+	end
+	return best
+end
+
 -- A passer-by near an armed stranger on the street calls 911 after a moment.
 function P.bystander_tick(ped: string, px: number, py: number, pz: number)
 	-- Setting: bystander reports off means only calls you make bring units out.
 	if not OPT.bystander then return end
 	local wanted_now = wanted_state(ped)
 	local mf = melee_tick(ped, px, py, pz, wanted_now)
+	local now = C.time.now
+	-- A crew already on scene only reacts to armed targets, so it cannot see
+	-- someone beating the player up; that one report is never silenced below.
+	local melee_urgent = mf ~= nil and mf.called ~= true and mf.baseline == 0
+		and now - mf.start >= 2.5 and (wanted_now == 0 or mf.cleared_at ~= nil)
 	-- A police scene close to the player handles its own bystander reports;
 	-- a scene in another area does not silence reports where the player is.
-	for _, v in C.units_in(nil, "police") do
-		if v.phase ~= "gone" then
-			local ax, ay = px, py
-			if v.site ~= nil then ax, ay = v.site.x, v.site.y end
-			if dist(ax, ay, px, py) <= 300.0 then return end
+	-- A unit with no scene anchor is measured at its own position: falling back
+	-- to the player's position made that distance 0, which silenced every
+	-- report on the map for as long as any unit existed.
+	if not melee_urgent then
+		for _, v in C.units_in(nil, "police") do
+			if v.phase ~= "gone" then
+				local ax = if v.site ~= nil then v.site.x else v.x
+				local ay = if v.site ~= nil then v.site.y else v.y
+				if ax ~= nil and ay ~= nil and (ax ~= 0.0 or ay ~= 0.0) and dist(ax, ay, px, py) <= 300.0 then return end
+			end
 		end
 	end
-	local now = C.time.now
 	track_vehicles(px, py, pz, now)
 	-- Bystander incidents the native game usually ignores:
 	-- 1) a car burning on the street -> fire dept;
@@ -2971,6 +1666,7 @@ end
 P.police_ready = police_ready
 P.search_poll = search_poll
 P.tank_poll = tank_poll
-P.heli_task = heli_task
 P.air_poll = air_poll
+P.heli_task = Sup.heli_task
+P.air_leave = Sup.air_leave
 return P

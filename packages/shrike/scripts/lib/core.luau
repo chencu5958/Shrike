@@ -590,7 +590,24 @@ local function remember_finished(key: string, u: any)
 end
 
 
+-- A module that takes names out of another one (`local x = M.x`) checks them
+-- once at load, so a missing name stops the package with a clear message
+-- instead of killing the tick 20 s later ("attempt to index nil with
+-- 'mark_cap'", after police.luau was split into five files).
+local function need(name: string, mod: any, ...: string)
+	if type(mod) ~= "table" then
+		error(string.format("%s: dependency is a %s, not a module", name, type(mod)), 0)
+	end
+	for i = 1, select("#", ...) do
+		local key = select(i, ...)
+		if mod[key] == nil then
+			error(string.format("%s: %s is missing from the module it reads", name, key), 0)
+		end
+	end
+end
+
 C.log = log
+C.need = need
 C.VERSION = VERSION
 C.OPT = OPT
 C.save_setting = save_setting

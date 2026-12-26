@@ -23,7 +23,7 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 ## 🚧 Status
 
-> **Pre-release (2.3.0)** — the core 911 response, scenes, director and VISE 1.0.0 integrations are tested. The **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
+> **2.4.0 - Alpha** — the core 911 response, scenes, director and VISE 1.0.0 integrations are tested. The **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
 >
 > **Requires GTA VI 1.0.2.1 and VISE 1.0.0+.** VISE 0.9.x is not supported.
 
