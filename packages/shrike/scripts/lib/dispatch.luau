@@ -138,6 +138,30 @@ type Unit = {
 	blind_cap_logged: boolean?,
 }
 
+-- Everything the drive watchdog needs, in one table instead of ten fields on the
+-- unit: which task is driving (mode), where it was last seen moving, the closest
+-- it has been to the target, and the counters the give-up rules read. Same shape
+-- as the Rust DriveState in DESIGN.md.
+local function new_drive(): any
+	return {
+		mode = "nav", -- "nav": the game's navmesh drive; "road": the 120 m relay
+		fell_back = false, -- the relay was chosen because the navmesh drive failed
+		at_x = 0.0, at_y = 0.0, at = 0.0, -- last seen moving
+		best = math.huge, best_at = 0.0, -- closest approach to the target
+		stalls = 0, -- times it stopped making progress
+		repos = false, -- already moved to another street once
+		node = false, -- already took the short final leg to the road node
+		slow = 0, -- polls standing still near the scene
+		blind = 0, -- relay legs in a row with no road on them
+		blind_logged = false,
+	}
+end
+
+-- Start the drive over (a new leg, a new phase): same table, fresh numbers.
+local function drive_reset(u: Unit)
+	u.drive = new_drive()
+end
+
 
 local function lights(car: string, on: boolean, sound: boolean)
 	call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", car, on)
@@ -164,7 +188,24 @@ local function free_script_entity(h: any)
 	call("ENTITY::DELETE_ENTITY", "buf->", b)
 end
 
-local function finish(u: Unit, why: string)
+-- Hand an entity back to the game instead of deleting it. Used when a unit
+-- leaves on its own (the car was just given its drive-away task): it stays in
+-- the world, drives off, and the game cleans it up as ambient traffic. A
+-- failed spawn or a stuck unit is still deleted outright by the caller.
+local function release_script_entity(h: any)
+	if not valid(h) then return end
+	local hs = h :: string
+	call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", hs, false, true)
+	local b = buffer.create(16)
+	buffer.writestring(b, 0, hs, 16)
+	call("ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED", "buf->", b)
+end
+
+-- keep = the unit is leaving under its own power (the car already has its
+-- drive-away task): release the crew and the car instead of deleting them, or
+-- the "driving off" / "flying off" never happens and the unit vanishes in
+-- front of the player.
+local function finish(u: Unit, why: string, keep: boolean?)
 	log(string.format("%s unit: %s", u.svc.key, why))
 	u.why = why
 	if u.scene ~= nil and not u.scene.ended then scene_end(u, me()) end
@@ -176,9 +217,13 @@ local function finish(u: Unit, why: string)
 	end
 	-- Foot units have no car; free whoever is left either way.
 	for _, p in u.crew do
-		if valid(p) then free_script_entity(p) end
+		if valid(p) then
+			if keep == true then release_script_entity(p) else free_script_entity(p) end
+		end
 	end
-	if valid(u.car) then free_script_entity(u.car) end
+	if valid(u.car) then
+		if keep == true then release_script_entity(u.car) else free_script_entity(u.car) end
+	end
 	for _, m in u.requested or u.crew_models do
 		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", m)
 	end
@@ -333,7 +378,7 @@ local function send(svc: Service, target: any?, opts: any): (boolean, string?, n
 	COUNT.older += 1
 	local key = svc.key .. "#" .. COUNT.older
 	local u = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
-		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
+		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {}, drive = new_drive(),
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0,
 		requested = requested, fallbacks = fallbacks, kind = kind, patient = patient,
 		-- Tier 1's second patrol car follows a few seconds later so the two cars
@@ -477,7 +522,7 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 	if not foot then table.insert(requested, car_model) end
 	for _, m in crew do table.insert(requested, m) end
 	units["police#" .. COUNT.older] = { svc = svc, car_model = car_model, preset = preset, look = look, crew_models = crew, who = who,
-		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {},
+		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {}, drive = new_drive(),
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0, role = role, requested = requested,
 		kind = kind, site = site, distraction = distraction, foot = foot, boat = boat, doing = if foot then "on foot" else nil,
 		incident = inc, lead = false }
@@ -913,6 +958,20 @@ end
 
 local RELAY_M = 120.0 -- leg length for targets the drive task would ignore (>150 m)
 local RELAY_BLIND_MAX = 3 -- legs in a row with no road on them (water, a field, a ridge)
+-- The navmesh drive (TASK_VEHICLE_GOTO_NAVMESH, see drive_to) is new and
+-- unproven in game: after two units fail to get anywhere with it, the session
+-- goes back to the road legs for good, so a task that does not drive cannot
+-- make every unit stall.
+local goto_fail = 0
+local goto_ok: boolean? = nil
+
+local function navmesh_failed()
+	goto_fail += 1
+	if goto_fail >= 2 and goto_ok ~= false then
+		goto_ok = false
+		log("police unit: the navmesh drive did not work twice, sticking to road legs for this session")
+	end
+end
 
 local function drive_to(u: Unit, x: number, y: number, z: number)
 	local driver, car = u.crew[1], u.car
@@ -1015,12 +1074,28 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 				driver, car, gx, gy, sz, 13.0, 3.0, 0, false)
 			return
 		end
-		-- The game's drive task can ignore far targets (>150 m), so drive in
-		-- legs of about 120 m; the next leg is issued when the car gets there.
+		-- A far target is handed to the game's own vehicle task, which pathfinds
+		-- on its navmesh, instead of being relayed point to point: the script
+		-- never computes a route. VISE maps TASK_VEHICLE_GOTO_NAVMESH
+		-- ("h,h,v3,f32,u32,f32", corroborated); the build's long-range drive
+		-- task (TASK_VEHICLE_DRIVE_TO_COORD_LONGRANGE) is not in its map. The
+		-- old 120 m relay hopped in straight lines and dropped legs in fields,
+		-- on the wrong bank or on a ridge.
+		local far = if carx ~= nil and cary ~= nil then dist(carx, cary, tx, ty) else 0.0
+		if far > 130.0 and u.drive.fell_back ~= true and not tow and goto_ok ~= false then
+			u.go_x, u.go_y = tx, ty
+			u.aim_x, u.aim_y = x, y
+			u.drive.mode = "nav" -- so a stall here is counted against the navmesh drive
+			call("TASK::TASK_VEHICLE_GOTO_NAVMESH", "h,h,v3,f32,u32,f32->",
+				driver, car, tx, ty, tz, DRIVE_V, DRIVE_FLAGS, 8.0)
+			return
+		end
+		u.drive.mode = "road"
+		-- Fallback (a navmesh drive that got nowhere twice, see main.luau): the
+		-- old legs, one about every 120 m.
 		if carx ~= nil and cary ~= nil then
-			local far = dist(carx, cary, tx, ty)
 			if far <= 130.0 then
-				u.blind_n = 0
+				u.drive.blind = 0
 			else
 				local k = RELAY_M / far
 				local ix, iy = carx + (tx - carx) * k, cary + (ty - cary) * k
@@ -1031,21 +1106,21 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 				local rx, ry, rz = road(ix, iy, ground_z(ix, iy) or tz, tx, ty)
 				if rx ~= nil and ry ~= nil and rz ~= nil and dist(rx, ry, ix, iy) <= 35.0 then
 					tx, ty, tz = rx, ry, rz
-					u.blind_n = 0
+					u.drive.blind = 0
 				else
 					-- Consecutive roadless legs mean the straight line is not a
 					-- driveable route (a bay, a river, a ridge): after a few of
 					-- them stop relaying and drive at the target's own road, so
 					-- the car cannot hop between the same bank points forever.
-					u.blind_n = (u.blind_n or 0) + 1
-					if u.blind_n <= RELAY_BLIND_MAX then
+					u.drive.blind += 1
+					if u.drive.blind <= RELAY_BLIND_MAX then
 						local iz = ground_z(ix, iy)
 						if iz == nil then
 							iz = if type(carz) == "number" then carz + (tz - carz) * k else tz
 						end
 						tx, ty, tz = ix, iy, iz
-					elseif not u.blind_cap_logged then
-						u.blind_cap_logged = true
+					elseif not u.drive.blind_logged then
+						u.drive.blind_logged = true
 						log(string.format("%s unit: no road along the relay route, aiming straight for the target %.0f m away",
 							u.svc.key, far))
 					end
@@ -1110,8 +1185,22 @@ local function bail_out(u: Unit, ped: string, px: number, py: number, pz: number
 			call("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", p, 0, 0)
 		end
 	end
-	log(string.format("%s unit (%s): %s %.0f m from %s: getting out on foot", svc.key, u.who or "", why, flat,
-		(if u.distraction then "the waypoint" else "you")))
+	-- How many of our own cars are stacked right behind this one: a unit that
+	-- stopped in a queue of police cars 50 m out is a different problem from a
+	-- unit that hit a fence, and the log has to say which.
+	local jam = 0
+	local bx, by = position(car :: string)
+	if bx ~= nil and by ~= nil then
+		for _, v in units do
+			if v ~= u and v.phase ~= "gone" and v.car ~= nil and valid(v.car) then
+				local vx, vy = position(v.car)
+				if vx ~= nil and vy ~= nil and dist(bx, by, vx, vy) <= 20.0 then jam += 1 end
+			end
+		end
+	end
+	log(string.format("%s unit (%s): %s %.0f m from %s: getting out on foot%s", svc.key, u.who or "", why, flat,
+		(if u.distraction then "the waypoint" else "you"),
+		if jam > 0 then string.format(" (%d unit car(s) within 20 m: queued)", jam) else ""))
 	u.walked = true -- the "left" check follows the crew, not the abandoned car
 	u.phase, u.polls, u.since = "out", 0, C.time.now
 	if u.scene == nil then scene_start(u, ped, px, py, pz) end
@@ -1398,6 +1487,7 @@ M.scene_start = scene_start
 M.scene_end = scene_end
 M.drive_to = drive_to
 M.bail_out = bail_out
+M.navmesh_failed = navmesh_failed
 M.reposition = reposition
 M.SWAT_MODELS = SWAT_MODELS
 M.TACTICAL_SET = TACTICAL_SET

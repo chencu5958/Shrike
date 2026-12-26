@@ -550,6 +550,14 @@ local function unit_poll(u: Unit, ped: string)
 				local gz = C.ground_z(ax, ay)
 				on_z = gz ~= nil and math.abs(cz - gz) <= 7.0
 			end
+			-- An overpass deck is 6-8 m up, so the 7 m above accepts a car
+			-- standing on the bridge over the scene and lets the crew out up
+			-- there. A car 4-12 m above an anchor that itself sits at street
+			-- level is on the deck, not on scene.
+			if on_z and cz > az + 4.0 and cz <= az + 12.0 then
+				local gz2 = C.ground_z(ax, ay)
+				if gz2 ~= nil and math.abs(az - gz2) <= 3.0 then on_z = false end
+			end
 			same_level = on_z
 		end
 		local _, speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car :: string)
@@ -628,7 +636,12 @@ local function unit_poll(u: Unit, ped: string)
 			-- 60 m of the waypoint means the car is as close as it will get;
 			-- stop it there and go in on foot. This also covers a car wedged
 			-- against a wall with its wheels spinning (speed never reads 0).
-			if u.distraction == true and OPT.assault ~= false and flat <= 60.0
+			-- Only while it is actually crawling or stopped: a car still rolling
+			-- toward the marker gains nothing on a detour (the route bends round
+			-- a block, a one-way street), and the old rule dropped the crew on
+			-- whatever corner it happened to pass - "blocked 60 m" in the log.
+			local crawling = type(speed) ~= "number" or speed <= 3.0
+			if u.distraction == true and OPT.assault ~= false and flat <= 60.0 and crawling
 				and u.role ~= "tank" and u.role ~= "air" then
 				if u.wp_flat_min == nil or flat < u.wp_flat_min - 2.0 then
 					u.wp_flat_min, u.wp_flat_at = flat, C.time.now
@@ -636,6 +649,8 @@ local function unit_poll(u: Unit, ped: string)
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
+			else
+				u.wp_flat_min, u.wp_flat_at = nil, nil
 			end
 			-- Waypoint assault: a car that cannot get in (a closed gate, a yard,
 			-- a doorway) does not sit there pushing at it. Once the drive has
@@ -714,6 +729,18 @@ local function unit_poll(u: Unit, ped: string)
 					u.stuck_n = (u.stuck_n or 0) + 1
 					local quick = u.role == "backup" or u.role == "swat" or u.role == "noose"
 					local assault_wp = u.distraction == true and OPT.assault ~= false
+					-- The car stalled on the navmesh drive (drive_to): send it on
+					-- with the road legs once before giving up on it - one task
+					-- type, then the other.
+					if u.stuck_n == 1 and u.relay ~= true then
+						u.relay = true
+						if u.nav_drive == true then M.navmesh_failed() end
+						log(string.format("%s unit (%s): the navmesh drive is not getting there, back to road legs",
+							svc.key, u.who or ""))
+						M.drive_to(u, ax, ay, az)
+						u.prog_x, u.prog_y, u.prog_at = cx, cy, C.time.now
+						return
+					end
 					local bail_n = if quick or assault_wp then 1 else 3
 					-- A waypoint's road may be a long walk away; a normal call
 					-- keeps the 7f8ec85 walk limit (160 m).
@@ -869,7 +896,10 @@ local function unit_poll(u: Unit, ped: string)
 			end
 			u.doing = if done and not sc.acted then "all quiet" else "all clear"
 			if u.role == "air" then
-				M.finish(u, "flying off")
+				-- Give it somewhere to go first, then hand it to the game: a
+				-- deleted helicopter disappears in mid-air over the player.
+				P.air_leave(u)
+				M.finish(u, "flying off", true)
 				return
 			end
 			M.scene_end(u, ped)
@@ -895,7 +925,9 @@ local function unit_poll(u: Unit, ped: string)
 			end
 			M.lights(car :: string, false, false)
 			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", driver, car, 14.0, WANDER_FLAGS, false)
-			M.finish(u, "driving off")
+			-- Released, not deleted: the wander task was just given and the car
+			-- drives off as ambient traffic instead of vanishing on the spot.
+			M.finish(u, "driving off", true)
 		end
 	elseif u.phase == "redeploy" then
 		-- Back in the car after its own scene cleared: drive to the other scene
@@ -1568,6 +1600,15 @@ if type(vise.exports) == "table" and type(vise.exports.provide) == "function" th
 			if ped ~= nil then x, y, z = position(ped) end
 			if x == nil or y == nil or z == nil then return nil end
 			return D.place_kind(x, y, z)
+		elseif cmd == "route" then
+			-- Reads the player's own GPS route (slot 0, read-only): the length
+			-- dispatch compares with the straight line. Writing a route into a
+			-- slot of our own is not possible in this build - the game asserts
+			-- inside PATH::_START_SCRIPTED_GPS_ROUTE and the process dies.
+			local len = C.gps_route_length()
+			log(string.format("route probe: the player's own route reads %s",
+				if len ~= nil then string.format("%.0f m", len) else "no route"))
+			return len
 		end
 		return nil
 	end)

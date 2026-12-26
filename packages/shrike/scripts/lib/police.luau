@@ -772,6 +772,13 @@ local function tank_poll(u: Unit, ped: string, px: number, py: number, pz: numbe
 	local best = u.hot_best
 	if best ~= nil and not alive(best) then best = nil end
 	if best ~= nil then
+		-- No line of sight, no shot: a tank kept firing through the wall of
+		-- the building the target had just run into.
+		local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, best, true, true)
+		if los ~= true then
+			u.doing = "no shot: no line of sight"
+			return true
+		end
 		if not sc.tank_fired then
 			sc.tank_fired = true
 			log("tank unit: firing on a threat")
@@ -802,13 +809,37 @@ local function heli_task(u: Unit, px: number, py: number, pz: number, speed: num
 	end
 end
 
+-- Send the helicopter away before the unit is released. A released helicopter
+-- keeps its task, and a follow task would keep it over the player forever, so
+-- it gets a far point to fly to first; the game owns it from there and culls
+-- it once it is out of range.
+function P.air_leave(u: Unit)
+	local pilot, car = u.crew[1], u.car
+	if not (valid(pilot) and valid(car)) then return end
+	local x, y, z = position(car :: string)
+	if x == nil or y == nil then return end
+	local a = math.random() * math.pi * 2
+	call("TASK::TASK_HELI_MISSION", "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
+		pilot, car, EMPTY_HANDLE, EMPTY_HANDLE, x + math.cos(a) * 700.0, y + math.sin(a) * 700.0,
+		(z or 60.0) + 120.0, 4, 45.0, 60.0, 200.0, 0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
 -- The helicopter: it hovers over you and its gunners fire at the attackers.
 local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number): boolean
 	local sc, car = u.scene, u.car
 	if not valid(car) or not alive(u.crew[1]) then return false end
 	if u.polls % 8 == 0 then
 		call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
-		heli_task(u, px, py, pz + 28.0, 20.0)
+		-- A player under a bridge, in a tunnel or indoors stands lower than the
+		-- structure over them: following that height down pushes the
+		-- helicopter into the deck. Hold the last commanded height instead and
+		-- stay at least 45 m up while they are inside.
+		local want = pz + 28.0
+		if inside_point(px, py, pz) then
+			want = math.max(u.air_z or want, pz + 45.0)
+		end
+		u.air_z = want
+		heli_task(u, px, py, want, 20.0)
 	end
 	-- Same 95 m sweep as the tank: cached for half a second per helicopter.
 	local now = C.time.now
@@ -827,6 +858,13 @@ local function air_poll(u: Unit, ped: string, px: number, py: number, pz: number
 	local best = u.hot_best
 	if best ~= nil and not alive(best) then best = nil end
 	if best ~= nil then
+		-- No line of sight, no shot: the gunners kept firing at a target that
+		-- had already run inside, straight through the roof.
+		local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", car :: string, best, true, true)
+		if los ~= true then
+			u.doing = "no shot from the air: no line of sight"
+			return true
+		end
 		sc.acted, sc.quiet_since = true, C.time.now
 		u.doing = "firing from the air"
 		if u.polls % 4 == 0 then
@@ -1042,6 +1080,11 @@ end
 -- warning. Adding them to sc.threats sends the normal combat loop at them with
 -- TASK_COMBAT_PED, which pulls the whole scene into a firefight and feeds heat.
 local DISTRACTION_M = 45.0
+-- One radius for both ends of a waypoint threat: the sweep keeps a target up to
+-- this far from the marker, and the per-poll clean-up keeps it for the same
+-- distance. Two different radii made targets in between appear and disappear
+-- every second ("a threat lost" then "engaging" again).
+local DISTRACTION_FAR_M = DISTRACTION_M + 55.0
 local faction_groups: { [number]: boolean }? = nil
 local function faction_group(hash: number): boolean
 	if faction_groups == nil then
@@ -1226,15 +1269,23 @@ local function distraction_scan(u: Unit, sc: any, ped: string, px: number, py: n
 					end
 				end
 				if hit then
-					targets += 1
-					sc.threats[p] = now
-					local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
-					local heat = weapon_heat_of(w)
-					sc.threat_heat[p] = heat
-					found[#found + 1] = { p = p, heat = heat }
-					if is_new then
-						fresh += 1
-						if how ~= nil then table.insert(why_new, how) end
+					-- A person found through an interior spot can sit in interior
+					-- space hundreds of metres away in world coordinates: the
+					-- debug showed an officer walking at a target 170 m off that
+					-- was "inside" a building. Nobody can drive or walk to that,
+					-- so it never enters the list.
+					local tx2, ty2 = position(p)
+					if tx2 == nil or ty2 == nil or dist(tx2, ty2, px, py) <= DISTRACTION_FAR_M then
+						targets += 1
+						sc.threats[p] = now
+						local _, w = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", p)
+						local heat = weapon_heat_of(w)
+						sc.threat_heat[p] = heat
+						found[#found + 1] = { p = p, heat = heat }
+						if is_new then
+							fresh += 1
+							if how ~= nil then table.insert(why_new, how) end
+						end
 					end
 				end
 			end
@@ -1369,11 +1420,59 @@ end
 
 local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
 
--- Take out the best weapon the ped carries (waypoint crews go in hot).
-local function draw_weapon(o: string): boolean
+-- The crew's loadout: the same lists core measures weapon heat from, so there
+-- is one copy of the hashes.
+local PISTOLS = C.PISTOLS
+local RIFLES = C.RIFLES
+local arm_at: { [string]: number } = {}
+local given_weapon: { [string]: number } = {}
+local arm_n = 0
+local arm_logged = false
+
+-- Give a weapon and remember its hash. A scripted ped spawns with whatever its
+-- outfit carries, and these outfits carry nothing (the assault debug printed
+-- NO GUN for every officer), so they stood in the open with their fists out.
+-- VISE::_GIVE_ITEM_TO_PED runs the game's own give task; the item lands a few
+-- frames later.
+local function give_gun(o: string, heavy: boolean): number?
+	if C.time.now - (arm_at[o] or -99.0) < 10.0 then return given_weapon[o] end
+	arm_at[o] = C.time.now
+	if given_weapon[o] == nil and arm_n >= 128 then
+		table.clear(arm_at)
+		table.clear(given_weapon)
+		arm_n = 0
+	end
+	for _, w in (if heavy then RIFLES else PISTOLS) do
+		local ok, res = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", o, w, 1)
+		if ok and res == 1 then
+			given_weapon[o] = w
+			arm_n += 1
+			if not arm_logged then
+				arm_logged = true
+				log(string.format("police unit: the crew carried no weapon, giving one (0x%X)", w))
+			end
+			return w
+		end
+	end
+	return nil
+end
+
+-- Take out the best weapon the ped carries (waypoint crews go in hot), and give
+-- one first if the outfit came empty. A weapon handed over by the give task can
+-- leave GET_BEST_PED_WEAPON at 0 even though the ped owns it and would draw it
+-- in combat (VISE cookbook), so the hash we gave is selected directly instead
+-- of trusting that answer - that is why the crew kept reading NO GUN and never
+-- fired even after the give.
+local function draw_weapon(o: string, heavy: boolean?): boolean
 	local ok, w = call("WEAPON::GET_BEST_PED_WEAPON", "h,b->u32", o, false)
 	if ok and type(w) == "number" and w ~= 0 and w ~= UNARMED_WEAPON then
 		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, w, true, 0, false, false, 0)
+		return true
+	end
+	local have = given_weapon[o]
+	if have == nil then have = give_gun(o, heavy == true) end
+	if have ~= nil then
+		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, have, true, 0, false, false, 0)
 		return true
 	end
 	return false
@@ -1556,7 +1655,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if alive(o) then
 				local key = o :: string
 				if first or u.polls % 8 == 0 then
-					draw_weapon(key)
+					draw_weapon(key, u.role == "swat" or u.role == "noose")
 				end
 			end
 		end
@@ -1628,7 +1727,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	end
 	-- Assault diagnostics: every 10 s say how many targets the unit holds and
 	-- what its officers' fight task state is (running / none) and if they fire.
-	if u.distraction == true and OPT.assault ~= false and is_lead(u) and #sc.threats > 0
+	-- `sc.threats` is keyed by ped handle, so `#sc.threats` is always 0 and this
+	-- diagnostic never printed: count the entries instead.
+	local held = 0
+	for _ in sc.threats do held += 1 end
+	if u.distraction == true and OPT.assault ~= false and is_lead(u) and held > 0
 		and (sc.assault_dbg_at == nil or C.time.now - sc.assault_dbg_at >= 10.0) then
 		sc.assault_dbg_at = C.time.now
 		local parts: { string } = {}
@@ -1636,10 +1739,30 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if alive(o) then
 				local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", o, FIGHT_TASK)
 				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
-				table.insert(parts, string.format("fightTask=%s shooting=%s", tostring(if ok_ts then ts else "?"), tostring(shooting)))
+				-- What it is aimed at and how far: a target 40 m away inside a
+				-- building explains a fight task that never fires.
+				local tgt = sc.task_target[o]
+				local td = "none"
+				if tgt ~= nil and alive(tgt) then
+					local ox2, oy2 = position(o)
+					local tx2, ty2, tz2 = position(tgt)
+					if ox2 ~= nil and oy2 ~= nil and tx2 ~= nil and ty2 ~= nil then
+						td = string.format("%.0f m%s", dist(ox2, oy2, tx2, ty2),
+							if tz2 ~= nil and inside_point(tx2, ty2, tz2) then " inside" else "")
+					end
+				end
+				-- Gun in hand or not: a crew that spawned unarmed fights with
+				-- fists against armed gang members and the scene never clears.
+				local _, gw = call("WEAPON::GET_BEST_PED_WEAPON", "h,b->u32", o, false)
+				-- A given weapon can read 0 here even when owned (see draw_weapon).
+				local armed = given_weapon[o] ~= nil
+					or (type(gw) == "number" and gw ~= 0 and gw ~= UNARMED_WEAPON)
+				local gun = if armed then "gun" else "NO GUN"
+				table.insert(parts, string.format("fightTask=%s shooting=%s %s target=%s",
+					tostring(if ok_ts then ts else "?"), tostring(shooting), gun, td))
 			end
 		end
-		log(string.format("police unit: assault debug: %d threat(s), %s", #sc.threats, table.concat(parts, "; ")))
+		log(string.format("police unit: assault debug: %d threat(s), %s", held, table.concat(parts, "; ")))
 	end
 	-- A threat is kept while alive and near the scene's anchor or any officer
 	-- of the same scene. Officer positions are read once per poll, not once per
@@ -1656,7 +1779,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 	end
-	local far_m = if u.distraction == true then 75.0 else THREAT_FAR_M
+	local far_m = if u.distraction == true then DISTRACTION_FAR_M else THREAT_FAR_M
 	local function near_unit(x: number, y: number): boolean
 		if dist(x, y, px, py) <= far_m then return true end
 		for _, cp in cop_pos do
@@ -1677,12 +1800,29 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				sc.drawn[p] = nil
 				if valid(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
 			end
-			if not gone and x ~= nil and y ~= nil then
+			-- An assault waypoint re-acquires everyone in the area on the next
+			-- sweep, so a threat that merely cooled off needs no "last seen"
+			-- anchor: pushing one filled the search queue with dead ends and the
+			-- officers went looking instead of fighting the crowd in front of them.
+			if not gone and x ~= nil and y ~= nil and not (u.distraction == true and OPT.assault ~= false) then
 				table.insert(sc.anchors, { x, y, z or pz })
 				if #sc.anchors > 8 then table.remove(sc.anchors, 1) end
 				push_lead(u, x, y, z or pz, "suspect last seen", p)
 			end
-			if is_lead(u) then log(if gone then "police unit: a threat dealt with" else "police unit: a threat lost") end
+			if is_lead(u) then
+				if gone then
+					log("police unit: a threat dealt with")
+				else
+					-- Why it went: without this the log only said "lost" and the
+					-- difference between "ran 80 m off" and "stopped fighting"
+					-- was invisible.
+					log(string.format("police unit: a threat lost (%s, %.0f m from the scene)",
+						if x == nil or y == nil then "no position"
+						elseif not near_unit(x, y) then "out of reach"
+						else string.format("not fighting for %.0f s", THREAT_COOL_S),
+						if x ~= nil and y ~= nil then dist(x, y, px, py) else -1.0))
+				end
+			end
 		else
 			table.insert(list, p)
 			list_pos[p] = { x :: number, y :: number, z = (z or pz) :: number }
@@ -1721,7 +1861,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if is_lead(u) and u.distraction ~= true then log("police unit: weapons out, engaging") end
 		end
 		for _, o in u.crew do
-			if alive(o) and (first or u.polls % 8 == 0) then draw_weapon(o :: string) end
+			if alive(o) and (first or u.polls % 8 == 0) then
+				draw_weapon(o :: string, u.role == "swat" or u.role == "noose")
+			end
 		end
 	end
 	if sc.player_assault == true and #list == 0 then
@@ -1868,6 +2010,18 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							end
 						end
 						local every = if C.time.now - w < 8.0 then 3.0 else 5.0
+						-- A suspect still standing there 8 s after the warning is not
+						-- going to comply: put him in the threat list so the normal
+						-- combat loop takes over, instead of warning him for the
+						-- rest of the scene. That warning loop was the half minute
+						-- before the officers did anything on a call to the player.
+						if C.time.now - w >= 8.0 and sc.threats[best] == nil then
+							sc.threats[best] = C.time.now
+							if is_lead(u) and (sc.escalate_at == nil or C.time.now - sc.escalate_at >= 3.0) then
+								sc.escalate_at = C.time.now
+								log("police unit: an armed suspect did not put the weapon down - engaging")
+							end
+						end
 						if sc.suspect_task[o] == nil or C.time.now - sc.suspect_task[o] >= every then
 							sc.suspect_task[o] = C.time.now
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o :: string, true)
@@ -2163,6 +2317,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- in the #list == 0 branch above once the shooting is over.
 	sc.searcher = sc.searcher or {}
 	sc.task_target = sc.task_target or {}
+	sc.walk_at = sc.walk_at or {}
 	-- Assault: the targets are ordinary peds who have no reason to treat the
 	-- officers as enemies - they stand there or keep strolling while the cops
 	-- point guns and shout, and the fight task never turns into a shooting.
@@ -2216,7 +2371,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				local running = ok_ts and type(ts) == "number" and ts <= 2
 				local quiet_for = C.time.now - (sc.shot_at[ok] or -99)
 				local since_task = C.time.now - (sc.tasked[ok] or -99)
-				if (not running and since_task >= 5.0) or quiet_for >= STALL_S then
+				-- An officer walking in to a target inside a building is busy on
+				-- purpose (the combat task cannot open doors): it has no fight
+				-- task and fires nothing, which is exactly what the stall rule
+				-- looks for. Counting that as a stall sent it off searching, the
+				-- search cleared its walk task and it never reached the target.
+				local walking_in = C.time.now - (sc.walk_at[ok] or -99) < 6.0
+				if not walking_in and ((not running and since_task >= 5.0) or quiet_for >= STALL_S) then
 					sc.assault_stall = sc.assault_stall or {}
 					sc.assault_stall[ok] = sc.assault_stall[ok] or C.time.now
 					if C.time.now - sc.assault_stall[ok] >= 4.0 then stuck_search = true end
@@ -2293,8 +2454,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						and (ox == nil or oy == nil or dist(ox, oy, tp[1], tp[2]) > 4.0) then
 						if C.time.now - (sc.tasked[o] or -99) >= 2.0 then
 							sc.tasked[o] = C.time.now
+							sc.walk_at[o] = C.time.now -- walking in, not a stalled fight (see stuck_search)
 							sc.task_target[o] = nil
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
+							-- Ask for the doors at the officer's own feet: the doorway
+							-- that blocks the way in is that one, not the ones the
+							-- waypoint sweep happened to open 40 m away.
+							Doors.request(ox or tp[1], oy or tp[2], (oz or tp[3]) - 1.0, 10.0)
 							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tp[1], tp[2], tp[3], 1.8, EMPTY_HANDLE, false, 0, -1.0)
 						end
 					else

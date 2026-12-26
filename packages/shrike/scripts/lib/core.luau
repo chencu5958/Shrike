@@ -370,13 +370,17 @@ local WEAPON_HEAT: { [number]: number } = {}
 local function weapon_heat(list: { number }, n: number)
 	for _, h in list do WEAPON_HEAT[h] = n end
 end
-weapon_heat({ 0x63701876, 0x29EB8AE0, 0xB46F4EFE, 0x362C337E, 0x5875B5DC, 0x58A6DAA2, 0x9FCAD864, 0xA0F6D6A7, 0x7F0243FE,
-	0x63900E61, 0xB0942FB7, 0x796A1F2A, 0xA96D4140, 0x40C2BFB8 }, 0.2) -- pistols, revolvers
+-- Named lists: the crew's own loadout is drawn from them (see C.PISTOLS and
+-- C.RIFLES), so the hashes live in one place instead of a second copy.
+local PISTOLS = { 0x63701876, 0x29EB8AE0, 0xB46F4EFE, 0x362C337E, 0x5875B5DC, 0x58A6DAA2, 0x9FCAD864, 0xA0F6D6A7, 0x7F0243FE,
+	0x63900E61, 0xB0942FB7, 0x796A1F2A, 0xA96D4140, 0x40C2BFB8 } -- pistols, revolvers
+local RIFLES = { 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB371B958, 0xE685E32F, 0xACBF3E81, 0xCF339C0D,
+	0x77080F3E, 0x5694B416, 0xA13BCF8E } -- rifles
+weapon_heat(PISTOLS, 0.2)
 weapon_heat({ 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x9B877501, 0xEDDA1BF8, 0x241C85A2, 0x817F229B }, 0.7) -- SMGs
 weapon_heat({ 0x73C0E6BD, 0xF238661C, 0x2E40179C, 0xA4C51AAE, 0x218CBD7D, 0x8A47693C, 0x62315124, 0x6EE185AC, 0xDD26FA33,
 	0x3A7F4DE1, 0xF6A49C8C, 0xE33BF980 }, 0.8) -- shotguns
-weapon_heat({ 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB371B958, 0xE685E32F, 0xACBF3E81, 0xCF339C0D,
-	0x77080F3E, 0x5694B416, 0xA13BCF8E }, 1.4) -- rifles
+weapon_heat(RIFLES, 1.4)
 weapon_heat({ 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }, 1.2) -- snipers
 weapon_heat({ 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }, 2.4) -- heavy, LMGs, launchers
 weapon_heat({ 0x82ACE2D4, 0xC24E18BF, 0x517AB3F0, 0x25EAE03C }, 2.6) -- explosives
@@ -622,6 +626,8 @@ C.fires_at = fires_at
 C.weapon_heat = weapon_heat
 C.weapon_heat_of = weapon_heat_of
 C.WEAPON_HEAT = WEAPON_HEAT
+C.PISTOLS = PISTOLS
+C.RIFLES = RIFLES
 C.units = units
 C.incidents = incidents
 C.new_incident = new_incident

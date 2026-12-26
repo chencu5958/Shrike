@@ -45,6 +45,7 @@ local ids: { [number]: any } = {}
 local doors: { [any]: any } = {} -- id -> Door, or false when not streamed in yet
 local door_list: { Door } = {}
 local opened_ids: { [any]: boolean } = {}
+local force_logged = false
 local queue: { { x: number, y: number, z: number, r: number } } = {}
 local job_at: { [string]: number } = {}
 local active: any = nil
@@ -150,16 +151,27 @@ local function run_job(a: any)
 			local is_locked = bit32.band(d.flags, DOOR_LOCKED) ~= 0
 			if is_closed or is_locked then
 				closed += 1
-				-- Doors that cannot be unlocked (broken or hard locked) refuse.
 				local broken = bit32.band(d.flags, DOOR_BROKEN_MASK) == DOOR_BROKEN_VALUE
 				local hard = bit32.band(d.flags, DOOR_HARD_LOCKED) == DOOR_HARD_LOCKED
-				if not d.opened and not broken and not hard then
+				-- Try every closed door, including the ones the table calls broken
+				-- or hard locked: the player can force several of those open by
+				-- hand, and a crew that cannot get through a doorway cannot search
+				-- the building at all. If the game refuses the call, nothing
+				-- happens; the first attempt on each kind is logged, so a real run
+				-- shows which flag bits actually refuse.
+				if not d.opened then
 					call("OBJECT::_REQUEST_SET_DOOR_FLAGS", "u64,b,i32,i32,i32->", d.id, true, 1, 0, 0)
 					call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", d.id, 1.0, false, 2)
 					d.opened = true
 					opened_ids[d.id] = true
 					opened_n += 1
-					if opened_n == 1 or opened_n % 5 == 0 then
+					if broken or hard then
+						if not force_logged then
+							force_logged = true
+							log(string.format("doors: forcing a door the table calls %s (flags 0x%X)",
+								if broken then "broken" else "hard locked", d.flags))
+						end
+					elseif opened_n == 1 or opened_n % 5 == 0 then
 						log(string.format("doors: unlocking and opening a closed door near (%.0f, %.0f)", a.x, a.y))
 					end
 				end
