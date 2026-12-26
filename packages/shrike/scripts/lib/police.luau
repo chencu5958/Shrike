@@ -2081,6 +2081,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				med_down = med_down, med_hurt = med_hurt,
 				heat = heat, cops = alive_cops, patrol_cars = patrol_cars, heavy_cars = heavy_cars,
 				dead_heavies = dead_heavies, ground = ground, air_cars = air, fleeing = fleeing, tank_ok = OPT.tank == true,
+				john_wick = OPT.john_wick == true,
 			})
 			if plan.event ~= nil then log("police unit: " .. plan.event) end
 			if plan.heavy then

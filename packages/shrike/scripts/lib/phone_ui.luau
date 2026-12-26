@@ -139,6 +139,7 @@ local SETTINGS_ABOUT = SETTINGS_RESET + 1
 local BETA_ROWS = {
 	{ key = "coast_guard", label = "Coast Guard", detail = "Boats for water calls and water waypoints" },
 	{ key = "tank", label = "Tank", detail = "Allow tank as last resort" },
+	{ key = "john_wick", label = "John Wick mode", detail = "Infantry & SWAT waves only (no air, no tank)" },
 }
 -- Long "doing" strings shortened for the unit list (each letter is one sprite,
 -- and the kit drops anything past 360 a frame).

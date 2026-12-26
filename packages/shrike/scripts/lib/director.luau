@@ -57,6 +57,13 @@ local CONFIG = {
 	-- Wave pacing.
 	wave_gap_s = 10.0, -- between heavy waves while the fight is still on
 	backup_every_s = 20.0, -- between patrol replacements
+	-- John Wick mode (BETA, default off): infantry-only CQB. No air, no tank;
+	-- SWAT/NOOSE waves come faster and heavier (heavy target +2 up to
+	-- john_wick_heavy_max, wave gap 6 s, ground budget 14).
+	john_wick_wave_gap_s = 6.0,
+	john_wick_heavy_bonus = 2,
+	john_wick_heavy_max = 8,
+	john_wick_max_ground = 14,
 	-- Wipe: when the officers on scene drop to wipe_cops (from at least
 	-- wipe_from), the director holds everything for regroup_s so the next
 	-- wave arrives together instead of trickling in two at a time.
@@ -105,6 +112,7 @@ type Snapshot = {
 	air_cars: number?,
 	fleeing: number?,
 	tank_ok: boolean?,
+	john_wick: boolean?,
 }
 
 local function new_state()
@@ -155,6 +163,9 @@ end
 function Director.step(state, s: Snapshot): Plan
 	local cfg = CONFIG
 	local now = s.now
+	local jw = s.john_wick == true
+	local max_ground = if jw then cfg.john_wick_max_ground else cfg.max_ground
+	local wave_gap = if jw then cfg.john_wick_wave_gap_s else cfg.wave_gap_s
 	local shooters = s.shooters or 0
 	local arms = s.arms or 0.0
 	local heat = s.heat or 0.0
@@ -208,7 +219,7 @@ function Director.step(state, s: Snapshot): Plan
 	if shooters == 0 then
 		local fleeing = s.fleeing or 0
 		if fleeing > 0 then
-			if (s.air_cars or 0) == 0 and state.air_sent < cfg.air_max and now - state.last_air_at >= cfg.air_gap_s then
+			if not jw and (s.air_cars or 0) == 0 and state.air_sent < cfg.air_max and now - state.last_air_at >= cfg.air_gap_s then
 				plan.air = true
 				state.air_sent += 1
 				state.last_air_at = now
@@ -231,17 +242,21 @@ function Director.step(state, s: Snapshot): Plan
 		heavy_target = math.clamp(math.ceil(shooters / cfg.heavy_per_shooters), 1, cfg.heavy_max)
 	end
 	if state.pressure >= cfg.pressure_noose and heavy_target < 2 and shooters > 0 then heavy_target = 2 end
+	-- John Wick mode: any fight gets SWAT/NOOSE pouring in (+2 vans, faster waves).
+	if jw and shooters > 0 then
+		heavy_target = math.clamp(heavy_target + cfg.john_wick_heavy_bonus, 1, cfg.john_wick_heavy_max)
+	end
 	local patrol_target = math.clamp(math.ceil(shooters / cfg.shooters_per_patrol) + 1, cfg.patrol_base, cfg.patrol_max)
 	-- Heavy vans get their ground slots first; patrols fill what is left.
-	local patrol_desired = math.clamp(math.min(patrol_target, cfg.max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
+	local patrol_desired = math.clamp(math.min(patrol_target, max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
 	plan.heavy_target = heavy_target
 	plan.heavy_alive = active_heavy
 
 	-- Heavy wave: one van at a time, wave_gap_s apart, while fewer vans than
 	-- the target are on scene; a dead van frees its slot at once
 	-- (dead_heavies is already out of ground).
-	if active_heavy < heavy_target and state.waves < cfg.heavy_total_max and ground < cfg.max_ground
-		and now - state.last_heavy_at >= cfg.wave_gap_s then
+	if active_heavy < heavy_target and state.waves < cfg.heavy_total_max and ground < max_ground
+		and now - state.last_heavy_at >= wave_gap then
 		plan.heavy = true
 		state.waves += 1
 		state.last_heavy_at = now
@@ -254,7 +269,7 @@ function Director.step(state, s: Snapshot): Plan
 	end
 
 	-- Patrol replacements: keep patrol_desired cars on scene, backup_every_s apart.
-	if patrol_cars < patrol_desired and ground < cfg.max_ground and now - state.last_patrol_at >= cfg.backup_every_s then
+	if patrol_cars < patrol_desired and ground < max_ground and now - state.last_patrol_at >= cfg.backup_every_s then
 		plan.patrol = true
 		state.last_patrol_at = now
 	end
@@ -262,7 +277,7 @@ function Director.step(state, s: Snapshot): Plan
 	-- Air support: scales with the group (one helicopter per 10 shooters, at
 	-- most air_max), only once a heavy wave has gone in and the pressure holds.
 	local air_target = math.clamp(math.ceil(shooters / cfg.shooters_per_air), 0, cfg.air_max)
-	if state.pressure >= cfg.air_pressure and state.waves >= 1 and state.air_sent < air_target
+	if not jw and state.pressure >= cfg.air_pressure and state.waves >= 1 and state.air_sent < air_target
 		and now - state.last_air_at >= cfg.air_gap_s then
 		plan.air = true
 		state.air_sent += 1
@@ -270,7 +285,8 @@ function Director.step(state, s: Snapshot): Plan
 	end
 
 	-- Tank: only after a heavy wave has gone in, when the fight is really heavy.
-	if s.tank_ok == true and state.pressure >= cfg.tank_pressure and state.tank_sent < cfg.tank_max
+	-- John Wick mode never calls the tank (infantry only).
+	if not jw and s.tank_ok == true and state.pressure >= cfg.tank_pressure and state.tank_sent < cfg.tank_max
 		and state.waves >= 1 and (shooters >= 3 or arms >= 3.5 or down >= 2) then
 		plan.tank = true
 		state.tank_sent += 1

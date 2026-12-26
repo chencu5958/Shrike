@@ -323,11 +323,22 @@ local function unit_poll(u: Unit, ped: string)
 			local kind = C.ped_type
 			if kind == nil then M.finish(u, "no list of people"); return end
 			local sx, sy, sz = ax, ay, az
-			local gz = C.ground_z(sx, sy)
-			if gz ~= nil then
-				sz = gz
-				-- The scene anchors on the waypoint's own height; put it on the terrain.
-				if u.site ~= nil then u.site.z = gz + 0.5 end
+			-- Stand the officers on the closest walkable navmesh point (when
+			-- there is one): the terrain query under an overpass can answer
+			-- with the deck above, which would drop them on the overpass.
+			local s = if u.distraction == true then M.waypoint_survey(ax, ay, az) else nil
+			if s ~= nil and s.nav_x ~= nil and s.nav_y ~= nil and s.nav_z ~= nil then
+				sx, sy, sz = s.nav_x, s.nav_y, s.nav_z
+				if u.site ~= nil then
+					u.site.x, u.site.y, u.site.z = sx, sy, sz + 0.5
+				end
+			else
+				local gz = C.ground_z(sx, sy)
+				if gz ~= nil then
+					sz = gz
+					-- The scene anchors on the waypoint's own height; put it on the terrain.
+					if u.site ~= nil then u.site.z = gz + 0.5 end
+				end
 			end
 			u.x, u.y, u.z, u.spawn_z, u.heading = sx, sy, sz + 0.5, sz + 0.5, math.random() * math.pi * 2
 			u.before = near(kind, sx, sy, u.spawn_z, FIND_M)
@@ -335,6 +346,7 @@ local function unit_poll(u: Unit, ped: string)
 				local a = u.heading + i * 2.1
 				local ox, oy = sx + math.cos(a) * (5.0 + i * 1.8), sy + math.sin(a) * (5.0 + i * 1.8)
 				local oz = C.ground_z(ox, oy)
+				if oz ~= nil and math.abs(oz - sz) > 4.0 then oz = nil end
 				call("VISE::_CREATE_PED", "u64,v3,f32->i32", m, ox, oy, (if oz ~= nil then oz else sz) + 0.5, u.heading)
 			end
 			u.phase, u.polls = "crew", 0
@@ -362,7 +374,8 @@ local function unit_poll(u: Unit, ped: string)
 		local ok, r = call("VISE::_CREATE_VEHICLE", "u64,v3,f32->i32", u.car_model, u.x, u.y, sz, u.heading)
 		if ok and r == 1 then
 			u.phase, u.polls, u.refused = "car", 0, nil
-			log(string.format("%s unit: car asked for %.0f m away", svc.key, dist(u.x, u.y, ax, ay)))
+			log(string.format("%s unit: car asked for %.0f m away%s", svc.key, dist(u.x, u.y, ax, ay),
+				if math.abs(u.z - az) > 5.0 then string.format(", height %.0f vs site %.0f", u.z, az) else ""))
 		elseif not ok or u.polls > 90 then
 			M.finish(u, "the game didn't take the car (" .. tostring(r) .. ")")
 		elseif r ~= 0 then
@@ -592,6 +605,22 @@ local function unit_poll(u: Unit, ped: string)
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
 			end
 		else
+			-- Waypoint assault: a car that gets close to the marker but cannot
+			-- actually reach it (a wall, fence, kerb or another level between)
+			-- used to keep ramming or circling before the crew got out. Track
+			-- the closest approach: no improvement of 2 m for 4 s while within
+			-- 60 m of the waypoint means the car is as close as it will get;
+			-- stop it there and go in on foot. This also covers a car wedged
+			-- against a wall with its wheels spinning (speed never reads 0).
+			if u.distraction == true and OPT.assault ~= false and flat <= 60.0
+				and u.role ~= "tank" and u.role ~= "air" then
+				if u.wp_flat_min == nil or flat < u.wp_flat_min - 2.0 then
+					u.wp_flat_min, u.wp_flat_at = flat, C.time.now
+				elseif C.time.now - (u.wp_flat_at or C.time.now) >= 4.0 then
+					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
+					return
+				end
+			end
 			-- Waypoint assault: a car that cannot get in (a closed gate, a yard,
 			-- a doorway) does not sit there pushing at it. Once the drive has
 			-- started (a few polls in, the crew is already in the car) a car
@@ -610,7 +639,7 @@ local function unit_poll(u: Unit, ped: string)
 				-- At a fixed waypoint the crew walks in even from a different
 				-- level when the car is already this close (a ramp or overpass
 				-- beside the marker, or a marker height off the street).
-				if u.slow_n >= 14 and (same_level or (u.distraction == true and flat <= 60.0)) then
+				if u.slow_n >= 6 and (same_level or (u.distraction == true and flat <= 60.0)) then
 					M.bail_out(u, ped, ax, ay, az, flat, "blocked")
 					return
 				end
@@ -885,6 +914,8 @@ local police_ignoring = false
 local calm_cops: { [string]: number } = {}
 local calm_log_at, calm_pull_log_at = -99.0, -99.0
 
+local wanted_retry: { ped: string, lvl: number, at: number, tries: number }? = nil
+
 -- Raise the player's wanted level with the game's police actually responding:
 -- the calm watchdog's ignore flag (and event blocking on pulled cops) must be
 -- off first, otherwise the law system drops the incident and no cop comes.
@@ -899,12 +930,11 @@ local function raise_wanted(ped: string, lvl: number)
 	table.clear(calm_cops)
 	call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 	call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, lvl)
-	-- VISE 1.0.0 law introspection reads CPedECS_C4A directly: confirm the game
-	-- actually took the stars (a suppressed incident used to drop them silently).
-	local real = law_state(ped)
-	if real < lvl then
-		log(string.format("wanted: the game did not take %d stars (law reads %d)", lvl, real))
-	end
+	-- VISE 1.0.0 law introspection reads CPedECS_C4A directly. In game the
+	-- first read right after the set came back 0 and the stars never stuck
+	-- (the calm guard then pulled the game's cops off again): confirm on the
+	-- next polls and re-apply a few times before reporting a failure.
+	wanted_retry = { ped = ped, lvl = lvl, at = C.time.now + 0.6, tries = 0 }
 end
 
 vise.on_tick(function(dt: number)
@@ -927,6 +957,21 @@ vise.on_tick(function(dt: number)
 				call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
 			end
 			if C.ped_type == nil then find_ped_type(ped) end
+			if wanted_retry ~= nil and C.time.now >= wanted_retry.at then
+				local real = law_state(wanted_retry.ped)
+				if real >= wanted_retry.lvl then
+					wanted_retry = nil
+				elseif wanted_retry.tries >= 3 then
+					log(string.format("wanted: the game did not take %d stars after %d tries (law reads %d)",
+						wanted_retry.lvl, wanted_retry.tries + 1, real))
+					wanted_retry = nil
+				else
+					wanted_retry.tries += 1
+					wanted_retry.at = C.time.now + 0.6
+					call("LAW::_SET_WANTED_SUPPRESSED", "b->", false)
+					call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", wanted_retry.ped, wanted_retry.lvl)
+				end
+			end
 			if OPT.tow then T.watch_your_car(ped) end
 			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
 			-- Every unit has its own key now, so any finished unit is dropped.

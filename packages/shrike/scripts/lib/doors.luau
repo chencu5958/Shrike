@@ -4,20 +4,22 @@ local D = {}
 --   VISE::_DOOR_SNAPSHOT / _DOOR_SNAPSHOT_AT  list the game's doors (u64 ids)
 --   VISE::_DOOR_GET_POS                      world position of a streamed door
 --   VISE::_DOOR_GET_INFO                     flags, open ratio, target ratio
--- Door positions are static, so the table is read once (spread over frames) and
--- every later request just filters the cached list. Doors are unlocked/opened
--- by id with OBJECT::_REQUEST_SET_DOOR_FLAGS (mask 1, value 0) and
+-- Door positions are static, so the table is snapshotted once per session and
+-- its ids are resolved in small slices per frame; every later request filters
+-- the cached list. Doors that were not streamed in yet stay unresolved and are
+-- retried when a new request arrives. Doors are unlocked/opened by id with
+-- OBJECT::_REQUEST_SET_DOOR_FLAGS (mask 1, value 0) and
 -- OBJECT::_SET_DOOR_OPEN_RATIO (ratio 1.0, mode 2).
 local C = require("@/core")
 local call = C.call
 local log = C.log
 
-local RESCAN_S = 30.0
+local RESCAN_S = 30.0 -- same area request dedupe window
 local NEAR_JOB_M = 12.0
-local SCAN_PER_TICK = 48
+local SCAN_PER_TICK = 12 -- door ids resolved per frame at most
 local QUEUE_MAX = 8
 local SNAPSHOT_RETRY_S = 5.0
-local JOB_TIMEOUT_S = 15.0
+local JOB_TIMEOUT_S = 30.0
 local DOOR_LOCKED = 0x00000001
 local DOOR_BROKEN_MASK = 0x00280000
 local DOOR_BROKEN_VALUE = 0x00080000
@@ -36,8 +38,11 @@ type Door = {
 
 local snapshot_at = -99.0
 local count = 0
-local scanned = 0
-local doors: { [any]: Door } = {}
+local cursor = 0
+local pass_done = false
+local retry_pending = false
+local ids: { [number]: any } = {}
+local doors: { [any]: any } = {} -- id -> Door, or false when not streamed in yet
 local door_list: { Door } = {}
 local opened_ids: { [any]: boolean } = {}
 local queue: { { x: number, y: number, z: number, r: number } } = {}
@@ -52,7 +57,9 @@ local function take_snapshot(now: number)
 		return false
 	end
 	count = n
-	scanned = 0
+	cursor = 0
+	pass_done = false
+	ids = {}
 	doors = {}
 	door_list = {}
 	snapshot_at = now
@@ -63,26 +70,38 @@ local function take_snapshot(now: number)
 	return true
 end
 
--- Read up to SCAN_PER_TICK doors from the table: id -> position + flags. Doors
--- whose object is not streamed in yet stay unresolved and are retried on the
--- next scan (the table is rescanned when a new area asks).
+-- Resolve up to SCAN_PER_TICK door ids: id -> position + flags. Doors whose
+-- object is not streamed in stay marked false and are retried on the next pass.
 local function scan_step(now: number)
-	if count <= 0 or scanned >= count then return end
+	if count <= 0 then return end
+	if pass_done then
+		if not retry_pending then return end
+		retry_pending = false
+		cursor = 0
+		pass_done = false
+	end
 	local budget = SCAN_PER_TICK
-	while budget > 0 and scanned < count do
-		local i = scanned
-		scanned += 1
+	while budget > 0 and cursor < count do
+		local i = cursor
+		cursor += 1
 		budget -= 1
-		local ok_id, id = call("VISE::_DOOR_SNAPSHOT_AT", "i32->u64", i)
-		if ok_id and (type(id) == "string" or type(id) == "number") then
+		local id = ids[i]
+		if id == nil then
+			local ok_id, got = call("VISE::_DOOR_SNAPSHOT_AT", "i32->u64", i)
+			if ok_id and (type(got) == "string" or type(got) == "number") then
+				id = got
+				ids[i] = got
+			end
+		end
+		if id ~= nil then
 			local existing = doors[id]
-			if existing == nil then
+			if existing == nil or existing == false then
 				-- b + v3 is four return values, so read it without the 3-value
 				-- call wrapper (which would drop z).
 				local okp, b, x, y, z = pcall(vise.native.call, "VISE::_DOOR_GET_POS", "u64->b,v3", id)
 				if okp and b == true and type(x) == "number" and type(y) == "number" and type(z) == "number" then
-					local ok, b, flags, open, target = pcall(vise.native.call, "VISE::_DOOR_GET_INFO", "u64->b,u32,f32,f32", id)
-					if ok and b == true then
+					local ok, ok_i, flags, open, target = pcall(vise.native.call, "VISE::_DOOR_GET_INFO", "u64->b,u32,f32,f32", id)
+					if ok and ok_i == true then
 						local d: Door = {
 							id = id, x = x, y = y, z = z,
 							flags = if type(flags) == "number" then flags else 0,
@@ -93,10 +112,13 @@ local function scan_step(now: number)
 						doors[id] = d
 						table.insert(door_list, d)
 					end
+				else
+					doors[id] = false
 				end
 			end
 		end
 	end
+	if cursor >= count then pass_done = true end
 end
 
 -- Ask for the doors around a point (shared by every AI; the same cell is
@@ -114,6 +136,8 @@ function D.request(x: number, y: number, z: number, r: number)
 	if #queue >= QUEUE_MAX then return end
 	job_at[key] = now
 	table.insert(queue, { x = x, y = y, z = z, r = r })
+	-- New area: retry doors that were not streamed in on the last pass.
+	if pass_done then retry_pending = true end
 end
 
 local function run_job(a: any)
@@ -153,12 +177,13 @@ function D.tick()
 			if now - at > 60.0 then job_at[k] = nil end
 		end
 	end
-	if #queue == 0 and active == nil and scanned >= count then return end
-	-- Snapshot the door table when an area asks (rate limited if it fails).
-	if count <= 0 or (scanned >= count and active == nil and #queue > 0 and now - snapshot_at >= RESCAN_S) then
-		if now - snapshot_at >= SNAPSHOT_RETRY_S then take_snapshot(now) end
+	if #queue == 0 and active == nil and pass_done and not retry_pending then return end
+	-- Snapshot the door table once per session when an area asks (retried every
+	-- few seconds if the game is not ready yet).
+	if count <= 0 then
+		if #queue > 0 and now - snapshot_at >= SNAPSHOT_RETRY_S then take_snapshot(now) end
+		if count <= 0 then return end
 	end
-	if count <= 0 then return end
 	scan_step(now)
 	if active == nil then
 		if #queue == 0 then return end
@@ -172,10 +197,7 @@ function D.tick()
 		active = { x = q.x, y = q.y, z = q.z, r = q.r, since = now }
 	end
 	if active ~= nil then
-		-- Wait until the table scan has resolved every id (a second or two on
-		-- the first request; instant afterwards), then open the doors around
-		-- the area in one pass.
-		if scanned >= count then
+		if pass_done then
 			run_job(active)
 			active = nil
 		elseif now - active.since > JOB_TIMEOUT_S then

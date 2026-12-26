@@ -55,6 +55,9 @@ local SETTINGS = {
 	-- BETA (unstable features page): Coast Guard boats for water calls and
 	-- water waypoints. false: never send the boat (land police only).
 	coast_guard = true,
+	-- BETA: John Wick mode. Infantry-only CQB: no air support and no tank,
+	-- SWAT/NOOSE waves arrive faster and heavier. false: normal response.
+	john_wick = false,
 }
 
 -- The package manifest is the single source of truth for the version:
@@ -94,6 +97,7 @@ local OPT = {
 	bystander = flag("bystander_reports", true),
 	exempt = flag("player_crash_exempt", true),
 	coast_guard = flag("coast_guard", true),
+	john_wick = flag("john_wick", false),
 }
 
 local DEFAULT_OPT = table.clone(OPT)
@@ -161,6 +165,42 @@ local function wanted_state(ped: string): (number, number)
 	local ll, _, pursuers = law_state(ped)
 	if ll > lvl then lvl = ll end
 	return lvl, pursuers
+end
+
+local function finite(v: number): boolean
+	return v == v and math.abs(v) < 1e6
+end
+
+-- Actual driving distance to the player's map waypoint (GPS route slot 0),
+-- or nil when the game has no route there. GET_GPS_BLIP_ROUTE_FOUND / LENGTH
+-- are corroborated natives; slot 0 is the player's own waypoint.
+local function gps_route_length(): number?
+	local ok_f, found = call("PATH::GET_GPS_BLIP_ROUTE_FOUND", "->b")
+	if ok_f and found == true then
+		local ok_l, len = call("PATH::GET_GPS_BLIP_ROUTE_LENGTH", "->i32")
+		if ok_l and type(len) == "number" and len > 0 then return len end
+	end
+	local ok_h, has = call("PATH::_HAS_ROUTE_IN_GPS_SLOT", "i32->b", 0)
+	if ok_h and has == true then
+		local ok_r, len = call("PATH::_GET_ROUTE_LENGTH_IN_GPS_SLOT", "i32->f32", 0)
+		if ok_r and type(len) == "number" and len > 0 then return len end
+	end
+	return nil
+end
+
+-- Closest walkable navmesh point around a position (the game's own ped
+-- navmesh, VISE 1.0.0 verified native). Returns nil when no navmesh point is
+-- within radius (the native answers {0,0,0} on failure). Used to put waypoint
+-- cars and their walk-in target on the reachable side of walls, fences and
+-- overpasses when the marker itself is off the navmesh.
+local function navmesh_point(x: number, y: number, z: number, radius: number?): (number?, number?, number?)
+	local ok, nx, ny, nz = call("PATH::_FIND_CLOSEST_NAVMESH_POINT", "v3,f32,i32->v3", x, y, z, radius or 25.0, 0)
+	if ok and type(nx) == "number" and type(ny) == "number" and type(nz) == "number"
+		and finite(nx) and finite(ny) and finite(nz)
+		and (math.abs(nx) > 0.01 or math.abs(ny) > 0.01 or math.abs(nz) > 0.01) then
+		return nx, ny, nz
+	end
+	return nil, nil, nil
 end
 
 local function position(e: string): (number?, number?, number?)
@@ -247,10 +287,6 @@ local function find_ped_type(ped: string)
 			return
 		end
 	end
-end
-
-local function finite(v: number): boolean
-	return v == v and math.abs(v) < 1e6
 end
 
 -- A road node by a point, heading turned to face (to_x, to_y).
@@ -535,6 +571,8 @@ C.play = play
 C.me = me
 C.law_state = law_state
 C.wanted_state = wanted_state
+C.gps_route_length = gps_route_length
+C.navmesh_point = navmesh_point
 C.position = position
 C.dist = dist
 C.near = near

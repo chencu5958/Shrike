@@ -18,6 +18,7 @@ local find_ped_type = C.find_ped_type
 local finite = C.finite
 local road = C.road
 local ground_z = C.ground_z
+local gps_route_length = C.gps_route_length
 local STUCK_WALK_M = C.STUCK_WALK_M
 local pair_of = C.pair_of
 local alive = C.alive
@@ -514,7 +515,7 @@ local function nearest_road(x: number, y: number, z: number): (number?, number?,
 		if best_x == nil then probe(x, y, -500.0) end
 	end
 	if lvl_x == nil then
-		for _, r in { 30.0, 60.0, 90.0, 120.0, 150.0 } do
+		for _, r in { 30.0, 60.0, 90.0, 120.0, 150.0, 200.0, 250.0 } do
 			for i = 0, 7 do
 				local a = i * math.pi / 4
 				local qx, qy = x + math.cos(a) * r, y + math.sin(a) * r
@@ -634,8 +635,14 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 		-- the terrain (indoors, upstairs, or a bad marker height): anchor on
 		-- the terrain instead and search from there.
 		z = ground + 0.5
-		nx, ny, _, d = nearest_road(wx, wy, z)
+		nx, ny, nz, d = nearest_road(wx, wy, z)
 	end
+	-- The nearest road node can be on another level (an overpass deck 8 m
+	-- above the street): a car sent there cannot get down to the marker, and
+	-- one spawned up there loops the ramps for hundreds of metres. Only a
+	-- node on the waypoint's own level counts as reachable by car; otherwise
+	-- the officers go in on foot at the waypoint.
+	on_level = nx ~= nil and nz ~= nil and math.abs(nz - z) <= LEVEL_M
 	-- Water: the site itself on or over water (a pier, a boardwalk, the sea),
 	-- water on most sides around it (a small island), or open water between
 	-- the site and the nearest road (a far bank). A car cannot get there even
@@ -646,6 +653,26 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 	local water = site_water or around >= 5 or (nx ~= nil and ny ~= nil and water_between(wx, wy, nx, ny, z))
 	local kind = place_kind(wx, wy, ground or wz)
 	local spawn = if kind == "city" then SPAWN_M.city elseif kind == "rural" then SPAWN_M.rural else SPAWN_M.town
+	-- GPS route length to the waypoint (VISE 1.0.0 / PATH route natives): the
+	-- straight-line distance can look tiny while the real road route is far
+	-- (an overpass, a barrier or another level between the two points).
+	local route_len: number? = nil
+	local straight: number? = nil
+	local ped = me()
+	if ped ~= nil then
+		local ppx, ppy = position(ped)
+		if ppx ~= nil and ppy ~= nil then
+			straight = dist(ppx, ppy, wx, wy)
+			route_len = gps_route_length()
+		end
+	end
+	local route_far = route_len ~= nil and straight ~= nil and route_len > straight * 2.5 + 120.0
+	-- Closest walkable navmesh point to the marker (the game's own ped
+	-- navmesh): when the marker itself is off the navmesh (behind a wall, in a
+	-- closed yard, on a roof or the wrong side of an overpass) this is where
+	-- the crew can actually walk to, and the car parks on the road nearest it.
+	local nav_x, nav_y, nav_z = C.navmesh_point(wx, wy, z, 25.0)
+	local nav_d = if nav_x ~= nil and nav_y ~= nil then dist(wx, wy, nav_x, nav_y) else nil
 	if survey_cache_n >= 24 then
 		table.clear(survey_cache)
 		survey_cache_n = 0
@@ -653,11 +680,20 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 	survey_cache_n += 1
 	hit = {
 		key = key,
-		reachable = nx ~= nil and not water and d <= math.min(WALK_M, spawn + SNAP_M),
+		reachable = nx ~= nil and on_level and not water and d <= math.min(WALK_M, spawn + SNAP_M),
 		road_d = d,
+		road_z = nz,
+		on_level = on_level,
 		z = z,
 		water = water,
 		site_water = site_water,
+		route_len = route_len,
+		straight = straight,
+		route_far = route_far,
+		nav_x = nav_x,
+		nav_y = nav_y,
+		nav_z = nav_z,
+		nav_d = nav_d,
 	}
 	survey_cache[key] = hit
 	return hit
@@ -690,7 +726,22 @@ local function send_distraction(): (boolean, string?, number?)
 		return false, "no_coast"
 	end
 	local foot = not boat and not s.reachable
-	local nearest = if s.road_d == math.huge then "no road node" else string.format("nearest road %.0f m away", s.road_d)
+	local nearest = if s.road_d == math.huge then "no road node"
+		else string.format("nearest road %.0f m away%s", s.road_d,
+			if s.on_level == false and type(s.road_z) == "number"
+				then string.format(" (node height %.0f, off the waypoint's level)", s.road_z) else "")
+	if s.route_len ~= nil and s.straight ~= nil then
+		nearest ..= string.format("; GPS route %.0f m (straight %.0f m)%s", s.route_len, s.straight,
+			if s.route_far == true then ", route far - parking and walking" else "")
+	elseif s.straight ~= nil then
+		nearest ..= string.format("; GPS route unavailable (straight %.0f m)", s.straight)
+	end
+	if s.nav_d ~= nil then
+		nearest ..= string.format("; navmesh point %.0f m from the marker%s", s.nav_d,
+			if s.nav_d > 6.0 then " (off navmesh)" else "")
+	else
+		nearest ..= "; no navmesh within 25 m"
+	end
 	local ok, why, wait, u = send(SERVICES[1], { x = wx, y = wy, z = s.z }, { distraction = true, foot = foot, boat = boat })
 	if ok and u ~= nil and u.incident ~= nil then
 		-- Assault mode: a waypoint call is treated as a disturbance in progress
@@ -742,8 +793,14 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 	-- divider or up a ramp the wrong way); any road only if there is none.
 	for level = 0, 1 do
 		for pass = 0, 1 do
-			for _, share in SPAWN_RINGS do
-				local r = base * share
+			-- On the scene's own level also search wider rings (100-200 m in
+			-- the city) before ever accepting a road on another level: a car
+			-- spawned up on an overpass loops the ramps for hundreds of metres
+			-- while a street-level road a little farther away drives straight in.
+			local n_rings = if level == 0 then #SPAWN_RINGS + 4 else #SPAWN_RINGS
+			for ri = 1, n_rings do
+				local r = if ri <= #SPAWN_RINGS then base * SPAWN_RINGS[ri]
+					else base * ({ 1.35, 1.7, 2.1, 2.5 })[ri - #SPAWN_RINGS]
 				for i = 0, 7 do
 					local a = turn + i * math.pi / 4
 					local tx, ty = px + math.cos(a) * r, py + math.sin(a) * r
@@ -831,21 +888,31 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 		local tow = u.svc.key == "tow" -- no lights: it drives as traffic does
 		local tx, ty, tz = x, y, z
 		local nx, ny, nz = nil, nil, nil
+		-- One survey per target: GPS route farness and the closest walkable
+		-- navmesh point to the marker (the game's own ped navmesh). A marker
+		-- off the navmesh (behind a wall, in a closed yard, on a roof or the
+		-- wrong side of an overpass) aims the car at the road nearest that
+		-- reachable point instead of the closest road on the wrong side.
+		local survey = if u.distraction == true then waypoint_survey(x, y, z) else nil
+		local gx, gy, gz = x, y, z
+		if survey ~= nil and survey.nav_x ~= nil and survey.nav_y ~= nil and survey.nav_z ~= nil then
+			gx, gy, gz = survey.nav_x, survey.nav_y, survey.nav_z
+		end
 		if not tow then
 			-- Aim at the nearest road to you, not the exact spot (indoors or off
 			-- the road a car cannot drive to; aiming there made the driver loop).
 			-- A waypoint goes to its road even when that is a walk away: the crew
 			-- parks on the nearest road and walks in instead of driving at a
 			-- yard, gate or field it cannot cross.
-			nx, ny, nz = road(x, y, z, x, y)
+			nx, ny, nz = road(gx, gy, gz, gx, gy)
 			-- A node on another level (an overpass above, a tunnel below) is not
 			-- the road to the target: retry at the terrain height and keep the
 			-- node that sits closest to the target's own level.
-			if nx ~= nil and ny ~= nil and nz ~= nil and math.abs(nz - z) > LEVEL_M then
-				local gz = ground_z(x, y)
-				if gz ~= nil then
-					local rx, ry, rz = road(x, y, gz, x, y)
-					if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - z) < math.abs(nz - z) then
+			if nx ~= nil and ny ~= nil and nz ~= nil and math.abs(nz - gz) > LEVEL_M then
+				local ggz = ground_z(gx, gy)
+				if ggz ~= nil then
+					local rx, ry, rz = road(gx, gy, ggz, gx, gy)
+					if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - gz) < math.abs(nz - gz) then
 						nx, ny, nz = rx, ry, rz
 					end
 				end
@@ -855,20 +922,20 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			-- car had no node to drive to and went straight at the marker from
 			-- far away, ignoring the bends of the route.
 			if (nx == nil or ny == nil or nz == nil) and u.distraction == true then
-				local rx, ry, rz = nearest_road(x, y, z)
+				local rx, ry, rz = nearest_road(gx, gy, gz)
 				if rx ~= nil and ry ~= nil and rz ~= nil then nx, ny, nz = rx, ry, rz end
 			end
 			-- A waypoint whose nearest node sits on another level (an overpass or
 			-- a ramp beside it): drive to a node on the marker's own level instead,
 			-- even if it is farther away - the crew can walk from there.
 			if nx ~= nil and ny ~= nil and nz ~= nil and u.distraction == true
-				and math.abs(nz - z) > LEVEL_M then
-				local rx, ry, rz = nearest_road(x, y, z)
-				if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - z) <= LEVEL_M then
+				and math.abs(nz - gz) > LEVEL_M then
+				local rx, ry, rz = nearest_road(gx, gy, gz)
+				if rx ~= nil and ry ~= nil and rz ~= nil and math.abs(rz - gz) <= LEVEL_M then
 					nx, ny, nz = rx, ry, rz
 				end
 			end
-			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, x, y) <= (if u.distraction == true then STUCK_WALK_M else 60.0) then
+			if nx ~= nil and ny ~= nil and nz ~= nil and dist(nx, ny, gx, gy) <= (if u.distraction == true then STUCK_WALK_M else 60.0) then
 				tx, ty, tz = nx, ny, nz
 			end
 		end
@@ -886,28 +953,34 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 		-- "blocked" 45-90 m out). When a road node exists, follow the map route
 		-- (with its turns) to that node first, and only take the short final
 		-- straight leg to the marker once the car is actually at the node.
-		local target_off = nx == nil or ny == nil or dist(nx, ny, x, y) > 12.0
+		local target_off = nx == nil or ny == nil or dist(nx, ny, gx, gy) > 12.0
 		local at_node = nx ~= nil and ny ~= nil and carx ~= nil and cary ~= nil
 			and dist(carx, cary, nx, ny) <= 18.0
-		-- Straight at the marker only when the car is already close to it (a
-		-- yard, gate or courtyard opening). A marker whose same-level road is
-		-- far away is reached by parking at that road and walking in: driving
-		-- straight at it from 100+ m only rams the blocks in between.
-		if u.distraction == true and not tow and carx ~= nil and cary ~= nil
-			and dist(carx, cary, x, y) <= 45.0
+		-- When the GPS route to the waypoint is much longer than the straight
+		-- line (an overpass, barrier or other level in between), do not ram
+		-- straight at the marker: park at the road node and walk the rest.
+		local route_far = survey ~= nil and survey.route_far == true
+		-- Straight at the target only when the car has reached the road node
+		-- nearest it (or there is no node at all), or is already almost on top
+		-- of it (a yard, gate or courtyard opening). A car merely passing on a
+		-- road within 45 m of an off-road marker used to be sent straight at
+		-- the marker and rammed the walls between; it now keeps following the
+		-- road to the node and walks the rest.
+		if u.distraction == true and not tow and not route_far and carx ~= nil and cary ~= nil
+			and dist(carx, cary, gx, gy) <= 45.0
 			and target_off
-			and (nx == nil or ny == nil or at_node or dist(carx, cary, x, y) <= 45.0) then
-			local gz = ground_z(x, y)
-			local sz = if gz ~= nil then gz else z
+			and (nx == nil or ny == nil or at_node or dist(carx, cary, gx, gy) <= 18.0) then
+			local ggz = ground_z(gx, gy)
+			local sz = if ggz ~= nil then ggz else gz
 			if not u.straight_logged then
 				u.straight_logged = true
 				log(string.format("%s unit: no road at the target, driving straight at it from %.0f m",
-					u.svc.key, dist(carx, cary, x, y)))
+					u.svc.key, dist(carx, cary, gx, gy)))
 			end
-			u.go_x, u.go_y = x, y
+			u.go_x, u.go_y = gx, gy
 			u.aim_x, u.aim_y = x, y
 			call("TASK::TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT", "h,h,v3,f32,f32,u32,b->",
-				driver, car, x, y, sz, 13.0, 3.0, 0, false)
+				driver, car, gx, gy, sz, 13.0, 3.0, 0, false)
 			return
 		end
 		-- The game's drive task can ignore far targets (>150 m), so drive in
@@ -1260,6 +1333,7 @@ M.send_key = send_key
 M.send_distraction = send_distraction
 M.waypoint = waypoint
 M.waypoint_reachable = waypoint_reachable
+M.waypoint_survey = waypoint_survey
 M.call_police = function(): (boolean, string?, number?, any?) return send(SERVICES[1]) end
 -- Mark a non-armed suspect for a scene (the other driver in a bad crash, a
 -- carjacker): the officers move in and try to arrest them instead of only
