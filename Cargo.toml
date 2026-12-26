@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uniapi",
+    "crates/shrike-core",
+    "crates/shrike-mvp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
