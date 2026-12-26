@@ -25,8 +25,12 @@
 > unit is wiped out), suspect pursuit on foot, in cars, by air and on water,
 > bystander reports with suspect arrest for bad crashes and carjackings, a
 > player crash exemption switch, automatic ambulance/fire support, Coast Guard
-> boats (BETA) and a self-drawn phone UI. It is an independent branch and does
-> not track the upstream project.
+> boats (BETA), a John Wick CQB mode (BETA) and a self-drawn phone UI. It is an
+> independent branch and does not track the upstream project.
+
+**2.3.0** The core 911 response, scenes, director and VISE
+1.0.0 integrations are tested; the **Beta** tab options (Coast Guard, Tank and
+John Wick mode) are experimental and may still change.
 
 A **911** app sits on your phone's home screen. Open it and an operator
 answers: pick **Police**, **Fire** or **Ambulance** on the call screen.
@@ -42,8 +46,8 @@ the shooter count, a paged list of that scene's units and the dispatch card).
 Settings holds the toggles below (saved with `vise.storage`), paged 6 rows a
 page with a `PAGE 1/2` counter, plus **Reset all settings** and **About
 Shrike** pinned below the list. Beta holds experimental features that can
-misbehave (currently Coast Guard). The version is shown at the bottom of the
-panel.
+misbehave (Coast Guard, Tank and John Wick mode). The version is shown at the
+bottom of the panel.
 
 Controls: Left/Right (D-pad) switches scenes on Status and tabs on the other
 pages; Up/Down pages the unit list, pages the Settings list or moves the
@@ -67,82 +71,37 @@ operator's voice and phone sounds in `packages/shrike/assets/`.
 
 ## Install
 
-You need GTA VI **1.0.2.1** on PC and
-[VISE](https://github.com/letilav0/VISE) **v1.0.0** or newer (developed and
-tested against **v1.0.0**). 2.3.0 uses VISE 1.0.0's built-in natives
-(`VISE::_LAW_*`, `VISE::_WEAPON_INFO_*`, `VISE::_DOOR_*`) and does not support
-older VISE builds.
+**Requirements:** GTA VI **1.0.2.1** on PC and [VISE](https://github.com/letilav0/VISE) **1.0.0 or newer**. Shrike 2.3.0 will not run on VISE 0.9.x.
 
-1. Install VISE 1.0.0 into your game folder by following its README.
-2. Download the latest `Shrike-*.zip` from this repository's releases and
-   place its `shrike` folder inside VISE's `packages` folder (beside
-   `scripts/`), so that `packages/shrike/vise.mod.json` sits inside the
-   package root.
-3. Start the game. VISE discovers packages at startup.
+1. Install VISE 1.0.0+ into your game folder (follow VISE's README).
+2. Download `Shrike-2.3.0.zip` from the releases page.
+3. Unzip it into the VISE root so the file `packages/shrike/vise.mod.json` exists:
+   ```
+   <VISE>/
+     packages/
+       shrike/
+         vise.mod.json
+         scripts/
+         assets/
+   ```
+4. Start the game. VISE loads the package at startup; the **911** and **Shrike** tiles appear on your phone's home screen, and **911** / **Tow Truck** appear in Contacts.
 
-### Upgrading from 2.2.0
+To uninstall, delete `packages/shrike/` (or move it to `packages/.disabled/shrike/`).
 
-2.3.0 keeps the same one-folder package layout and settings, but requires
-**VISE 1.0.0 or newer** (no longer 0.9.x):
+## Upgrading
 
-1. Update VISE to 1.0.0 or newer, then close the game.
-2. Replace `packages/shrike/` with the `shrike` folder from
-   `Shrike-2.3.0.zip` (delete the old folder first, or unzip over it).
-3. Start the game. `vise.log` should show `shrike: loaded, version 2.3.0` and
-   the panel footer should read `v2.3.0`.
-
-No setting was added, renamed or removed. Under the hood 2.3.0 uses VISE 1.0.0
-law introspection (real wanted level, score and pursuers), verified weapon info
-fields (modded/new weapons classified by group) and the guarded world door
-table (no object scanning).
-
-### Upgrading from 2.1.0
-
-2.2.0 kept the one-folder package layout. Since 2.3.0 needs VISE 1.0.0, update
-VISE first, then replace `packages/shrike/` with `Shrike-2.3.0.zip`. Saved
-settings carry over; `bystander_reports` (**Bystander 911**, default on) and
-`player_crash_exempt` (**Crash exempt**, default on) are added; the Settings
-page is paged (6 rows a page, 2 pages) and the tank moved to the **Beta** tab.
-
-### Upgrading from 2.0.0
-
-Update VISE to 1.0.0 or newer, then replace `packages/shrike/` with
-`Shrike-2.3.0.zip`. Saved settings carry over. Settings added since 2.0.0:
-`coast_guard` (**Beta** tab), `bystander_reports` (**Bystander 911**) and
-`player_crash_exempt` (**Crash exempt**), all on by default. No setting was
-renamed or removed; **Reset all settings** also resets the BETA options. The
-tank moved to the **Beta** tab.
-
-### Upgrading from 1.0.0
-
-1.0.0 was two loose items in `scripts/`; 2.0.0 and later are packages under
-`packages/`. Leaving the old files in place loads a second copy of the mod.
+**From any 2.x version (2.2.0, 2.1.0, 2.0.0):**
 
 1. Update VISE to 1.0.0 or newer, then close the game.
-2. Delete `scripts/shrike.luau` and `scripts/shrike/` from the VISE install.
-3. Unzip `Shrike-2.3.0.zip` into the VISE root so `packages/shrike/vise.mod.json`
-   exists, and start the game.
-4. Re-apply your settings: edits in the old `SETTINGS` block at the top of
-   `scripts/shrike.luau` are not migrated. Use the **Settings** page in the new
-   **Shrike** phone app, or edit `SETTINGS` in
-   `packages/shrike/scripts/lib/core.luau`.
+2. Delete the old `packages/shrike/` folder.
+3. Unzip `Shrike-2.3.0.zip` into the VISE root so `packages/shrike/vise.mod.json` exists.
+4. Start the game; `vise.log` should show `shrike: loaded, version 2.3.0` and the Shrike panel footer should read `v2.3.0`.
 
-Settings that are new or changed since 1.0.0: `tank_support` is off by default
-(and lives on the **Beta** tab), `k9_support`, `distraction_assault`,
-`coast_guard`, `bystander_reports` and `player_crash_exempt` are on by
-default, `native_dispatch` is removed, and `auto_ambulance`,
-`auto_fire_department` and `wanted_punishment` are added (all on by default).
+Saved settings carry over. Settings added since 2.2.0: `john_wick` (**John Wick mode**, Beta tab, off by default); since 2.1.0: `bystander_reports` (**Bystander 911**) and `player_crash_exempt` (**Crash exempt**), both on by default; since 2.0.0: `coast_guard` (**Coast Guard**, Beta tab, on by default). The Beta tab now holds Coast Guard, Tank and John Wick mode, and Settings is paged (6 rows a page). **Reset all settings** also resets the Beta options.
 
-### Upgrading from Help Me!
+**From 1.0.0 or Help Me!:** those versions used loose files under `scripts/`, so delete `scripts/shrike.luau`, `scripts/shrike/`, `scripts/helpme.luau` and `scripts/helpme/` first (leaving them loads a second copy), then follow the 2.x steps above. Settings from 1.0.0 are not migrated: re-apply them in the **Settings** page or in `packages/shrike/scripts/lib/core.luau`.
 
-Delete `scripts/helpme.luau` and `scripts/helpme/` before installing 2.3.0, so
-Help Me! and Shrike do not load together.
-
-Full steps, path map, settings table, rollback and troubleshooting:
-[UPGRADING.md](UPGRADING.md).
-
-To take it out again, delete the `packages/shrike` folder (or move it to
-`packages/.disabled/shrike`).
+Full path map, settings table, rollback and troubleshooting: [UPGRADING.md](UPGRADING.md).
 
 ## Making a call
 
@@ -184,10 +143,10 @@ counts as a target too. Targets inside a building are reached with the game's
 own navigation (TASK_GO_TO_COORD_ANY_MEANS to the target's 3D position - the
 engine handles doors, gates and stairs), and the fight task takes over once the
 officer is close; if an officer still cannot get into a fight, it falls back to
-the search pass (interior spots, doorways). Regular doors are still handled by
-a shared door pool (a couple of object checks per script tick, unlocks and opens
-closed doors); doors it does not recognise (e.g. sliding track gates) are left
-to the engine's navigation. In assault mode the waypoint call also puts a shared alert (a disturbance
+the search pass (interior spots, doorways). Regular doors are handled through
+the VISE 1.0.0 world door table (snapshotted once per session, cached
+positions, doors unlocked and opened by id); doors it does not recognise (e.g.
+sliding track gates) are left to the engine's navigation. In assault mode the waypoint call also puts a shared alert (a disturbance
 in progress at the waypoint) into the alert queue every police unit reads, so
 anyone near the waypoint is put into the shared hot list at once - not only
 after a fight starts; the alert stays fresh while the assault crew is there and
@@ -305,11 +264,48 @@ Fire and ambulance crews leave after a short while if there's nothing to deal
 with; police search for about a minute first. They also leave once it's quiet,
 if you go far away, or after four minutes.
 
+## John Wick mode (BETA)
+
+John Wick mode is an experimental infantry-only CQB option on the **Beta** tab
+(`john_wick`, off by default). Turn it on only if you want the wanted fight
+handled entirely by Shrike's own units.
+
+- The response director never sends air support or the tank, and sends no
+  patrol replacements: ground slots go to SWAT/NOOSE. Heavy waves arrive every
+  3 s with up to two vans at a time (target +2 vans, up to 8 at once, 24 vans
+  per scene, 14 ground vehicles per scene) and the regroup after a wipe is 6 s
+  instead of 18 s.
+- Tactical vans stop 24 m from the player (patrol cars 30 m) instead of 50-55 m
+  so the crew reaches the fight in seconds. Cover use stays on: the native
+  combat AI still picks cover situationally rather than charging in the open.
+- If you get wanted stars without calling 911, Shrike dispatches a police scene
+  on you by itself: the crew turns on the wanted player and the director counts
+  the wanted level as one extra shooter per star, scaling patrol -> SWAT ->
+  NOOSE with the stars. If you break contact (more than 140 m from every live
+  officer with no line of sight), a 20 s evade countdown starts (shown as
+  `EVADING (N s)` on the Status panel), the director stops sending waves, and
+  when it runs out the wanted level is cleared and the units withdraw.
+- Native game police are suppressed while a Shrike police scene runs: the
+  `vise.spawn` filters reject hooked police spawns, and native officers or
+  police cars that still appear within 100 m of a wanted player are removed
+  (their car is taken with them; empty native police cars are swept by model;
+  Shrike's own crew and vehicles are excluded by handle).
+- Known limits: the game's own dispatch does not go through the hooked spawn
+  paths, so suppression is active removal; under sustained wanted stars the
+  game keeps trying to respawn and the log shows `john wick mode: removed ...
+  native police officer(s) and ... vehicle(s)` (throttled to 15 s, or 30 s when
+  only empty cars were removed), with occasional 30-50 ms hitches while
+  scanning. SWAT/NOOSE arrival can still take 20-50 s (spawn distance and
+  traffic) and the breather after wiping a wave is roughly 15-30 s (6 s regroup
+  + wave gap + driving in). Bystander 911 is suppressed within 300 m of an
+  active Shrike police scene by design; it resumes after the units leave.
+
 ## Coast Guard (BETA)
 
-Coast Guard boats live on the **Beta** tab alongside the optional tank: they
-have their own switch, `coast_guard` (on by default, marked experimental), on
-the **Beta** tab of the Shrike panel. Turn it off if a boat misbehaves.
+Coast Guard boats live on the **Beta** tab alongside the optional tank and John
+Wick mode: they have their own switch, `coast_guard` (on by default, marked
+experimental), on the **Beta** tab of the Shrike panel. Turn it off if a boat
+misbehaves.
 
 - A 911 police call made while you are in or beside the water, and a waypoint
   on water or on an island / far bank, sends a Coast Guard boat with two
@@ -395,12 +391,17 @@ including the BETA ones). Experimental options live on the **Beta** tab.
 - `coast_guard` (BETA): Coast Guard boats for water calls and water waypoints,
   patrolling and landing on dry ground. On by default; shown on the **Beta**
   tab.
+- `john_wick` (BETA): John Wick mode - infantry-only CQB response (no air or
+  tank, no patrol replacements, double SWAT/NOOSE waves every 3 s, closer
+  tactical drop-off), automatic dispatch on wanted stars, native police
+  suppression near the wanted player and a 20 s evade countdown that clears the
+  wanted level. Off by default; shown on the **Beta** tab.
 
 The Settings page in the Shrike app shows these as: Medic kneel, Fire hose,
 Water cannon, Tow contact, Fixed tow, Bystander 911, Auto EMS, Auto fire,
 Wanted stars, Waypoint assault, Crash exempt and K9 unit (6 rows a page, 2
 pages), plus **Reset all settings** and **About Shrike** pinned below the list.
-The Beta tab shows: Coast Guard and Tank.
+The Beta tab shows: Coast Guard, Tank and John Wick mode.
 
 ## Version, manifest and About
 
@@ -440,8 +441,16 @@ phone panel cannot open a browser.
   dispatch internals. The tank is off by default and controlled by the Tank
   support setting.
 - Scenes in different areas are separate incidents with their own lead, pool
-  and director; the director budgets at most 12 ground vehicles per scene (the
-  game refuses new cars near a full pool), and it never sends boats.
+  and director; the director budgets at most 12 ground vehicles per scene (14
+  in John Wick mode; the game refuses new cars near a full pool), and it never
+  sends boats.
+- John Wick mode is BETA (see above): native police suppression is active
+  removal rather than a real dispatch block, so expect `removed ...` log lines
+  and occasional short hitches while wanted; SWAT/NOOSE arrival and the
+  post-wave breather are still limited by spawn distance and traffic.
+- The first door request in a session reads the game's door table once (about
+  1,250 doors, spread over frames); the first snapshot can still hitch for a
+  moment (0.1-0.8 s observed), later requests use the cache.
 - Coast Guard is BETA: boat driving relies on `TASK_BOAT_MISSION` (mission
   type 4) with a fallback to `TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT`; on narrow
   rivers, piers and under bridges it can still misbehave. Turn it off on the

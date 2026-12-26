@@ -14,15 +14,20 @@ uses VISE 1.0.0's built-in natives `VISE::_LAW_*`, `VISE::_WEAPON_INFO_*` and
 3. Start the game. `vise.log` should contain `shrike: loaded, version 2.3.0`
    and the Shrike panel footer should read `v2.3.0`.
 
-Saved settings carry over; no setting was added, renamed or removed.
+Saved settings carry over. One setting is added: `john_wick` (**John Wick
+mode**, **Beta** tab, default **off**). No setting was renamed or removed. The
+**Beta** tab now holds three rows: Coast Guard, Tank and John Wick mode.
 
 | File | Change in 2.3.0 |
 | --- | --- |
 | `vise.mod.json` | `version` is now `2.3.0` |
-| `scripts/lib/core.luau` | VISE 1.0.0 wrappers: `law_state` / `wanted_state` (real wanted level, score, pursuers) and `weapon_heat_of` (group/carry-class classification for weapons missing from the table) |
-| `scripts/lib/main.luau` | wanted guard and wanted raises use the real law state (stars and pursuers); logs when the game refuses to take stars |
-| `scripts/lib/police.luau` | threat and armed checks use `weapon_heat_of`; wanted checks use `wanted_state` |
+| `scripts/lib/core.luau` | VISE 1.0.0 wrappers: `law_state` / `wanted_state` (real wanted level, score, pursuers), `weapon_heat_of` (group/carry-class classification for weapons missing from the table), `gps_route_length` (actual waypoint route length) and `navmesh_point` (closest ped-navmesh point); new setting `john_wick` (default off) |
+| `scripts/main.luau` | wanted guard and wanted raises use the real law state (stars and pursuers) and retry a refused raise briefly; GPS route and navmesh waypoint anchoring; closer tactical drop-off and John Wick wanted auto-dispatch, evade countdown and native police cleanup |
+| `scripts/lib/police.luau` | threat and armed checks use `weapon_heat_of`; wanted checks use `wanted_state`; John Wick director snapshot (wanted player counted as shooters/arms, no patrol replacements) and situational cover kept |
+| `scripts/lib/dispatch.luau` | waypoint survey uses GPS route length and the navmesh anchor; off-level road nodes count as unreachable (officers go in on foot); `vise.spawn` police filters for John Wick mode |
+| `scripts/lib/director.luau` | John Wick mode: no air/tank, no patrol replacements, double heavy waves every 3 s, +2 heavy target up to 8, 24 vans per scene, 14 ground slots, 6 s regroup; fleeing-suspects branch receives the John Wick flag |
 | `scripts/lib/doors.luau` | rewritten on the VISE 1.0.0 door table (`_DOOR_SNAPSHOT` / `_DOOR_GET_POS` / `_DOOR_GET_INFO`), cached positions, doors unlocked/opened by id; no object scanning |
+| `scripts/lib/phone_ui.luau` | John Wick mode row on the Beta tab; 911/Shrike tiles answer while a finished call screen is showing; per-action key debounce |
 
 Behaviour changes:
 
@@ -33,11 +38,22 @@ Behaviour changes:
   their game weapon group (`GROUP_RIFLE`, `GROUP_PISTOL`, ...) and carry class
   instead of defaulting to a plain gun.
 - Door handling uses the game's door table once (about 1,250 doors, cached
-  positions) instead of scanning nearby objects with itemsets; doors that are
-  not streamed in are picked up on the next rescan.
+  positions) instead of scanning nearby objects with itemsets; the first
+  snapshot can still hitch for a moment (0.1-0.8 s observed), and doors that
+  are not streamed in are retried on the next request.
+- Waypoint dispatch reads the actual GPS route length and the closest
+  ped-navmesh point; when the route is much longer than the straight line or
+  the nearest road node is on another level (an overpass), the car parks at the
+  road node and the crew walks in (or goes in on foot at the navmesh point).
+- John Wick mode (BETA, off by default) is experimental: native game police are
+  suppressed by active removal within 100 m of a wanted player (their cars are
+  taken with them, empty native police cars are swept, Shrike's own units are
+  excluded), so the log shows `john wick mode: removed ...` lines and short
+  hitches can occur; Bystander 911 is suppressed within 300 m of an active
+  Shrike police scene by design.
 
 Rollback: restore the 2.2.0 `packages/shrike/` folder; 2.2.0 runs on VISE
-0.9.x and 1.0.0.
+0.9.x and 1.0.0 and ignores the saved `setting_john_wick` entry.
 
 ## 2.1.0 -> 2.2.0 (in-place update)
 
@@ -286,6 +302,8 @@ The log prefix stays `shrike:` and the test export stays `vise.exports`
 | About page shows stale data | Edit `vise.mod.json` `meta`, run `python tools/sync_about.py`, then copy the updated `about.luau` into `packages/shrike/scripts/lib/`. |
 | Your own crashes are not reported | `Crash exempt` (`player_crash_exempt`) is on by default. Turn it off in Settings to let bystanders report your crashes; the player is never named as a suspect either way. |
 | A bystander crash sent police but no arrest | The other driver is only named when there is evidence (that vehicle damaged the victim, or it was moving fast). With no evidence the crew searches and secures like before. Check `vise.log` for `the other driver is the suspect`. |
+| John Wick mode still shows native cops or log spam | BETA limitation: the game's dispatch does not use the hooked spawn paths, so native officers/cars within 100 m of a wanted player are removed actively (`john wick mode: removed ...`, throttled to 15 s / 30 s). Turn `John Wick mode` off on the **BETA** tab to return to the game's own wanted response. |
+| First door interaction hitches for a moment | The door table (about 1,250 doors) is snapshotted once per session; later requests use the cache. |
 
 ### Uninstall
 
