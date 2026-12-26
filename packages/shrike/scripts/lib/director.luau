@@ -59,10 +59,13 @@ local CONFIG = {
 	backup_every_s = 20.0, -- between patrol replacements
 	-- John Wick mode (BETA, default off): infantry-only CQB. No air, no tank;
 	-- SWAT/NOOSE waves come faster and heavier (heavy target +2 up to
-	-- john_wick_heavy_max, wave gap 6 s, ground budget 14).
-	john_wick_wave_gap_s = 6.0,
+	-- john_wick_heavy_max, wave gap 3 s, two vans per wave, regroup 6 s,
+	-- ground budget 14, no patrol replacements: the slots go to SWAT/NOOSE).
+	john_wick_wave_gap_s = 3.0,
+	john_wick_regroup_s = 6.0,
 	john_wick_heavy_bonus = 2,
 	john_wick_heavy_max = 8,
+	john_wick_heavy_batch = 2,
 	john_wick_max_ground = 14,
 	-- Wipe: when the officers on scene drop to wipe_cops (from at least
 	-- wipe_from), the director holds everything for regroup_s so the next
@@ -83,6 +86,7 @@ type Plan = {
 	hold: boolean,
 	hold_reason: string?,
 	heavy: boolean,
+	heavy_count: number?,
 	heavy_role: string?,
 	wave: number?,
 	heavy_target: number?,
@@ -120,6 +124,7 @@ local function new_state()
 		pressure = 0.0,
 		peak = 0.0,
 		waves = 0,
+		wave_no = 0,
 		air_sent = 0,
 		tank_sent = 0,
 		last_heavy_at = -99.0,
@@ -196,13 +201,14 @@ function Director.step(state, s: Snapshot): Plan
 
 	-- Wipe: the officers on scene are gone while the fight is still on. Hold
 	-- the next wave for regroup_s so it goes in as one group.
+	local regroup_time = if jw then cfg.john_wick_regroup_s else cfg.regroup_s
 	if state.last_cops ~= nil and state.last_cops >= cfg.wipe_from and cops <= cfg.wipe_cops
 		and state.pressure >= cfg.pressure_swat and now >= state.regroup_until then
-		state.regroup_until = now + cfg.regroup_s
+		state.regroup_until = now + regroup_time
 		state.regrouped = (state.regrouped or 0) + 1
 		state.last_heavy_at = -99.0
 		state.last_patrol_at = -99.0
-		plan.event = string.format("director: officers wiped (%d left) - holding %d s to regroup", cops, math.floor(cfg.regroup_s))
+		plan.event = string.format("director: officers wiped (%d left) - holding %d s to regroup", cops, math.floor(regroup_time))
 	end
 	state.last_cops = cops
 	if now < state.regroup_until then
@@ -242,25 +248,37 @@ function Director.step(state, s: Snapshot): Plan
 		heavy_target = math.clamp(math.ceil(shooters / cfg.heavy_per_shooters), 1, cfg.heavy_max)
 	end
 	if state.pressure >= cfg.pressure_noose and heavy_target < 2 and shooters > 0 then heavy_target = 2 end
-	-- John Wick mode: any fight gets SWAT/NOOSE pouring in (+2 vans, faster waves).
-	if jw and shooters > 0 then
+	-- John Wick mode: a fight that already qualifies for heavy units gets +2 vans
+	-- and faster double waves. A lone suspect (below the heavy threshold) still
+	-- stays a patrol matter.
+	if jw and heavy_target > 0 then
 		heavy_target = math.clamp(heavy_target + cfg.john_wick_heavy_bonus, 1, cfg.john_wick_heavy_max)
 	end
 	local patrol_target = math.clamp(math.ceil(shooters / cfg.shooters_per_patrol) + 1, cfg.patrol_base, cfg.patrol_max)
 	-- Heavy vans get their ground slots first; patrols fill what is left.
-	local patrol_desired = math.clamp(math.min(patrol_target, max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
+	-- John Wick mode sends no patrol replacements: every slot goes to SWAT/NOOSE.
+	local patrol_desired = if jw then 0
+		else math.clamp(math.min(patrol_target, max_ground - heavy_target), cfg.patrol_base, cfg.patrol_max)
 	plan.heavy_target = heavy_target
 	plan.heavy_alive = active_heavy
 
-	-- Heavy wave: one van at a time, wave_gap_s apart, while fewer vans than
-	-- the target are on scene; a dead van frees its slot at once
-	-- (dead_heavies is already out of ground).
+	-- Heavy wave: wave_gap_s apart, while fewer vans than the target are on
+	-- scene; a dead van frees its slot at once (dead_heavies is already out of
+	-- ground). John Wick mode sends up to john_wick_heavy_batch vans together
+	-- (two vans = eight officers at once) instead of one at a time.
 	if active_heavy < heavy_target and state.waves < cfg.heavy_total_max and ground < max_ground
 		and now - state.last_heavy_at >= wave_gap then
+		local batch = 1
+		if jw then
+			batch = math.clamp(math.min(cfg.john_wick_heavy_batch, heavy_target - active_heavy,
+				max_ground - ground, cfg.heavy_total_max - state.waves), 1, cfg.john_wick_heavy_batch)
+		end
 		plan.heavy = true
-		state.waves += 1
+		plan.heavy_count = batch
+		state.waves += batch -- total vans sent (heavy_total_max cap)
+		state.wave_no = (state.wave_no or 0) + 1
 		state.last_heavy_at = now
-		plan.wave = state.waves
+		plan.wave = state.wave_no
 		plan.heavy_role = if (shooters >= cfg.shooters_noose or state.pressure >= cfg.pressure_noose
 				or (shooters > 0 and arms / shooters >= cfg.arms_noose_per_shooter))
 			then "noose" else "swat"

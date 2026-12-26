@@ -475,14 +475,14 @@ local function unit_poll(u: Unit, ped: string)
 			local driver = u.crew[1]
 			if foot then
 				u.phase, u.polls, u.since = "out", 0, C.time.now
-				M.scene_start(u, ped, ax, ay, az)
+				if u.scene == nil then M.scene_start(u, ped, ax, ay, az) end
 				log(string.format("police unit: crew %d of %d on foot at the waypoint", n, #u.crew_models))
 			elseif u.role == "air" then
 				call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", car :: string, false)
 				call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", car :: string, true, true, false)
 				call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car :: string)
 				u.phase, u.polls, u.since = "out", 0, C.time.now
-				M.scene_start(u, ped, ax, ay, az)
+				if u.scene == nil then M.scene_start(u, ped, ax, ay, az) end
 				P.heli_task(u, ax, ay, az + 28.0, 30.0)
 				u.doing = if u.distraction then "heading to waypoint" else "heading to you"
 				log(string.format("air unit: crew %d of %d, airborne and %s", n, #u.crew_models, u.doing))
@@ -599,7 +599,7 @@ local function unit_poll(u: Unit, ped: string)
 			log(string.format("%s unit (%s): on scene after %d s%s", svc.key, u.who or "",
 				math.floor(C.time.now - u.since), if tactical then string.format(" (%.0f m from you)", flat) else ""))
 			u.phase, u.polls, u.since = "out", 0, C.time.now
-			M.scene_start(u, ped, ax, ay, az)
+			if u.scene == nil then M.scene_start(u, ped, ax, ay, az) end
 			if gunner ~= nil then
 				u.scene.gunner = gunner
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end
@@ -914,6 +914,62 @@ local police_ignoring = false
 local calm_cops: { [string]: number } = {}
 local calm_log_at, calm_pull_log_at = -99.0, -99.0
 
+-- John Wick CQB (BETA): escape countdown while the player is out of the
+-- cordon, and the native-police spawn filter that keeps game-hook police
+-- spawns out of the nearby vehicle pool while a Shrike police scene runs.
+local cqb_evade_at: number? = nil
+local jw_call_at = -99.0
+local jw_cop_log_at = -99.0
+local spawn_stats_seen, spawn_stats_blocked = 0, 0
+local spawn_log_at = -99.0
+local spawn_filters: { any } = {}
+local spawn_seen_models: { [string]: boolean } = {}
+local spawn_seen_list: { string } = {}
+local spawn_seen_logged = 0
+
+local function native_police_filter(req: any): string?
+	if OPT.john_wick ~= true or req == nil then return nil end
+	-- Shrike's own VISE::_CREATE_* spawns have source "vise_native" and pass;
+	-- everything else that spawns a police model while a Shrike police scene
+	-- runs is blocked (native dispatch spawns arrive as source "game_hook").
+	if req.source == "vise_native" then return nil end
+	local raw = tostring(req.original_model or req.model or "")
+	-- Diagnostic: keep the first few non-Shrike spawn models of the session
+	-- so the log shows what the game actually spawns (kind:model).
+	if #spawn_seen_list < 12 then
+		local key = string.format("%s:%s", tostring(req.kind or "?"), string.upper(raw))
+		if not spawn_seen_models[key] then
+			spawn_seen_models[key] = true
+			table.insert(spawn_seen_list, key)
+		end
+	end
+	local num = tonumber(raw)
+	local known = num ~= nil and M.police_models[num] == true
+	if not known then known = M.police_models[string.upper(raw)] == true end
+	if not known then return nil end
+	local active = false
+	for _, u in pairs(units) do
+		if u.svc.key == "police" and u.phase ~= "gone" and u.phase ~= "leave" then
+			active = true
+			break
+		end
+	end
+	if not active then return nil end
+	return "block"
+end
+
+if type(vise.spawn) == "table" and type(vise.spawn.available) == "function" then
+	local ok_av, av = pcall(vise.spawn.available)
+	if ok_av and av == true then
+		pcall(vise.spawn.clear)
+		local okv, tv = pcall(vise.spawn.on_vehicle, native_police_filter, 0)
+		if okv and tv ~= nil and tv ~= false then table.insert(spawn_filters, tv) end
+		local okp, tp = pcall(vise.spawn.on_ped, native_police_filter, 0)
+		if okp and tp ~= nil and tp ~= false then table.insert(spawn_filters, tp) end
+		log(string.format("john wick mode: native police spawn filters ready (%d)", #spawn_filters))
+	end
+end
+
 local wanted_retry: { ped: string, lvl: number, at: number, tries: number }? = nil
 
 -- Raise the player's wanted level with the game's police actually responding:
@@ -972,6 +1028,135 @@ vise.on_tick(function(dt: number)
 					call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", wanted_retry.ped, wanted_retry.lvl)
 				end
 			end
+			-- John Wick CQB escape: once the player is more than 140 m from every
+			-- live officer of the cordon and no officer can see them, the director
+			-- stops sending waves and a 20 s evade countdown starts; when it runs
+			-- out the wanted level is cleared and the units withdraw. Coming back
+			-- into sight or range cancels the countdown.
+			if OPT.john_wick == true then
+				-- John Wick wanted takeover: the game's own dispatch is blocked in
+				-- this mode, so wanted stars without a 911 call get a Shrike
+				-- police scene on the player instead: the crew is told the player
+				-- is the assailant and the director scales SWAT/NOOSE to the stars.
+				local wl_jw = wanted_state(ped)
+				local player_police = false
+				for _, u in pairs(units) do
+					if u.svc.key == "police" and u.phase ~= "gone" and u.phase ~= "leave"
+						and u.incident ~= nil and u.incident.site == nil then
+						player_police = true
+						if wl_jw > 0 and u.scene ~= nil and u.scene.player_assault ~= true then
+							u.scene.player_assault = true
+							u.scene.player_attacked_at = C.time.now
+							if u.lead ~= false and u.role ~= "air" and u.role ~= "tank" then
+								log(string.format("john wick mode: wanted %d - the crew turns on the player", wl_jw))
+							end
+						end
+					end
+				end
+				if wl_jw > 0 and not player_police and C.time.now - jw_call_at >= 8.0 then
+					jw_call_at = C.time.now
+					local okj, whyj, _, uj = M.call_police()
+					if okj and uj ~= nil then
+						log(string.format("john wick mode: wanted %d with no unit out - police dispatched on the player", wl_jw))
+					else
+						log("john wick mode: wanted takeover call refused: " .. tostring(whyj))
+					end
+				end
+				local ex, ey = position(ped)
+				if ex ~= nil and ey ~= nil then
+					local near_units: { Unit } = {}
+					local nearest = math.huge
+					for _, u in pairs(units) do
+						if u.svc.key == "police" and u.phase ~= "gone" and u.phase ~= "leave" then
+							local crew_near = false
+							for _, o in u.crew do
+								if alive(o) then
+									local ox, oy = position(o)
+									if ox ~= nil and oy ~= nil then
+										local d = dist(ex, ey, ox, oy)
+										if d < nearest then nearest = d end
+										if d <= 600.0 then crew_near = true end
+									end
+								end
+							end
+							if crew_near then table.insert(near_units, u) end
+						end
+					end
+					local seen = false
+					if nearest > 140.0 then
+						for _, u in near_units do
+							for _, o in u.crew do
+								if alive(o) then
+									local ok_l, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", o, ped, true, false)
+									if ok_l and los == true then seen = true; break end
+								end
+							end
+							if seen then break end
+						end
+					end
+					local evading = #near_units > 0 and nearest > 140.0 and not seen
+					if evading then
+						if cqb_evade_at == nil then
+							cqb_evade_at = C.time.now
+							log("john wick mode: out of the cordon - 20 s to lose them")
+						end
+						for _, u in near_units do
+							if u.incident ~= nil then u.incident.evading = true end
+						end
+						local left = 20.0 - (C.time.now - cqb_evade_at)
+						if left <= 0.0 then
+							cqb_evade_at = nil
+							wanted_retry = nil
+							call("PLAYER::SET_PLAYER_WANTED_LEVEL", "h,i32->", ped, 0)
+							local gone = 0
+							for _, u in pairs(units) do
+								if u.svc.key == "police" and u.phase ~= "gone" and u.phase ~= "leave" then
+									M.finish(u, "the suspect got away")
+									gone += 1
+								end
+							end
+							for _, inc in C.incidents do inc.evading = false end
+							C.cqb_evade = nil
+							log(string.format("john wick mode: the suspect got away - wanted cleared, %d unit(s) withdrawn", gone))
+						else
+							C.cqb_evade = { left = left, at = cqb_evade_at }
+						end
+					else
+						if cqb_evade_at ~= nil then
+							cqb_evade_at = nil
+							log("john wick mode: back in contact - evade cancelled")
+						end
+						C.cqb_evade = nil
+						for _, inc in C.incidents do
+							if inc.evading == true then inc.evading = false end
+						end
+					end
+				end
+			elseif cqb_evade_at ~= nil or C.cqb_evade ~= nil then
+				cqb_evade_at = nil
+				C.cqb_evade = nil
+				for _, inc in C.incidents do inc.evading = false end
+			end
+			if OPT.john_wick == true and type(vise.spawn) == "table" and type(vise.spawn.stats) == "function"
+				and C.time.now - spawn_log_at >= 5.0 then
+				local ok_s, st = pcall(vise.spawn.stats)
+				if ok_s and type(st) == "table" then
+					local vs, vb = tonumber(st.vehicle_seen) or 0, tonumber(st.vehicle_blocked) or 0
+					local ps, pb = tonumber(st.ped_seen) or 0, tonumber(st.ped_blocked) or 0
+					if vs + ps ~= spawn_stats_seen or vb + pb ~= spawn_stats_blocked then
+						spawn_stats_seen, spawn_stats_blocked = vs + ps, vb + pb
+						spawn_log_at = C.time.now
+						log(string.format("john wick mode: spawn filter stats - vehicle %d seen/%d blocked, ped %d seen/%d blocked",
+							vs, vb, ps, pb))
+					end
+				end
+			end
+			if OPT.john_wick == true and spawn_seen_logged < #spawn_seen_list then
+				for i = spawn_seen_logged + 1, #spawn_seen_list do
+					log("john wick mode: game spawn seen " .. spawn_seen_list[i])
+				end
+				spawn_seen_logged = #spawn_seen_list
+			end
 			if OPT.tow then T.watch_your_car(ped) end
 			-- Snapshots: unit_poll can add a unit (backup, SWAT) or finish one.
 			-- Every unit has its own key now, so any finished unit is dropped.
@@ -1015,7 +1200,8 @@ vise.on_tick(function(dt: number)
 				local bx, by, bz = position(ped)
 				local game_cops: { string } = {}
 				if bx ~= nil and by ~= nil and bz ~= nil then
-					for _, p in C.people_near(bx, by, bz, 60.0, ped) do
+					local cop_r = if OPT.john_wick == true then 100.0 else 60.0
+					for _, p in C.people_near(bx, by, bz, cop_r, ped) do
 						if alive(p) and not live_officers[p] then
 							local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
 							if cop == true then game_cops[#game_cops + 1] = p end
@@ -1038,6 +1224,39 @@ vise.on_tick(function(dt: number)
 						raise_wanted(ped, 2)
 						wanted_c = 2
 						log("player attacked a game police officer: wanted level 2")
+					end
+				end
+				-- John Wick mode: the game's own dispatch spawns do not go through
+				-- the vise.spawn hooks (the log shows no non-vise spawn requests),
+				-- so native officers that do appear near the wanted player are
+				-- removed outright: only the Shrike crews fight the player.
+				if OPT.john_wick == true and wanted_c > 0 and #game_cops > 0 then
+					local removed = 0
+					for _, p in game_cops do
+						if alive(p) then
+							local okv, veh = call("PED::GET_VEHICLE_PED_IS_IN", "h,b->h", p, false)
+							M.free_script_entity(p)
+							removed += 1
+							if okv and type(veh) == "string" and valid(veh) then
+								local ours_in = false
+								for h in pairs(live_officers) do
+									local okv2, v2 = call("PED::GET_VEHICLE_PED_IS_IN", "h,b->h", h, false)
+									if okv2 and v2 == veh then ours_in = true; break end
+								end
+								if not ours_in then M.free_script_entity(veh) end
+							end
+						end
+					end
+					if removed > 0 then
+						if now_c - jw_cop_log_at >= 3.0 then
+							jw_cop_log_at = now_c
+							log(string.format("john wick mode: removed %d native police officer(s) near the player", removed))
+						end
+						local still: { string } = {}
+						for _, p in game_cops do
+							if alive(p) then still[#still + 1] = p end
+						end
+						game_cops = still
 					end
 				end
 				local calm = wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0
@@ -1150,8 +1369,10 @@ vise.on_tick(function(dt: number)
 										last_assault_at = now
 										local cur = wanted_state(ped)
 										local lvl = math.max(cur, if not alive(o) or dmg >= 20.0 then 3 else 2)
-										if lvl > cur then raise_wanted(ped, lvl) end
-										log(string.format("player attacked the medics/firefighters: wanted level %d", lvl))
+										if lvl > cur then
+											raise_wanted(ped, lvl)
+											log(string.format("player attacked the medics/firefighters: wanted level %d", lvl))
+										end
 									end
 									for _, v in active do
 										if v.svc.key == "police" and v.incident == u.incident and v.scene ~= nil then
@@ -1182,9 +1403,11 @@ vise.on_tick(function(dt: number)
 											last_assault_at = now
 											local cur = wanted_state(ped)
 											local lvl = math.max(cur, 2)
-											if lvl > cur then raise_wanted(ped, lvl) end
+											if lvl > cur then
+												raise_wanted(ped, lvl)
+												log(string.format("player attacked the responding officers: wanted level %d", lvl))
+											end
 											wanted_ok = lvl >= 1
-											log(string.format("player attacked the responding officers: wanted level %d", lvl))
 										else
 											local w2 = wanted_state(ped)
 											wanted_ok = w2 >= 1

@@ -375,6 +375,38 @@ local BUZZARD = "0x964E35F77D2E6F77"
 local AIR_SVC: Service = { key = "police", label = "Air support", detail = "helicopter", car = BUZZARD, preset = nil,
 	crew = { "0x6CDD53B4F85A54FC", HEAVY_MODELS[1], HEAVY_MODELS[2] }, seats = { -1, 0, 1 }, line = "police", done = "" }
 
+-- Every police car and officer model Shrike uses (the same game models the
+-- native dispatch spawns). Main.luau's John Wick spawn filter blocks native
+-- game-hook spawns of these while a Shrike police scene is running; Shrike's
+-- own VISE::_CREATE_* spawns (source "vise_native") pass through.
+local POLICE_MODELS: { [any]: boolean } = {}
+local function add_police_model(m: any)
+	if type(m) ~= "string" then return end
+	-- Key by numeric hash too: the spawn request may pad or format the hash
+	-- differently from the model list.
+	local n = tonumber(m)
+	if n ~= nil then POLICE_MODELS[n] = true end
+	POLICE_MODELS[string.upper(m)] = true
+end
+-- The default 911 police service (stanierg2 + OFFICERS): the same models the
+-- game's own dispatch uses for patrol cars and officers.
+for _, svc in SERVICES do
+	if svc.key == "police" then
+		add_police_model(svc.car)
+		for _, c in svc.crew do add_police_model(c) end
+	end
+end
+for _, ag in AGENCIES do
+	add_police_model(ag.car)
+	for _, o in ag.officers do add_police_model(o) end
+	for _, ride in ag.cars or {} do add_police_model(ride.car) end
+end
+add_police_model(RIOT)
+add_police_model(PATRIOT)
+for _, m in SWAT_MODELS do add_police_model(m) end
+for _, m in HEAVY_MODELS do add_police_model(m) end
+M.police_models = POLICE_MODELS
+
 local spawn_point: (Unit, number, number, number) -> boolean
 
 lua_send_extra = function(role: string, _target: any?, inc: any?)
@@ -1082,7 +1114,7 @@ local function bail_out(u: Unit, ped: string, px: number, py: number, pz: number
 		(if u.distraction then "the waypoint" else "you")))
 	u.walked = true -- the "left" check follows the crew, not the abandoned car
 	u.phase, u.polls, u.since = "out", 0, C.time.now
-	scene_start(u, ped, px, py, pz)
+	if u.scene == nil then scene_start(u, ped, px, py, pz) end
 	if stay_fire then u.scene.gunner = u.crew[1] end
 end
 
@@ -1320,7 +1352,7 @@ local function boat_poll(u: Unit, ped: string, ax: number, ay: number, az: numbe
 		end
 		log(string.format("coast guard: boat at %.0f m from the waypoint, crew going in on foot", flat))
 		u.phase, u.polls, u.since = "out", 0, C.time.now
-		scene_start(u, ped, sx, sy, sz)
+		if u.scene == nil then scene_start(u, ped, sx, sy, sz) end
 	elseif stuck >= 60 then
 		log(string.format("coast guard: the boat could not get going (%.0f m from the waypoint)", flat))
 		finish(u, "sailing off")

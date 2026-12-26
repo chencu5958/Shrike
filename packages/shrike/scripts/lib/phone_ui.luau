@@ -949,8 +949,11 @@ local function draw_settings_screen(w: number, h: number)
 			for i = 1, 5 do
 				Draw.rect(bx + (i - 1) * bp, by, bw, 22, if i <= tier then gold else dim)
 			end
-			Draw.text(tname, bx + 5 * bp + 6, by + 1, { size = 20, face = "bold",
-				color = if tier == 0 then rgb(0.62, 0.68, 0.78, 0.9)
+			local ev = C.cqb_evade
+			local evading = ev ~= nil and type(ev.left) == "number" and ev.left > 0
+			Draw.text(if evading then string.format("EVADING (%.0f s)", ev.left) else tname, bx + 5 * bp + 6, by + 1, { size = 20, face = "bold",
+				color = if evading then rgb(0.98, 0.82, 0.45, 0.98)
+					elseif tier == 0 then rgb(0.62, 0.68, 0.78, 0.9)
 					elseif tier <= 2 then rgb(0.75, 0.88, 1.0, 0.98)
 					elseif tier == 3 then rgb(0.98, 0.82, 0.45, 0.98)
 					else rgb(1.0, 0.58, 0.5, 0.98) })

@@ -1995,9 +1995,12 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
-		if med_down > 0 and (sc.med_log_at == nil or C.time.now - sc.med_log_at >= 10.0) then
-			sc.med_log_at = C.time.now
-			log(string.format("police unit: a medic or firefighter is down (%d down, %d hurt): treating it as a major offence", med_down, med_hurt))
+		if med_down > 0 then
+			local inc_m = u.incident
+			if inc_m ~= nil and (inc_m.med_log_at == nil or C.time.now - inc_m.med_log_at >= 10.0) then
+				inc_m.med_log_at = C.time.now
+				log(string.format("police unit: a medic or firefighter is down (%d down, %d hurt): treating it as a major offence", med_down, med_hurt))
+			end
 		end
 		local patrol_cars, patrol_alive, heavy_cars, dead_heavies, air, alive_cops = 0, 0, 0, 0, 0, 0
 		for _, v in C.units_in(u.incident, "police") do
@@ -2013,7 +2016,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					-- The tank is an optional last resort and not part of the ground pool.
 				elseif v.role == "swat" or v.role == "noose" then
 					heavy_cars += 1
-					if n == 0 then dead_heavies += 1 end
+					-- Only a van whose crew has actually been created and is all
+					-- down counts as dead; a unit still loading has an empty crew
+					-- table and was being counted as dead, which made the
+					-- director send a second double wave at once.
+					if n == 0 and #v.crew > 0 then dead_heavies += 1 end
 				else
 					patrol_cars += 1
 					patrol_alive += n
@@ -2039,7 +2046,16 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		-- matter: the game's own police handle the player, and Shrike does not
 		-- call SWAT, NOOSE, a tank or a helicopter after a 2-star player.
 		local wanted_now = wanted_state(ped)
-		local player_only = (#list == 0 and (sc.player_assault == true or wanted_now > 0))
+		-- John Wick mode: the game's own police are blocked at spawn, so Shrike
+		-- handles a wanted player itself. The wanted player counts as extra
+		-- shooters (one per star) with firepower, so the director escalates
+		-- patrol -> SWAT -> NOOSE with the wanted level instead of stopping at
+		-- "the game handles it".
+		local jw_wanted = if OPT.john_wick == true and sc.player_assault == true and wanted_now > 0
+			then math.max(1, wanted_now) else 0
+		local player_only = (OPT.john_wick ~= true) and (#list == 0 and (sc.player_assault == true or wanted_now > 0))
+		local shooter_n = #list + jw_wanted
+		local arms_n = arms + jw_wanted * 1.2
 		local gain = 0.0
 		if player_only then
 			if not sc.player_only_logged then
@@ -2050,6 +2066,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		else
 			gain = 1.0 + 0.6 * #list + arms + (if hit_now then 0.3 * hurt else 0.0) + 2.0 * down
 				+ 3.0 * med_down + 1.0 * med_hurt
+				+ (if jw_wanted > 0 then jw_wanted * 1.5 else 0.0)
 				+ (if #list > math.max(cops - down, 1) then 1.5 else 0.0)
 				+ (if crowd >= 3 then 0.5 else 0.0)
 				+ (if (sc.pressed_s or 0.0) >= 5.0 then 0.5 else 0.0)
@@ -2070,33 +2087,36 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		-- of shooters and their firepower, waves are spaced, air and the tank
 		-- come when the pressure justifies them, and after a wipe the next wave
 		-- holds to regroup and goes in together.
-		if not player_only and inc ~= nil then
+		if not player_only and inc ~= nil and inc.evading ~= true then
 			inc.director = inc.director or Dir.new()
 			local fleeing = 0
 			for _, l in inc.leads do
 				if C.time.now - l.at <= 75.0 and string.find(l.kind, "suspect") ~= nil then fleeing += 1 end
 			end
 			local plan = Dir.step(inc.director, {
-				now = C.time.now, dt = dt, shooters = #list, arms = arms, down = down, hurt = hurt,
+				now = C.time.now, dt = dt, shooters = shooter_n, arms = arms_n, down = down, hurt = hurt,
 				med_down = med_down, med_hurt = med_hurt,
 				heat = heat, cops = alive_cops, patrol_cars = patrol_cars, heavy_cars = heavy_cars,
 				dead_heavies = dead_heavies, ground = ground, air_cars = air, fleeing = fleeing, tank_ok = OPT.tank == true,
 				john_wick = OPT.john_wick == true,
 			})
 			if plan.event ~= nil then log("police unit: " .. plan.event) end
+			local ground_max = if OPT.john_wick == true then Dir.CONFIG.john_wick_max_ground else Dir.CONFIG.max_ground
 			if plan.heavy then
+				local batch = plan.heavy_count or 1
 				sc.heavy_waves = plan.wave
 				sc.heavy_at = C.time.now
 				sc.swat_at = C.time.now
 				sc.heavy_role = plan.heavy_role
-				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (vans %d/%d, ground %d/%d, cops %d)",
-					plan.pressure, #list, arms, down, if plan.heavy_role == "noose" then "NOOSE heavy unit" else "SWAT",
-					plan.wave, (plan.heavy_alive or 0) + 1, plan.heavy_target, ground, Dir.CONFIG.max_ground, alive_cops))
-				M.send_extra(plan.heavy_role, tgt, u.incident)
+				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): %s requested, heavy wave %d (%d van%s, vans %d/%d, ground %d/%d, cops %d)",
+					plan.pressure, shooter_n, arms_n, down, if plan.heavy_role == "noose" then "NOOSE heavy unit" else "SWAT",
+					plan.wave, batch, if batch == 1 then "" else "s", (plan.heavy_alive or 0) + batch, plan.heavy_target,
+					ground, ground_max, alive_cops))
+				for _ = 1, batch do M.send_extra(plan.heavy_role, tgt, u.incident) end
 			elseif plan.patrol then
 				sc.backup_at = C.time.now
 				log(string.format("police unit: pressure %.0f (%d shooters, %.1f arms, %d down): a patrol car requested (ground %d/%d, cops %d)",
-					plan.pressure, #list, arms, down, ground, Dir.CONFIG.max_ground, alive_cops))
+					plan.pressure, shooter_n, arms_n, down, ground, ground_max, alive_cops))
 				M.send_extra("backup", tgt, u.incident)
 			elseif plan.tank then
 				sc.tank_at = C.time.now
@@ -2688,9 +2708,11 @@ function P.lead_tick()
 			else
 				-- A finished scene ended normally; only an unfinished one is a loss.
 				if lead.scene ~= nil and not lead.scene.ended then old = lead end
-				-- The lead never reached a scene (drive failed, models failed):
-				-- the other units of this scene are still on their way or there.
-				if lead.scene == nil then lost = true end
+				-- The lead never reached a scene (drive failed, models failed), or
+				-- failed while driving in with an inherited scene (the finish
+				-- ended it): the other units of this scene are still on their way
+				-- or there.
+				if lead.scene == nil or lead.scene.ended then lost = true end
 				lead.lead = false
 				if lead.role == nil then lead.role = "spent" end
 				inc.lead = nil
@@ -2708,15 +2730,28 @@ function P.lead_tick()
 		if inc.orphan ~= nil then
 			local pick, pick_score = nil, 99
 			for _, u in C.units_in(inc, "police") do
-				if u ~= old and u.phase == "out" and u.role ~= "tank" and u.role ~= "air" and lead_alive(u) then
+				-- A crew already on scene takes over first; a unit still driving
+				-- in (or redeploying to this scene) with live people in the car
+				-- can take over too, so a wiped lead does not leave the scene
+				-- without a lead until the next wave dismounts.
+				if u ~= old and u.role ~= "tank" and u.role ~= "air" and lead_alive(u)
+					and (u.phase == "out" or u.phase == "drive" or u.phase == "redeploy") then
 					local score = 3
 					if u.role == "backup" or u.role == "earlier" then score = 1
 					elseif u.role == "swat" or u.role == "noose" then score = 2 end
+					if u.phase ~= "out" then score += 10 end
 					if score < pick_score then pick, pick_score = u, score end
 				end
 			end
-			if pick ~= nil and pick.scene ~= nil then
-				merge_scene(inc.orphan, pick.scene)
+			if pick ~= nil then
+				if pick.scene ~= nil then
+					merge_scene(inc.orphan, pick.scene)
+				else
+					-- Still on the way: it inherits the dead lead's scene now and
+					-- keeps running it when it gets out (the arrival scene_start
+					-- leaves an existing scene alone).
+					pick.scene = inc.orphan
+				end
 				inc.orphan = nil
 				pick.lead = true
 				inc.lead = pick
