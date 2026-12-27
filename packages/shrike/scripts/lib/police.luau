@@ -103,6 +103,11 @@ local HEAT_COOL = C.HEAT_COOL
 local ENGAGE_AGAIN_S = C.ENGAGE_AGAIN_S
 local RETARGET_S = C.RETARGET_S
 local STALL_S = C.STALL_S
+-- A man the fight task could not reach twice (behind a wall, or reported in
+-- interior coordinates) is left alone for this long, so the officer picks
+-- someone else or searches the building instead of being handed the same
+-- unreachable target every RETARGET_S.
+local COLD_S = 10.0
 local DRAW_M = C.DRAW_M
 local DRAW_AGAIN_S = C.DRAW_AGAIN_S
 local JOIN_M = C.JOIN_M
@@ -1136,7 +1141,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					local tp = list_pos[p]
 					if ox ~= nil and oy ~= nil and tp ~= nil then
 						local d = dist(ox, oy, tp[1], tp[2])
-						if d <= reach then
+						local cold = sc.cold ~= nil and (sc.cold[p] or 0.0) > C.time.now
+						if d <= reach and not cold then
 							table.insert(cands, { p = p, d = d, los = false,
 								ins = tp[3] ~= nil and inside_point(tp[1], tp[2], tp[3]) })
 						end
@@ -1216,15 +1222,31 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					local walk_x, walk_y, walk_z = nil, nil, nil
 					if inside_t then
 						local tid = interior_id_at(tp[1], tp[2], tp[3])
-						for _, sp in nearby_interiors(px, py, pz) do
-							if sp.id == tid then walk_x, walk_y, walk_z = sp.x, sp.y, sp.z break end
+						local spots = nearby_interiors(px, py, pz)
+						if tid > 0 then
+							for _, sp in spots do
+								if sp.id == tid then walk_x, walk_y, walk_z = sp.x, sp.y, sp.z break end
+							end
 						end
 						if walk_x == nil and dist(tp[1], tp[2], px, py) <= 45.0 then
 							walk_x, walk_y, walk_z = tp[1], tp[2], tp[3]
-						elseif walk_x == nil and not sc.far_logged then
-							sc.far_logged = true
-							if is_lead(u) then
-								log("police unit: a target is inside an interior that is not at the waypoint - not walking to its coordinates")
+						elseif walk_x == nil and #spots > 0 then
+							-- A ped inside an interior reports its position in the
+							-- interior's own space, so interior_id_at() finds nothing and
+							-- the match above never fires. The officer was then left with a
+							-- combat task on a man he cannot path to and fired at the wall
+							-- (the log's "target=38 m inside, shooting=false" for a whole
+							-- assault, SWAT and NOOSE included). Go to the nearest
+							-- enterable building at the scene instead: the game's own
+							-- navigation takes him through the door and the fight resumes
+							-- inside.
+							local sp = spots[1]
+							walk_x, walk_y, walk_z = sp.x, sp.y, sp.z
+							if not sc.far_logged then
+								sc.far_logged = true
+								if is_lead(u) then
+									log("police unit: a target is inside an interior whose coordinates do not match a building here - walking to the nearest entrance")
+								end
 							end
 						end
 					end
@@ -1297,12 +1319,42 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						-- Never re-issue a running task on the same target: that
 						-- restarts it and the AI never gets to aim and fire (the
 						-- trainer's fighter tick does the same check with task 21).
-						local stalled = since >= STALL_S and C.time.now - (off_of(sc, o).shot_at or -99) >= STALL_S
-						local retarget = off_of(sc, o).target ~= best
-						if retarget or (not fight_running and since >= ENGAGE_AGAIN_S)
-							or (fight_running and stalled and since >= RETARGET_S) then
-							off_of(sc, o).tasked = C.time.now
-							off_of(sc, o).target = best
+						local rec = off_of(sc, o)
+						local quiet = C.time.now - (rec.shot_at or -99)
+						local stalled = since >= STALL_S and quiet >= STALL_S
+						local retarget = rec.target ~= best
+						-- The counter only clears when he actually fires (or the target
+						-- changes): re-issuing the task resets `since`, so counting the
+						-- "stalled" window itself would never reach two.
+						if retarget or quiet < STALL_S then rec.stall_n = nil end
+						local stalled_now = fight_running and stalled and since >= RETARGET_S
+						if stalled_now then rec.stall_n = (rec.stall_n or 0) + 1 end
+						if stalled_now and (rec.stall_n or 0) >= 2 then
+							-- Two fight tasks on the same man and no shot: he is behind a
+							-- wall, or reported in interior coordinates the task cannot
+							-- path to. Re-issuing it every RETARGET_S was the loop that
+							-- left the crew standing at the wall ("fightTask=1
+							-- shooting=false target=226 m inside", zero shots in a whole
+							-- run). Cool him off, hand the officer to the search: a
+							-- searcher walks the building and finds him for real.
+							sc.cold = sc.cold or {}
+							local kept = 0
+							for k, until_at in sc.cold do
+								if until_at <= C.time.now then sc.cold[k] = nil else kept += 1 end
+							end
+							if kept > 32 then sc.cold = {} end
+							sc.cold[best] = C.time.now + COLD_S
+							rec.target = nil
+							rec.tasked = nil
+							rec.stall_n = nil
+							rec.searcher = true
+							rec.spot = nil
+							searchers[ok] = true
+							searchers_n += 1
+							call("TASK::CLEAR_PED_TASKS", "h,b->", ok, false)
+						elseif retarget or (not fight_running and since >= ENGAGE_AGAIN_S) or stalled_now then
+							rec.tasked = C.time.now
+							rec.target = best
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Native combat task handles cover, firing and closing in;
 							-- the old aiming-walk task often advanced without shooting.

@@ -1711,4 +1711,11 @@ vise.on_unload(function()
 	U.cleanup()
 end)
 
-log("loaded, version " .. VERSION)
+local vise_ver = if type(vise.version) == "function" then tostring(vise.version()) else "?"
+log(string.format("loaded, version %s (VISE %s)", VERSION, vise_ver))
+-- 2.4.0 reads the game's door table through vise.memory.read instead of the
+-- VISE::_DOOR_* natives (each of those is a 3-10 ms table walk). That API is
+-- 1.1.0+: say so once instead of failing quietly on an older host.
+if type(vise.memory) ~= "table" or type(vise.memory.read) ~= "function" then
+	log("Shrike 2.4.0 needs VISE 1.1.0 or newer (vise.memory.read is missing): door forcing is off")
+end

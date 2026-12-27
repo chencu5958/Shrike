@@ -1,5 +1,24 @@
 # Upgrading Shrike
 
+## 2.3.0 -> 2.4.0 (in-place update, VISE 1.1.0 required)
+
+2.4.0 keeps the same one-folder package layout, entry point and settings, but
+**requires VISE 1.1.0 or newer**. The door module reads the game's own door
+table with `vise.memory.read` (a few guarded reads a tick) instead of the
+`VISE::_DOOR_*` natives, which are a guarded walk of all 1,250 doors and cost
+3-10 ms per call. `vise.memory.read` does not exist in 1.0.x: on an older host
+the log says `Shrike 2.4.0 needs VISE 1.1.0 or newer (vise.memory.read is
+missing)` and door forcing stays off - the rest of the mod runs normally.
+
+1. Update VISE to 1.1.0 or newer, then close the game.
+2. Replace `packages/shrike/` with the new `shrike` folder: delete the old
+   `packages/shrike/` first, or unzip over it.
+3. Start the game. `vise.log` should show `loaded, version 2.4.0-Alpha (VISE
+   1.1.0)` and `doors: reading the game door table directly (128 groups, 1250
+   doors)`.
+
+Rollback: restore the 2.3.0 `packages/shrike/` folder; 2.3.0 runs on VISE 1.0.0+.
+
 ## 2.2.0 -> 2.3.0 (in-place update, VISE 1.0.0 required)
 
 2.3.0 keeps the same one-folder package layout, entry point and settings, but

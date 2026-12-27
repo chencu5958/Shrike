@@ -745,7 +745,12 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 			route_len = gps_route_length()
 		end
 	end
-	local route_far = route_len ~= nil and straight ~= nil and route_len > straight * 2.5 + 120.0
+	-- The route length is the player's own GPS route (slot 0, read only), not the
+	-- car's: a player who set the waypoint from far away, or whose route takes a
+	-- loop the car would not, made "route far" fire on an ordinary drive - the
+	-- car parked and the crew walked in from 40 m while the road ran right up to
+	-- the marker. Only a route several times the straight line counts now.
+	local route_far = route_len ~= nil and straight ~= nil and route_len > straight * 4.0 + 250.0
 	-- Closest walkable navmesh point to the marker (the game's own ped
 	-- navmesh): when the marker itself is off the navmesh (behind a wall, in a
 	-- closed yard, on a roof or the wrong side of an overpass) this is where
@@ -1059,8 +1064,12 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 		-- road within 45 m of an off-road marker used to be sent straight at
 		-- the marker and rammed the walls between; it now keeps following the
 		-- road to the node and walks the rest.
+		-- Short and slow: 13 m/s (47 km/h) straight at a marker 45 m out is what
+		-- put the first car through a hedge and into a tree. The straight task
+		-- ignores the road network, so it is only worth it for the last few
+		-- metres into a yard or a forecourt.
 		if u.distraction == true and not tow and not route_far and carx ~= nil and cary ~= nil
-			and dist(carx, cary, gx, gy) <= 45.0
+			and dist(carx, cary, gx, gy) <= 25.0
 			and target_off
 			and (nx == nil or ny == nil or at_node or dist(carx, cary, gx, gy) <= 18.0) then
 			local ggz = ground_z(gx, gy)
@@ -1073,7 +1082,7 @@ local function drive_to(u: Unit, x: number, y: number, z: number)
 			u.go_x, u.go_y = gx, gy
 			u.aim_x, u.aim_y = x, y
 			call("TASK::TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT", "h,h,v3,f32,f32,u32,b->",
-				driver, car, gx, gy, sz, 13.0, 3.0, 0, false)
+				driver, car, gx, gy, sz, 8.0, 3.0, 0, false)
 			return
 		end
 		-- A far target is handed to the game's own vehicle task, which pathfinds

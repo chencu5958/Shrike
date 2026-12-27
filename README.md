@@ -10,7 +10,7 @@
 <p align="center">
   <img alt="Fork of Help Me!" src="https://img.shields.io/badge/fork%20of-Help%20Me!-555?style=flat-square">
   <img alt="GTA VI 1.0.2.1" src="https://img.shields.io/badge/GTA%20VI-1.0.2.1-E81B2C?style=flat-square">
-  <img alt="VISE 1.0.0+" src="https://img.shields.io/badge/VISE-1.0.0%2B-2160F0?style=flat-square">
+  <img alt="VISE 1.1.0+" src="https://img.shields.io/badge/VISE-1.1.0%2B-2160F0?style=flat-square">
   <img alt="Luau package" src="https://img.shields.io/badge/Luau-package-2b3240?style=flat-square">
   <img alt="Pre-release" src="https://img.shields.io/badge/status-pre--release-f5a80f?style=flat-square">
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-2b3240?style=flat-square">
@@ -25,7 +25,7 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 > **2.4.0 - Alpha** — the core 911 response, scenes, director and VISE 1.0.0 integrations are tested. The **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
 >
-> **Requires GTA VI 1.0.2.1 and VISE 1.0.0+.** VISE 0.9.x is not supported.
+> **Requires GTA VI 1.0.2.1 and VISE 1.1.0+.** 2.4.0 reads the game's door table through `vise.memory.read`, which 1.0.x does not have. VISE 0.9.x is not supported.
 
 ## ✨ Features
 
@@ -41,9 +41,9 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 ## 📦 Install
 
-**Requirements:** GTA VI **1.0.2.1** on PC and [VISE](https://github.com/letilav0/VISE) **1.0.0 or newer**. Shrike 2.3.0 will not run on VISE 0.9.x.
+**Requirements:** GTA VI **1.0.2.1** on PC and [VISE](https://github.com/letilav0/VISE) **1.1.0 or newer** (2.4.0 uses `vise.memory.read` for the door table). Shrike 2.4.0 will not run on VISE 0.9.x or 1.0.x.
 
-1. Install VISE 1.0.0+ into your game folder (follow VISE's README).
+1. Install VISE 1.1.0+ into your game folder (follow VISE's README).
 2. Download `Shrike-2.3.0.zip` from the releases page.
 3. Unzip it into the VISE root so the file `packages/shrike/vise.mod.json` exists:
    ```
@@ -62,7 +62,7 @@ To uninstall, delete `packages/shrike/` (or move it to `packages/.disabled/shrik
 
 **From any 2.x version (2.2.0, 2.1.0, 2.0.0):**
 
-1. Update VISE to 1.0.0 or newer, then close the game.
+1. Update VISE to 1.1.0 or newer, then close the game.
 2. Delete the old `packages/shrike/` folder.
 3. Unzip `Shrike-2.3.0.zip` into the VISE root so `packages/shrike/vise.mod.json` exists.
 4. Start the game; `vise.log` should show `shrike: loaded, version 2.3.0` and the Shrike panel footer should read `v2.3.0`.
@@ -162,13 +162,13 @@ Defaults live in the `SETTINGS` block at the top of `packages/shrike/scripts/lib
 
 - **Shrike never deletes ambient world vehicles** (deleting them crashes the game); only its own script-created car and crew are removed when a unit finishes, and a unit that leaves under its own power is released to the game instead of deleted (it drives or flies off and becomes ambient traffic). A stuck unit gets out and walks; a car only counts as on scene at the scene's own height (no stopping on an overpass above the scene). Long drives relay in 120 m road hops.
 - **Pathing** uses the closest ped-navmesh point (`PATH::_FIND_CLOSEST_NAVMESH_POINT`) and the actual GPS route length, measured for every scene: the route is started in one of the low GPS slots a mod may use (2-7, only while the game reports it free), its radar drawing is switched off, and the slot is stopped again a frame or two later - the player's waypoint (slot 0) and the game's mission slot (slot 1) are never touched. Police cars drive the game's own route points when the game's point layout is recognised (the log line `gps route: N points` confirms it; `shrike.test "route"` probes it), which keeps them on the right side of rivers, barriers and overpasses. Off-level road nodes (an overpass) count as unreachable, so officers go in on foot; the GPS natives can report no route in some scenes, in which case the navmesh/road-node checks still apply.
-- **Doors** use the VISE 1.0.0 world door table (about 1,250 doors, snapshotted once per session, cached positions, unlocked/opened by id); the first snapshot can hitch for a moment (0.1-0.8 s observed), later requests use the cache.
+- **Doors** read the game's own door table (about 1,250 doors) directly through `vise.memory.read`, a few reads a tick, then unlock and open a door by id. The old route through the `VISE::_DOOR_*` natives cost 3-10 ms a call and is gone; nothing runs between requests.
 - **SWAT/NOOSE** advance by bounds; there are no standard CQB nodes to script from. The tank and helicopters are script-driven with the game's `TASK_*` natives and cannot be enrolled in the game's LAW AI without a native hook.
 - **John Wick mode** is BETA and was tuned from logs: native police suppression is active removal rather than a real dispatch block (expect `removed ...` log lines and occasional short hitches); SWAT/NOOSE arrival and the post-wave breather are still limited by spawn distance and traffic.
 - **Coast Guard** is BETA: boat driving relies on `TASK_BOAT_MISSION` with a straight-drive fallback; on narrow rivers, piers and under bridges it can still misbehave.
 - A roadless dry waypoint gets police on foot; fire, EMS and tow are not sent when no road is within reach.
 - About page links are display-only: the phone panel cannot open a browser. If the held phone entity is not found, the call works by sound only.
-- Only tested on GTA VI 1.0.2.1 with VISE 1.0.0.
+- Only tested on GTA VI 1.0.2.1 with VISE 1.1.0.
 
 ## 🛠️ Development
 
