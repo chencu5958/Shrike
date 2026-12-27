@@ -14,9 +14,11 @@ local function self_target(sc: any, o: string, ped: string, px: number, py: numb
 	-- other people in the fight; if the other shooters carry more firepower the
 	-- crew finishes them first, then deals with the player.
 	if sc.player_ok ~= true then return false end
-	local chasing = (sc.player_wanted or 0) > 0
 	local fresh = C.time.now - (sc.player_attacked_at or -99) <= 4.0
-	if not fresh and not chasing then return false end
+	-- Wanted only matters while he is still the one shooting: a wanted player
+	-- who stopped is not chased past the crowd that is actually firing.
+	local chasing = (sc.player_wanted or 0) > 0 and fresh
+	if not fresh then return false end
 	local ox, oy = position(o)
 	if ox == nil or oy == nil then return false end
 	local d = dist(ox, oy, px, py)

@@ -86,7 +86,14 @@ local function scan_shared_threats(u: Unit, ped: string, px: number, py: number,
 					if not hot then
 						for _, o in cops do
 							local _, on_them = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, o)
-							if on_them == true then hot = true; break end
+							if on_them == true then
+								hot = true
+								-- Someone is shooting at one of this scene's officers:
+								-- the scene records it so every crew opens up its range
+								-- and answers the shooter (see police.luau, reach).
+								inc.under_fire = now
+								break
+							end
 						end
 					end
 					if hot then

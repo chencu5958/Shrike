@@ -761,8 +761,15 @@ local function unit_poll(u: Unit, ped: string)
 				-- Below STUCK_M, or wedged against something (a gate, a fence) with
 				-- the engine pushing but barely any ground covered.
 				if moved < STUCK_M or (moved < 8.0 and type(speed) == "number" and speed <= 1.0) then
+					-- A waypoint car that stalls far out is not "blocked" - it took a
+					-- wrong street or rammed a wall. It used to be written off there
+					-- and the crew fought wherever it stopped ("blocked 169 m" in the
+					-- log); putting the car back on a street 40-90 m from the marker
+					-- and letting it drive in again is what keeps the assault at the
+					-- waypoint instead of in a random car park.
+					local far_wp = u.distraction == true and OPT.assault ~= false and flat > 60.0
 					if u.drive.repos ~= true and u.role ~= "tank" and u.role ~= "air"
-						and not (u.distraction == true and OPT.assault ~= false) then
+						and (not (u.distraction == true and OPT.assault ~= false) or far_wp) then
 						u.drive.repos = true
 						if M.reposition(u, ax, ay, az) then
 							u.drive.stalls = 0
@@ -791,7 +798,12 @@ local function unit_poll(u: Unit, ped: string)
 					-- A waypoint's road may be a long walk away; a normal call
 					-- keeps the 7f8ec85 walk limit (160 m).
 					local bail_m = if u.distraction == true then STUCK_WALK_M else 160.0
-					if u.drive.stalls >= bail_n and u.role ~= "tank" and u.role ~= "air" then
+					-- Getting out is only worth it near the marker: from 160 m out the
+					-- crew walked into a fight in the wrong place. A waypoint car this
+					-- far keeps driving (and is repositioned above) instead, until the
+					-- 3-minute timeout ends the unit.
+					local near_enough = u.distraction ~= true or flat <= 60.0
+					if u.drive.stalls >= bail_n and u.role ~= "tank" and u.role ~= "air" and near_enough then
 						-- Close to a fixed waypoint, get out and walk even when the
 						-- car sits at another height (a ramp/overpass beside the
 						-- marker): the crew's own navigation reaches the marker,
@@ -1113,7 +1125,9 @@ vise.on_tick(function(dt: number)
 	U.contact_tick()
 	U.call_tick()
 	U.tow_contact_tick()
+	local t_doors = C.perf_now()
 	Doors.tick()
+	C.perf("doors", t_doors)
 	poll_left -= dt
 	if poll_left <= 0 then
 		poll_left = 0.5
@@ -1597,11 +1611,13 @@ vise.on_tick(function(dt: number)
 		if #poll_units > 0 then
 			local ped_slot = me()
 			if ped_slot ~= nil then
+				local t_units = C.perf_now()
 				for i, u in poll_units do
 					if (i - 1) % 4 == poll_slot and u.phase ~= "gone" then
 						unit_poll(u, ped_slot)
 					end
 				end
+				C.perf("units", t_units)
 			end
 		end
 	end
@@ -1609,7 +1625,9 @@ end)
 
 if type(vise.on_tick) == "function" then
 	vise.on_tick(function(dt: number)
+		local t_draw = C.perf_now()
 		if type(dt) == "number" and dt > 0 and dt < 1 then U.call_draw(dt) else U.call_draw(0.016) end
+		C.perf("draw", t_draw)
 	end)
 end
 

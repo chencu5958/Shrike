@@ -734,6 +734,27 @@ C.NOTHING_S = NOTHING_S
 C.QUIET_AFTER_S = QUIET_AFTER_S
 C.MAX_SCENE_S = MAX_SCENE_S
 C.EMPTY_HANDLE = EMPTY_HANDLE
+
+-- Section timing for the next log: two clock reads per section, and one line
+-- when a section overruns the tick. Temporary diagnostics for the 200 ms
+-- hitch seen at waypoint assaults - delete once it is found.
+local perf_at: { [string]: number } = {}
+local PERF_MS = 3.0
+local function perf_now(): number
+	return vise.time.clock()
+end
+local function perf(name: string, t0: number)
+	local ms = (vise.time.clock() - t0) * 1000.0
+	if ms >= PERF_MS then
+		local last = perf_at[name]
+		if last == nil or C.time.now - last >= 2.0 then
+			perf_at[name] = C.time.now
+			log(string.format("perf: %s %.1f ms", name, ms))
+		end
+	end
+end
+C.perf_now = perf_now
+C.perf = perf
 C.GUN = GUN
 
 -- Every number the behaviour depends on, in one table (DESIGN.md, section 9

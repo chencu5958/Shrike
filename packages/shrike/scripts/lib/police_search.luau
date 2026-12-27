@@ -78,6 +78,47 @@ end
 -- anchors (you, where threats were last seen, shared leads) instead of all
 -- picking the same corner. If the spot is inside a building they go through
 -- the door to the exact 3D point and search room by room at that floor level.
+-- A perimeter post for an officer who cannot (or should not) go in: a spot on
+-- a ring around the building, facing it, held while the target stays inside.
+-- The angle is fixed per crew slot, so the posts do not shuffle about; the walk
+-- is re-issued only every 6 s, and once he is there he is simply turned at the
+-- building (no wandering, no fighting the walk task every poll).
+local function contain_post(u: Unit, o: string, contain: any): boolean
+	local sc = u.scene
+	local now = C.time.now
+	local rec = off_of(sc, o)
+	local idx, n = 1, 0
+	for i, p in u.crew do
+		if alive(p) then n += 1 end
+		if p == o then idx = i end
+	end
+	n = math.max(n, 1)
+	local ang = (idx - 1) * (math.pi * 2 / n) + 0.4
+	local px2 = contain.x + math.cos(ang) * 24.0
+	local py2 = contain.y + math.sin(ang) * 24.0
+	local s = rec.post
+	local ox, oy = position(o)
+	local there = ox ~= nil and oy ~= nil and dist(ox, oy, px2, py2) <= 6.0
+	-- Walk only when he is not on the post yet (and not more than once every 6 s,
+	-- so a walk that is under way is not restarted every poll); once there, just
+	-- keep him turned at the building.
+	if s == nil or (not there and now - s.at >= 6.0) then
+		rec.post = { x = px2, y = py2, at = now }
+		rec.spot = nil
+		call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, px2, py2, contain.z, 2.4, EMPTY_HANDLE, false, 0, -1.0)
+	elseif there then
+		call("TASK::TASK_TURN_PED_TO_FACE_COORD", "h,v3,i32->", o, contain.x, contain.y, contain.z, 2000)
+	end
+	return true
+end
+
+-- Every officer of this unit that is still outside the building holds a post.
+local function contain_poll(u: Unit, contain: any)
+	for _, o in u.crew do
+		if alive(o) and not inside_entity(o) then contain_post(u, o :: string, contain) end
+	end
+end
+
 local function search_poll(u: Unit, px: number, py: number, pz: number, only: { [string]: boolean }?)
 	local sc = u.scene
 	local now = C.time.now
@@ -181,7 +222,12 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 						local tx, ty = bx, by
 						for try = 0, 3 do
 							local ang = (gidx - 1) * (math.pi * 2 / n) + spin + try * 1.2 + math.random() * 0.4
-							local r = 1.2 + math.random() * 2.8
+							-- Room to room: the step grows with each pick (2-6 m, then
+							-- 8-14 m, then 14-18 m) so the officer walks the building
+							-- instead of circling within four metres of the doorway,
+							-- which is where every interior search used to end.
+							local step = (math.floor(now / SEARCH_TASK_S) + gidx) % 3
+							local r = 2.0 + step * 6.0 + math.random() * 4.0
 							local cx, cy = bx + math.cos(ang) * r, by + math.sin(ang) * r
 							tx, ty = cx, cy
 							if not officer_inside or inside_point(cx, cy, bz) then break end
@@ -504,6 +550,8 @@ end
 
 S.walk_direct = walk_direct
 S.search_poll = search_poll
+S.contain_poll = contain_poll
+S.contain_post = contain_post
 S.pursuit_poll = pursuit_poll
 S.wanted_poll = wanted_poll
 return S

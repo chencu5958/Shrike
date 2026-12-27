@@ -26,6 +26,8 @@ local DISTRACTION_FAR_M = C.DISTRACTION_FAR_M
 local Search = require("@/police_search")
 local walk_direct = Search.walk_direct
 local search_poll = Search.search_poll
+local contain_poll = Search.contain_poll
+local contain_post = Search.contain_post
 local pursuit_poll = Search.pursuit_poll
 local wanted_poll = Search.wanted_poll
 local Eng = require("@/police_engage")
@@ -43,7 +45,7 @@ C.need("police", M, "call_police", "mark_suspect", "send_extra", "send_key")
 C.need("police", Doors, "request")
 C.need("police", Dir, "CONFIG", "mark_cap", "new", "step")
 C.need("police", Scan, "HOT", "distraction_scan", "scan_shared_threats")
-C.need("police", Search, "pursuit_poll", "search_poll", "walk_direct", "wanted_poll")
+C.need("police", Search, "pursuit_poll", "search_poll", "walk_direct", "wanted_poll", "contain_poll", "contain_post")
 C.need("police", Eng, "COMBAT_DURATION", "COMBAT_FLAGS", "COMBAT_THREAT", "FIGHT_TASK", "mark_hostile", "self_target", "task_self_def")
 type Unit = any
 local log = C.log
@@ -118,6 +120,10 @@ local QUIET_AFTER_S = C.QUIET_AFTER_S
 local MAX_SCENE_S = C.MAX_SCENE_S
 local EMPTY_HANDLE = C.EMPTY_HANDLE
 local GUN = C.GUN
+-- How far an officer considers a target at all. The threat list itself keeps
+-- entries out to 130 m (a chase), but shooting at a man 80 m away through a
+-- crowd is not what a police officer does: pick from inside this.
+local ENGAGE_RANGE = 70.0
 
 -- Ready to fight, once: and they react to being attacked on their own.
 -- Threat flags for an officer's own fight task: heavies advance and shoot,
@@ -226,8 +232,12 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- with the player (the engine's wanted response can latch onto a wanted
 	-- player on its own). Pull such officers off and back to the unit's job.
 	if sc.player_assault ~= true then
-		local wl_now2 = wanted_state(ped)
-		if wl_now2 == 0 then
+		-- These peds are in the COP group, so the engine's own wanted AI reacts
+		-- to a wanted player by itself - which is how a wanted player who never
+		-- fired a shot got shot at while the real shooters were ignored. Blocking
+		-- is on for every officer unless the player actually attacked this crew;
+		-- the script's threat list still tasks them normally.
+		do
 			local off_n = 0
 			for _, o in u.crew do
 				if alive(o) then
@@ -247,12 +257,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 			sc.calm = true
 			if off_n > 0 and is_lead(u) then
-				C.log_every(sc, 5.0, "police unit: no wanted level - officers pulled off the player")
-			end
-		elseif sc.calm == true then
-			sc.calm = nil
-			for _, o in u.crew do
-				if alive(o) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o :: string, false) end
+				C.log_every(sc, 5.0, "police unit: officers pulled off the player")
 			end
 		end
 	end
@@ -313,7 +318,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	if u.role == "tank" then return tank_poll(u, ped, px, py, pz) end
 	if u.role == "air" then return air_poll(u, ped, px, py, pz) end
 	auto_support(u, sc, px, py, pz)
+	local t_scan = C.perf_now()
 	scan_shared_threats(u, ped, px, py, pz)
+	C.perf("scan", t_scan)
 	-- Self-defence range is measured from the real player even for a unit whose
 	-- scene anchor is a distant waypoint.
 	local spx, spy = px, py
@@ -350,10 +357,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 		end
-		-- Regular doors around the waypoint: let the shared door pool unlock
-		-- and open closed ones (unsupported doors such as sliding track gates
-		-- are skipped there and left to the crew's navigation instead).
-		if u.polls % 20 == 0 then Doors.request(px, py, pz, 45.0) end
+		-- The door nearest the waypoint: one _DOOR_FIND_NEAREST lookup, not a
+		-- sweep of the whole 1250-door table. A wide radius was pointless now
+		-- that the lookup returns a single door, and the officers ask again at
+		-- their own feet (4-12 m) when they stall at a doorway.
+		if u.polls % 20 == 0 then Doors.request(px, py, pz, 15.0) end
 	end
 	-- Assault diagnostics: every 10 s say how many targets the unit holds and
 	-- what its officers' fight task state is (running / none) and if they fire.
@@ -494,7 +502,11 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		local pheat = if type(pw) == "number" then math.max(weapon_heat_of(pw), 1.2) else 1.2
 		local _, pshoot = call("PED::IS_PED_SHOOTING", "h->b", ped)
 		if pshoot == true then pheat += 1.0 end
-		sc.player_ok = (#list == 0) or (pheat >= arms)
+		-- ... and only while he is the one doing the shooting: a wanted player
+		-- who stopped (or never started) is not the priority while a crowd of
+		-- shooters is still firing - the crew clears them first, then comes back.
+		local fresh_hit = C.time.now - (sc.player_attacked_at or -99) <= 8.0
+		sc.player_ok = fresh_hit and ((#list == 0) or (pheat >= arms))
 	end
 	-- Weapons in hand when a fight is on: scripted patrol officers spawn with
 	-- the gun holstered, so the combat task alone left them empty-handed. Draw
@@ -690,7 +702,41 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				u.doing = "chasing in the car"
 				return true
 			end
+			-- The fight was inside this building: the officers outside hold a
+			-- perimeter facing it (a real response covers the exits, it does not
+			-- walk the street), and only the ones who are already inside search
+			-- the building. 20 s after the last contact it goes back to a sweep.
+			-- The first officer found inside gives the perimeter its centre, so the
+			-- ring also forms when the crew walked in through the search pass rather
+			-- than through the fight branch (the log showed "searching inside a
+			-- building" with nobody holding the outside).
+			if sc.contain == nil or C.time.now - sc.contain.at > 20.0 then
+				for _, o in u.crew do
+					if alive(o) and inside_entity(o) then
+						local ix, iy, iz = position(o)
+						if ix ~= nil and iy ~= nil then
+							sc.contain = { x = ix, y = iy, z = iz or 0.0, at = C.time.now }
+						end
+						break
+					end
+				end
+			end
+			local contain = sc.contain
+			if contain ~= nil and C.time.now - contain.at <= 20.0 then
+				contain_poll(u, contain)
+				local inside_set: { [string]: boolean } = {}
+				for _, o in u.crew do
+					if alive(o) and inside_entity(o) then inside_set[o :: string] = true end
+				end
+				local t_search = C.perf_now()
+				if next(inside_set) ~= nil then search_poll(u, px, py, pz, inside_set) end
+				C.perf("search", t_search)
+				u.doing = "holding the perimeter"
+				return true
+			end
+			local t_search = C.perf_now()
 			search_poll(u, px, py, pz)
+			C.perf("search", t_search)
 			u.doing = if sc.acted then "searching" else "looking around"
 			return true
 		end
@@ -1009,6 +1055,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	local tflags = threat_flags_for(u.role)
 	local searchers: { [string]: boolean } = {}
 	local searchers_n = 0
+	-- Which threat each officer took this poll, so the unit spreads out
+	-- over the crowd instead of all picking the same nearest man.
+	sc.taken = {}
 	local live_i = 0
 	for i, o in u.crew do
 		if alive(o) then
@@ -1070,27 +1119,71 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					off_of(sc, ok).spot = nil
 				end
 				local ox, oy, oz = position(ok)
-				local best, best_d = nil, math.huge
-				local cands: { { p: string, d: number } } = {}
+				-- Candidates: every threat in reach, nearest first. A target inside a
+				-- building only counts when nothing is left outside; an officer already
+				-- inside keeps working the inside ones.
+				-- Under fire the reach opens up: an officer who is being shot at
+				-- answers the shooter out to 120 m instead of keeping to the 70 m he
+				-- uses for picking a target out of a crowd. Two triggers: an officer
+				-- of this crew was hit (sc.pressed_s), or the sweep saw someone in
+				-- combat with an officer of the scene (inc.under_fire) - the shooter
+				-- does not have to land a hit first. Inside 70 m nothing changes.
+				local shot_at = u.incident ~= nil
+					and C.time.now - (u.incident.under_fire or -99.0) <= 6.0
+				local reach = if shot_at or (sc.pressed_s or 0.0) > 0.0 then 120.0 else ENGAGE_RANGE
+				local cands: { { p: string, d: number, ins: boolean, los: boolean } } = {}
 				for _, p in list do
 					local tp = list_pos[p]
 					if ox ~= nil and oy ~= nil and tp ~= nil then
 						local d = dist(ox, oy, tp[1], tp[2])
-						table.insert(cands, { p = p, d = d })
-						if d < best_d then best, best_d = p, d end
+						if d <= reach then
+							table.insert(cands, { p = p, d = d, los = false,
+								ins = tp[3] ~= nil and inside_point(tp[1], tp[2], tp[3]) })
+						end
 					end
 				end
-				-- Spread officers across different threats instead of all piling on
-				-- one, but keep an officer's target while it is still an active
-				-- threat: swapping as threats jostle re-issues the combat task and
+				table.sort(cands, function(a: any, b: any): boolean return a.d < b.d end)
+				if not inside_entity(ok) then
+					local outside: { any } = {}
+					for _, c in cands do
+						if not c.ins then table.insert(outside, c) end
+					end
+					if #outside > 0 then cands = outside end
+				end
+				-- Line of sight decides: a man who can be shot now beats a nearer one
+				-- behind a wall. Checked for the nearest four only (one native each; the
+				-- log's 39-threat crowd would make a full check expensive).
+				for idx = 1, math.min(#cands, 4) do
+					local _, los = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", ok, cands[idx].p, true, true)
+					cands[idx].los = los == true
+				end
+				-- The nearest visible target nobody else in the unit has taken this poll,
+				-- then the nearest at all. Spread by distance, not by crew slot: the old
+				-- slot order handed a man the second-farthest threat while the shooter in
+				-- front of him was left alone.
+				local pick = nil
+				for _, want_los in { true, false } do
+					if pick == nil then
+						for _, c in cands do
+							if c.los == want_los and sc.taken[c.p] ~= true then pick = c; break end
+						end
+					end
+				end
+				if pick == nil and #cands > 0 then pick = cands[1] end
+				-- Stickiness: hold the old target while it is still a visible pick within
+				-- 8 m of the best one. Swapping every poll re-issues the combat task and
 				-- the officer never gets to fire.
 				local keep = off_of(sc, ok).target
-				if keep ~= nil and sc.threats[keep] ~= nil then
-					best = keep
-				elseif #cands > 1 then
-					table.sort(cands, function(a: any, b: any): boolean return a.d < b.d end)
-					best = cands[((i - 1) % #cands) + 1].p
+				if keep ~= nil and pick ~= nil and keep ~= pick.p and sc.threats[keep] ~= nil then
+					for _, c in cands do
+						if c.p == keep and c.d <= pick.d + 8.0 and c.los == pick.los then
+							pick = c
+							break
+						end
+					end
 				end
+				local best = if pick ~= nil then pick.p else nil
+				if best ~= nil then sc.taken[best] = true end
 				if best == ped then best = nil end
 				if best ~= nil then
 					local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", o)
@@ -1135,11 +1228,30 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							end
 						end
 					end
-					if walk_x ~= nil and not officer_in
+					-- Only a contact team goes through the door: the heavies always,
+					-- and the first patrol officer of the crew (a two-man patrol
+					-- still has one man going in). The rest hold the perimeter
+					-- instead of stacking up in the doorway - the old behaviour sent
+					-- every officer of every unit into the same doorway, where they
+					-- stood in each other's way while the building was never cleared.
+					local first_alive = nil
+					for ii, oo in u.crew do
+						if alive(oo) then first_alive = ii; break end
+					end
+					local holds_post = inside_t and walk_x ~= nil and not officer_in
+						and tflags == 0 and i ~= first_alive and not inside_entity(ok)
+					if holds_post then
+						sc.contain = { x = walk_x, y = walk_y, z = walk_z, at = C.time.now }
+						contain_post(u, ok, sc.contain)
+						off_of(sc, ok).target = nil
+					elseif walk_x ~= nil and not officer_in
 						and (ox == nil or oy == nil or dist(ox, oy, walk_x, walk_y) > 4.0) then
 						if C.time.now - (off_of(sc, o).tasked or -99) >= 2.0 then
 							off_of(sc, o).tasked = C.time.now
 							off_of(sc, o).walk_at = C.time.now -- walking in, not a stalled fight (see stuck_search)
+							-- The fight is inside this building: the officers who do not go in
+							-- hold a perimeter around it instead of walking the street.
+							sc.contain = { x = walk_x, y = walk_y, z = walk_z, at = C.time.now }
 							off_of(sc, o).target = nil
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Progress check: a walk that is not closing the distance
@@ -1161,6 +1273,12 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 								sc.walk_from[o] = { x = ox or 0.0, y = oy or 0.0, at = C.time.now }
 							end
 							if stalled and (sc.walk_try or 0) >= 2 and best ~= nil then
+								-- Breach: the walk in stalled twice, so force the doors
+								-- right at his feet once more, turn him at the doorway
+								-- and send him at the target itself - the game's own
+								-- navigation shoulders the door on the way through.
+								Doors.request(ox or walk_x, oy or walk_y, (oz or walk_z) - 1.0, 4.0)
+								call("TASK::TASK_TURN_PED_TO_FACE_COORD", "h,v3,i32->", o, walk_x, walk_y, walk_z, 1500)
 								call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, best, -1, 2.6, 4.0)
 							else
 								-- Ask for the doors at the doorway that actually blocks
@@ -1188,7 +1306,13 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Native combat task handles cover, firing and closing in;
 							-- the old aiming-walk task often advanced without shooting.
-							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, COMBAT_FLAGS, tflags, COMBAT_DURATION, 0)
+							-- A patrol officer with a visible man in his face advances and
+							-- shoots instead of looking for cover: the cover flags made a
+							-- patrol pair stand behind the car while the shooter walked up
+							-- (the log's "shooting=false gun" lines). Heavies already
+							-- advance; a patrol pair keeps cover beyond 15 m.
+							local tf = if tflags == 0 and pick ~= nil and pick.d <= 15.0 then COMBAT_THREAT else tflags
+							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, COMBAT_FLAGS, tf, COMBAT_DURATION, 0)
 						end
 					end
 				end
