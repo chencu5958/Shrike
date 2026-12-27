@@ -1,0 +1,10 @@
+[package]
+name = "vise-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generates the Rust VISE C ABI bindings from a VISE checkout"
+
+[[bin]]
+name = "vise-sync"
+path = "src/main.rs"
