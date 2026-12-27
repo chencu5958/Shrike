@@ -117,7 +117,11 @@ local function scan_shared_threats(u: Unit, ped: string, px: number, py: number,
 		local alert_cand: { { p: string, d: number } } = {}
 		local function alert_people(ax2: number, ay2: number, az2: number)
 			for _, p in people_near(ax2, ay2, az2, 35.0, ped) do
-				if alive(p) and alert_seen[p] == nil then
+				-- A man on the ground (dead or dying) is not re-marked on every
+				-- sweep: doing so put him straight back into the threat list the
+				-- unit had just cleared, and the crew never stopped shooting long
+				-- enough to search the building.
+				if alive(p) and not C.downed(p) and alert_seen[p] == nil then
 					local _, cop = call("PED::_IS_PED_A_COP", "h->b", p)
 					if cop ~= true then
 						alert_seen[p] = true

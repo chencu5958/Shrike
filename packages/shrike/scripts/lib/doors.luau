@@ -71,6 +71,7 @@ local doors: { [any]: Door } = {}
 local door_list: { Door } = {}
 local opened_ids: { [any]: boolean } = {}
 local force_logged = false
+local empty_logged = false
 local pending: { Door } = {}
 local open_ok = 0
 local open_fail = 0
@@ -93,6 +94,15 @@ local function num(v: any): number?
 	if hex:sub(1, 2) == "0x" or hex:sub(1, 2) == "0X" then hex = hex:sub(3) end
 	local n = tonumber(hex, 16)
 	return n
+end
+
+-- Luau's buffer library stops at 32 bits: there is no buffer.readu64, and
+-- calling one is what killed the tick ("doors.luau:147: attempt to call a nil
+-- value") and with it the whole mod - the Shrike app never registered, while
+-- the 911 tile from the earlier load stayed on the phone. A u64 is two u32
+-- words, little endian.
+local function u64(buf: any, off: number): number
+	return buffer.readu32(buf, off) + buffer.readu32(buf, off + 4) * 4294967296.0
 end
 
 local function mem(addr: number, size: number): any
@@ -144,24 +154,40 @@ local function mem_init(now: number): boolean
 	end
 	group_count = buffer.readu32(hdr, 0)
 	local door_count = buffer.readu32(hdr, 4)
-	groups_addr = buffer.readu64(hdr, 8)
+	groups_addr = u64(hdr, 8)
 	local pow2 = group_count > 0 and bit32.band(group_count, group_count - 1) == 0
 	if not pow2 or group_count > 16384 or door_count == 0 or door_count > 16384 or groups_addr < 0x10000 then
 		log(string.format("doors: the door table header looks wrong (groups %d, doors %d), forcing doors is off",
 			group_count, door_count))
 		return false
 	end
-	local ph = mem(base + OBJ_POOL_RVA, 0x38)
+	-- Two levels: the RVA holds a pointer to the pool object, and the pool
+	-- header starts at that pointer (read_pool_header_with_reader does the same).
+	local pp = mem(base + OBJ_POOL_RVA, 8)
+	if pp == nil then
+		log("doors: the object pool pointer did not read, forcing doors is off")
+		return false
+	end
+	local pool_ptr = u64(pp, 0)
+	if pool_ptr < 0x10000 then
+		log("doors: the object pool pointer is empty, forcing doors is off")
+		return false
+	end
+	local ph = mem(pool_ptr, 0x38)
 	if ph == nil then
 		log("doors: the object pool header did not read, forcing doors is off")
 		return false
 	end
-	pool_storage = buffer.readu64(ph, 0)
+	pool_storage = u64(ph, 0)
 	pool_stride = buffer.readu32(ph, 8)
 	pool_cap = buffer.readu32(ph, 12)
-	if pool_storage < 0x10000 or pool_stride < 0x80 or pool_stride > 0x4000
+	local pool_slots = u64(ph, 0x28)
+	local pool_mask = buffer.readu32(ph, 0x30)
+	if pool_storage < 0x10000 or pool_slots < 0x10000 or pool_mask == 0
+		or pool_stride < 0x80 or pool_stride > 0x4000
 		or pool_cap == 0 or pool_cap > 65536 then
-		log("doors: the object pool header looks wrong, forcing doors is off")
+		log(string.format("doors: the object pool header looks wrong (storage 0x%X, stride %d, cap %d, mask 0x%X), forcing doors is off",
+			pool_storage, pool_stride, pool_cap, pool_mask))
 		return false
 	end
 	snapshot_at = now
@@ -186,8 +212,8 @@ local function mem_step(now: number)
 				for s = 0, SLOTS_PER_GROUP - 1 do
 					local ctrl = buffer.readu8(g, s)
 					if bit32.band(ctrl, 0x80) == 0 then
-						local id = buffer.readu64(g, 16 + s * 16)
-						local rec = buffer.readu64(g, 16 + s * 16 + 8)
+						local id = u64(g, 16 + s * 16)
+						local rec = u64(g, 16 + s * 16 + 8)
 						if id ~= 0 and rec > 0x10000 and ctrl == bit32.band(id, 0x7F) then
 							table.insert(list, { id = id, rec = rec })
 						end
@@ -199,8 +225,17 @@ local function mem_step(now: number)
 				phase = "done"
 				return
 			end
-			local e = list[li]
+			-- The first tick of this phase read list[li] while li was still at
+			-- its 0 start: list[0] is nil in Lua, so every session died with
+			-- "attempt to index nil with 'rec'" the moment the group walk
+			-- finished, and the pcall turned that into doors-off for the whole
+			-- game while the log said the table itself read fine.
 			li += 1
+			local e = list[li]
+			if e == nil then
+				phase = "done"
+				return
+			end
 			local r = mem(e.rec, 0xF0)
 			reads += 1
 			if r ~= nil then
@@ -294,6 +329,21 @@ local function run_job(a: any)
 			end
 		end
 	end
+	if checked == 0 and not empty_logged then
+		empty_logged = true
+		local nd = math.huge
+		local nx, ny = 0.0, 0.0
+		for _, d in door_list do
+			local dd = (d.x - a.x) * (d.x - a.x) + (d.y - a.y) * (d.y - a.y)
+			if dd < nd then nd, nx, ny = dd, d.x, d.y end
+		end
+		if nd < math.huge then
+			log(string.format("doors: no tracked door within %.0f m of (%.0f, %.0f) - the nearest is %.0f m away at (%.0f, %.0f); this area has no doors in the table",
+				a.r, a.x, a.y, math.sqrt(nd), nx, ny))
+		else
+			log("doors: the door list is empty - the table walk found no records")
+		end
+	end
 	log(string.format("doors: checked %d door(s) within %.0f m near (%.0f, %.0f): %d closed, %d opened",
 		checked, a.r, a.x, a.y, closed, opened_n))
 end
@@ -349,7 +399,31 @@ local function verify_pending(now: number)
 	end
 end
 
-function D.tick()
+-- Door points near a spot, nearest first, capped. The search walks them as
+-- explicit waypoints: the interior probe only ever held one point per
+-- building, so a corridor with eight doors got one visit and the rest were
+-- never looked at. Pure math over the list already read off the game's door
+-- table - no natives, no extra reads.
+function D.near(x: number, y: number, z: number, r: number, limit: number)
+	if ok_mem ~= true or phase ~= "done" or #door_list == 0 then return {} end
+	local out: { Door } = {}
+	local r2 = r * r
+	for _, d in door_list do
+		local dx, dy, dz = d.x - x, d.y - y, d.z - z
+		if dx * dx + dy * dy + dz * dz <= r2 then table.insert(out, d) end
+	end
+	table.sort(out, function(a: Door, b: Door): boolean
+		local da = (a.x - x) * (a.x - x) + (a.y - y) * (a.y - y)
+		local db = (b.x - x) * (b.x - x) + (b.y - y) * (b.y - y)
+		return da < db
+	end)
+	while #out > limit do table.remove(out) end
+	return out
+end
+
+local failed_logged = false
+
+local function tick_once()
 	local now = C.time.now
 	calls = 0
 	reads = 0
@@ -379,6 +453,18 @@ function D.tick()
 	if active ~= nil and (phase == "done" or now - active.since >= 2.0) then
 		run_job(active)
 		active = nil
+	end
+end
+
+-- A crash in here used to stop the on_tick handler for the whole mod (VISE
+-- stops the handler on an error), which is how a door bug took the phone app
+-- down with it. Swallow it, say so once, and leave door forcing off.
+function D.tick()
+	local ok, err = pcall(tick_once)
+	if not ok and not failed_logged then
+		failed_logged = true
+		ok_mem = false
+		log("doors: the door module failed (" .. tostring(err) .. "); forcing doors is off this session")
 	end
 end
 

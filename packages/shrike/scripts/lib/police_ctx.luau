@@ -292,24 +292,55 @@ end
 -- of trusting that answer - that is why the crew kept reading NO GUN and never
 -- fired even after the give.
 local function draw_weapon(o: string, heavy: boolean?): boolean
+	-- What this crew was given wins over "best": the game ranks a pistol above
+	-- the patrol shotgun, so a man carrying both always drew the pistol. Only a
+	-- ped with no record (a heavy handed a whole tactical collection) asks the
+	-- game.
+	local have = given_weapon[o]
+	if have ~= nil then
+		-- The record says one thing, the ped may say another: a weapon knocked
+		-- loose in a brawl leaves the record behind, and draw_weapon then kept
+		-- "selecting" a gun he did not own and returned true - the officer
+		-- fought the rest of the call unarmed (a whole assault of
+		-- "gun (not in hand)" in this log). Verify ownership, and on a miss
+		-- drop the record and fall through to best-weapon and a fresh give.
+		local okh, has = call("WEAPON::HAS_PED_GOT_WEAPON", "h,u32,b->b", o, have, false)
+		if okh and has == true then
+			arm_at[o] = C.time.now
+			call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, have, true, 0, false, false, 0)
+			return true
+		end
+		drop_weapon(o)
+	end
 	local ok, w = call("WEAPON::GET_BEST_PED_WEAPON", "h,b->u32", o, false)
 	if ok and type(w) == "number" and w ~= 0 and w ~= UNARMED_WEAPON then
 		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, w, true, 0, false, false, 0)
 		return true
 	end
-	local have = given_weapon[o]
-	if have == nil then
-		have = give_gun(o, heavy == true)
-	else
-		-- Seen holding the weapon it was given: keep the record fresh, so the
-		-- eviction pass never mistakes a fighting officer for an old corpse.
-		arm_at[o] = C.time.now
-	end
-	if have ~= nil then
-		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, have, true, 0, false, false, 0)
+	-- Nothing recorded and nothing to ask the game about: hand one over, then
+	-- select what the give task accepted (the item lands a few frames later, so
+	-- the next draw re-selects it).
+	local give = give_gun(o, heavy == true)
+	if give ~= nil then
+		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, give, true, 0, false, false, 0)
 		return true
 	end
 	return false
+end
+
+-- Record a weapon the caller handed over itself (the patrol trunk shotgun is
+-- given in main.luau, not here). Without the record draw_weapon asks the game
+-- for the "best" weapon, and that ranks a pistol over the shotgun: every patrol
+-- officer that had both drew the pistol while the shotgun item sat in the
+-- inventory, which is exactly what the log showed ("gun" for every crew slot).
+local function mark_given(o: string, w: number)
+	if arm_at[o] == nil then arm_n += 1 end
+	arm_at[o] = C.time.now
+	if given_weapon[o] == nil then
+		if weapon_n >= WEAPON_CAP or arm_n >= WEAPON_CAP then prune_weapons(o) end
+		weapon_n += 1
+	end
+	given_weapon[o] = w
 end
 
 Ctx.off_of = off_of
@@ -321,6 +352,7 @@ Ctx.push_lead = push_lead
 Ctx.inside_entity = inside_entity
 Ctx.nearby_interiors = nearby_interiors
 Ctx.give_gun = give_gun
+Ctx.mark_given = mark_given
 Ctx.draw_weapon = draw_weapon
 Ctx.given_weapon = given_weapon
 Ctx.UNARMED_WEAPON = UNARMED_WEAPON

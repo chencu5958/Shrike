@@ -236,15 +236,28 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 1.4, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				else
-					-- Outside: every other officer goes to check an enterable
-					-- building nearby (interior probes), the rest fan out in
-					-- different directions on the street.
+					-- Outside: the search route is the building's own doors (see
+					-- below); with no door-table hits nearby, every other officer
+					-- checks the probed interiors and the rest fan out on the street.
 					local door = nil
-					local doors = nearby_interiors(ax, ay, az)
-					if #doors > 0 and i % 2 == 1 then
-						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #doors + 1
-						for k = 0, #doors - 1 do
-							local d = doors[(start - 1 + k) % #doors + 1]
+					-- The game's own door table (already cached by the door module) knows
+					-- every door of the building, corridors included; the interior probe
+					-- only ever held one point per building, so a corridor with eight doors
+					-- got one visit and the rest were never looked at. The doors are walked
+					-- as the search route now; the interior points stay as the fallback.
+					if sc.door_spots_at == nil or now - sc.door_spots_at >= 12.0 then
+						sc.door_spots = Doors.near(ax, ay, az, 45.0, 16)
+						sc.door_spots_at = now
+					end
+					local pool: { any } = {}
+					for _, d in (sc.door_spots or {}) do table.insert(pool, d) end
+					if #pool == 0 and i % 2 == 1 then
+						for _, d in nearby_interiors(ax, ay, az) do table.insert(pool, d) end
+					end
+					if #pool > 0 then
+						local start = (math.floor((gidx - 1) / 2) + math.floor(now / 10.0)) % #pool + 1
+						for k = 0, #pool - 1 do
+							local d = pool[(start - 1 + k) % #pool + 1]
 							local bad = sc.bad_doors ~= nil and sc.bad_doors[d.id] ~= nil and now - sc.bad_doors[d.id] < 120.0
 							local taken = false
 							for other, rec in pairs(sc.off) do

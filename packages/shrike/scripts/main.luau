@@ -473,12 +473,18 @@ local function unit_poll(u: Unit, ped: string)
 							call("PED::SET_PED_MAX_HEALTH", "h,i32->", p, 300)
 							call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", p, 300, EMPTY_HANDLE, false, false)
 						elseif svc.key == "police" then
-							if (u.role == nil or u.role == "backup") and i == 2 then
-								-- Patrol car's second officer carries the shotgun and a
-								-- light vest, like a real patrol trunk long gun.
+							-- Second officer carries the trunk shotgun; at a waypoint (an
+							-- armed response to a disturbance, not a traffic call) the
+							-- driver takes one too instead of the sidearm.
+							if (u.role == nil or u.role == "backup") and (i == 2 or (u.distraction == true and i == 1)) then
 								local okg, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x2E40179C, 1) -- Girardi AZ1200
 								if not okg or given == 0 then
 									log("police unit: the patrol shotgun item was not accepted by the game")
+								else
+									-- Record it: draw_weapon selects what was given, and the
+									-- game's own "best weapon" answer ranks the pistol first,
+									-- so without this the shotgun never left the trunk.
+									P.mark_given(p, 0x2E40179C)
 								end
 								set_armour(p, 50)
 							else
@@ -488,6 +494,8 @@ local function unit_poll(u: Unit, ped: string)
 								local okp, given = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", p, 0x63701876, 1) -- Duke 1922
 								if not okp or given == 0 then
 									log("police unit: the patrol sidearm item was not accepted by the game")
+								else
+									P.mark_given(p, 0x63701876)
 								end
 							end
 						end
@@ -1418,7 +1426,24 @@ vise.on_tick(function(dt: number)
 						end
 					end
 				end
-				local calm = wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0
+				-- A waypoint assault in progress is ours: the game's own cops in the
+				-- area are fighting the crowd through the hate group, and this guard
+				-- used to clear their tasks, zero their alertness and park them on a
+				-- 30 s event block for being "in combat with the player" - while
+				-- the player was standing in the gunfight he had called in. The
+				-- guard stands down while a waypoint crew is on foot here, and any
+				-- cop it already parked is released at once.
+				local wp_fight = false
+				for _, v in C.units_in(nil, "police") do
+					if v.distraction == true and v.phase == "out" then wp_fight = true; break end
+				end
+				if wp_fight then
+					for p in pairs(calm_cops) do
+						if alive(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
+						calm_cops[p] = nil
+					end
+				end
+				local calm = (not wp_fight) and wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0
 				if calm then
 					local pulled = 0
 					local fighting = false

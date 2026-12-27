@@ -454,6 +454,18 @@ local function alive(p: string?): boolean
 	return ok and dead == false
 end
 
+-- Out of the fight but not dead yet: the game's yellow marker is
+-- IS_PED_DEAD_OR_DYING (incapacitated, gets up or dies later), and
+-- IS_ENTITY_DEAD stays false until he actually dies. Counting those men as
+-- live threats kept the crew shooting bodies on the ground and the threat list
+-- never emptied - which is why nobody ever went into the building: the crew
+-- only searches once the list is empty.
+local function downed(p: string?): boolean
+	if not valid(p) then return true end
+	local ok, d = call("PED::IS_PED_DEAD_OR_DYING", "h,b->b", p, true)
+	return ok and d == true
+end
+
 local function crew_of_any(p: string): boolean
 	for _, u in units do
 		if table.find(u.crew, p) ~= nil or u.k9 == p then return true end
@@ -665,6 +677,7 @@ C.ground_z = ground_z
 C.pair_of = pair_of
 C.alive = alive
 C.crew_of_any = crew_of_any
+C.downed = downed
 C.people_near = people_near
 C.health = health
 C.fires_at = fires_at

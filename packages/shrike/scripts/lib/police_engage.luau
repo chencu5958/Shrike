@@ -109,7 +109,15 @@ local function mark_hostile(p: string, ped: string, officer: string?)
 	end
 end
 
+-- Whether the hostile relationship group came up: the waypoint officers hand
+-- their fight to the group only when it is real, otherwise the per-target
+-- loop keeps running for them.
+local function hostiles_ok(): boolean
+	return hostile_ready and hostile_ok
+end
+
 E.self_target = self_target
+E.hostiles_ok = hostiles_ok
 E.task_self_def = task_self_def
 E.mark_hostile = mark_hostile
 E.FIGHT_TASK = FIGHT_TASK
