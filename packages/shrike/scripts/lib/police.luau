@@ -417,7 +417,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- for something else used to stand next to a firefight and see nothing;
 	-- every scan also writes its hot peds to one module-wide list.
 	for p, at in Scan.HOT do
-		if sc.threats[p] == nil and C.time.now - at <= THREAT_COOL_S then
+		if u.polls % 2 == 0 and sc.threats[p] == nil and C.time.now - at <= THREAT_COOL_S then
 			local hx, hy = position(p)
 			if hx ~= nil and hy ~= nil and near_unit(hx, hy) then
 				sc.threats[p] = at
@@ -547,12 +547,18 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		local charge = best ~= nil and dx ~= nil and dy ~= nil and hx ~= nil and hy ~= nil
 			and best_d <= 45.0 and dist(dx, dy, hx, hy) <= 60.0
 		if charge then
-			if C.time.now - (sc.k9_at or -99.0) >= 2.0 then
+			-- Only when the target changes: re-issuing the same charge every
+			-- couple of seconds restarts the task, and a restarted charge task
+			-- never reaches the target (the same trap as the officers' fight
+			-- task). The nearest threat changes as they die or move on.
+			if best ~= sc.k9_target then
+				sc.k9_target = best
 				sc.k9_at = C.time.now
 				call("TASK::TASK_COMBAT_ANIMAL_CHARGE_PED", "h,h,i32,i32->", dog, best, 0, 0)
 				C.log_every(sc, 6.0, string.format("k9 unit: the dog is charging a threat %.0f m away", best_d))
 			end
 		elseif handler ~= nil and C.time.now - (sc.k9_at or -99.0) >= 2.5 then
+			sc.k9_target = nil
 			sc.k9_at = C.time.now
 			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", dog, handler, -1, 1.5, 3.0)
 		end
@@ -982,7 +988,6 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 	end
 	local ncrew = #u.crew
-	local engage_slots = ncrew
 	local searchers: { [string]: boolean } = {}
 	local searchers_n = 0
 	for i, o in u.crew do
@@ -1025,7 +1030,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 			if self_now then
 				task_self_def(sc, ok, ped)
-			elseif (i > engage_slots and not in_fight) or stuck_search then
+			elseif stuck_search then
 				searchers[ok] = true
 				searchers_n += 1
 				if not off_of(sc, ok).searcher then
@@ -1329,7 +1334,8 @@ local AID_MIN_M = 40.0   -- closer than this the crew is already in it
 local AID_AGAIN_S = 25.0 -- do not chase the same fight twice in a row
 
 function P.aid_target(u: any, px: number, py: number, pz: number): { number }?
-	if u.distraction == true or u.role == "air" or u.role == "tank" or u.foot == true then return nil end
+	if u.distraction == true or u.foot == true or u.boat == true
+		or u.role == "air" or u.role == "tank" or u.role == "boat" then return nil end
 	local inc = u.incident
 	if inc ~= nil and next(inc.hot) ~= nil then return nil end -- its own call is live
 	if C.time.now - (u.aid_at or -99.0) < AID_AGAIN_S then return nil end

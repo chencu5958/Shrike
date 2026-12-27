@@ -68,6 +68,12 @@ independent branch, not synced with upstream.
 - Diagnostics have a switch: `C.DEBUG = false` in `core.luau` silences the debug lines (the `assault debug` state line and `a threat`), and `C.log_every(key, seconds, line)` replaces the hand-rolled `xxx_log_at` timers for "officers pulled off the player", "a fight nearby" and "an attacker turned on the officers"; the key is the scene table, so the throttle is per scene without another field.
 - `C.TUNING` is the one table of numbers the behaviour depends on (threat radii and cool-off, distraction radius, engage retry / retarget / stall timers, search timings, heat cool-off, arrival and keep timers), and `DISTRACTION_M` / `DISTRACTION_FAR_M` moved out of `police_scan` into core so there is a single copy. The director's pacing numbers stay in `director.CONFIG`, the same idea one layer up and what the Rust Core reads next to this table.
 
+- Mutual aid skips boats and anything on foot; the shared log throttle (`C.log_every`) is capped so its key map (usually a scene table, one per unit) cannot grow for a whole session; the scene table no longer carries the seven fields step 3 replaced (`tasked`, `task_target`, `spot`, `shot_at`).
+- Removed a dead branch: `engage_slots` was set to the crew size, so `i > engage_slots` could never be true - every officer engaged anyway and `some officers search while the others keep fighting` was unreachable. The searcher branch now runs only on the stall rule. Same behaviour, one branch less to misread.
+- The cross-scene threat merge (`police_scan.HOT`) runs once a second instead of on every poll: it costs one `position()` per fresh entry per unit per poll.
+- The K9 charge task is only re-issued when the target changes. Re-issuing it every 2 s restarted it, and a restarted charge task never arrives - the same trap as the officers' fight task; following the handler clears the target.
+- The `wanted: the player hit a <service> crew officer` line now prints the wanted level, so a hit that does not raise the stars (the player is already on 2+) reads as such instead of looking like a miss.
+
 ## 2.3.0 - Changes from 2.2.0
 
 ### Added

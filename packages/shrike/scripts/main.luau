@@ -1489,8 +1489,8 @@ vise.on_tick(function(dt: number)
 								-- shows whether the hit was seen at all, and which
 								-- branch it took, without guessing from the stars.
 								C.log_every("officer_hit", 2.0, string.format(
-									"wanted: the player hit a %s crew officer (dmg %.0f, punish %s)",
-									u.svc.key, dmg, tostring(OPT.wanted_punish)))
+									"wanted: the player hit a %s crew officer (dmg %.0f, wanted %d, punish %s)",
+									u.svc.key, dmg, wanted_state(ped), tostring(OPT.wanted_punish)))
 								if is_medic then
 									if OPT.wanted_punish and now - last_assault_at >= 2.0 then
 										last_assault_at = now

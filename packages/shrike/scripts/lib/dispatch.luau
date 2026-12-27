@@ -946,9 +946,9 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 end
 
 local function scene_start(u: Unit, ped: string, px: number, py: number, pz: number)
-	u.scene = { acted = false, quiet_since = C.time.now, threats = {}, tasked = {}, task_target = {}, suspect_task = {}, warn_at = {}, warn_force = {}, site = { x = px, y = py, z = pz },
-		done = {}, patient = nil, drawn = {}, ready = {}, shot_at = {}, care_from = nil, step = 0, step_at = C.time.now, ignoring = false, ended = false,
-		search_from = C.time.now, anchors = {}, spot = {}, had_threat = false, backups = 0, joined = {},
+	u.scene = { acted = false, quiet_since = C.time.now, threats = {}, suspect_task = {}, warn_at = {}, warn_force = {}, site = { x = px, y = py, z = pz },
+		done = {}, patient = nil, drawn = {}, ready = {}, care_from = nil, step = 0, step_at = C.time.now, ignoring = false, ended = false,
+		search_from = C.time.now, anchors = {}, had_threat = false, backups = 0, joined = {},
 		heat = 0.0, heat_at = C.time.now, threat_heat = {}, pressed_s = 0.0, hurt_at = nil, officer_hp = {} }
 	u.doing = "checking"
 end

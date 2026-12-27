@@ -615,11 +615,21 @@ C.log = log
 -- starting) stay. log_every throttles a line that would otherwise repeat.
 C.DEBUG = true
 local log_at: { [any]: number } = {}
+local log_n = 0
 local function log_every(key: any, every: number, line: string): boolean
 	if C.DEBUG ~= true then return false end
 	local now = C.time.now
 	local last = log_at[key]
 	if last ~= nil and now - last < every then return false end
+	if last == nil then
+		-- The key is usually a scene table, and a scene is one per unit: drop
+		-- the whole map once it has grown past any realistic number of scenes.
+		log_n += 1
+		if log_n > 256 then
+			table.clear(log_at)
+			log_n = 1
+		end
+	end
 	log_at[key] = now
 	log(line)
 	return true
