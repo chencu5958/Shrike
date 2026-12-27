@@ -42,7 +42,7 @@ local COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION = 0, 16, -1
 -- TASK_COMBAT_PED's script task id in this build (the trainer pins it to 21).
 local FIGHT_TASK = 21
 
-local function task_self_def(sc: any, o: string, ped: string)
+local function task_self_def(sc: any, o: string, ped: string, flags: number?)
 	sc.self_task = sc.self_task or {}
 	if C.time.now - (sc.self_task[o] or -99) < 1.5 then return end
 	if not sc.self_logged then
@@ -51,7 +51,7 @@ local function task_self_def(sc: any, o: string, ped: string)
 	end
 	sc.self_task[o] = C.time.now
 	call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
+	call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, ped, COMBAT_FLAGS, flags or COMBAT_THREAT, COMBAT_DURATION, 0)
 end
 
 

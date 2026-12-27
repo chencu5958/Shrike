@@ -96,11 +96,6 @@ local THREAT_COOL_S = C.THREAT_COOL_S
 local SEARCH_S = C.SEARCH_S
 local SEARCH_M = C.SEARCH_M
 local SEARCH_TASK_S = C.SEARCH_TASK_S
-local BACKUP_EVERY_S = C.BACKUP_EVERY_S
-local BACKUPS_MAX = C.BACKUPS_MAX
-local HEAT_BACKUP = C.HEAT_BACKUP
-local HEAT_SWAT = C.HEAT_SWAT
-local HEAT_NOOSE = C.HEAT_NOOSE
 local HEAT_ALL = C.HEAT_ALL
 local HEAT_COOL = C.HEAT_COOL
 local ENGAGE_AGAIN_S = C.ENGAGE_AGAIN_S
@@ -125,7 +120,13 @@ local EMPTY_HANDLE = C.EMPTY_HANDLE
 local GUN = C.GUN
 
 -- Ready to fight, once: and they react to being attacked on their own.
-local function police_ready(sc: any, o: string)
+-- Threat flags for an officer's own fight task: heavies advance and shoot,
+-- a patrol pair takes cover. One place, so every task agrees.
+local function threat_flags_for(role: string?): number
+	return if role == "swat" or role == "noose" or role == "tank" then COMBAT_THREAT else 0
+end
+
+local function police_ready(sc: any, o: string, heavy: boolean?)
 	if sc.ready[o] then return end
 	sc.ready[o] = true
 	for _, a in OFFICER_FIGHT do
@@ -133,7 +134,9 @@ local function police_ready(sc: any, o: string)
 	end
 	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, ALWAYS_FLEE, false)
 	call("PED::SET_PED_FLEE_ATTRIBUTES", "h,i32,b->", o, NEVER_FLEE, true)
-	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, true)
+	-- Cover for a patrol pair; a heavy pushes instead (its combat task asks for
+	-- "advance and shoot", and the two settings fought each other before).
+	call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, heavy ~= true)
 	-- The bodyguard set from the trainer (configure_guard): these config flags
 	-- and combat range are what make a ped actually fire on a target handed to
 	-- TASK_COMBAT_PED instead of only drawing the gun and shouting warnings.
@@ -157,7 +160,9 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	-- Ready from the start, so they react to being shot at at once (the tank's
 	-- driver stays as he is, in the tank).
 	for _, o in u.crew do
-		if alive(o) and u.role ~= "tank" then police_ready(sc, o :: string) end
+		if alive(o) and u.role ~= "tank" then
+			police_ready(sc, o :: string, threat_flags_for(u.role) > 0)
+		end
 	end
 	-- The player is only an enemy while actually wanted AND actually attacking
 	-- the officers: a wanted level alone (from other crimes) or old stars must
@@ -510,7 +515,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		local self_busy = false
 		for _, o in u.crew do
 			if alive(o) and self_target(sc, o :: string, ped, spx, spy) then
-				task_self_def(sc, o :: string, ped)
+				task_self_def(sc, o :: string, ped, threat_flags_for(u.role))
 				self_busy = true
 			end
 		end
@@ -600,7 +605,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 					now = C.time.now, dt = 0.5, shooters = 0, fleeing = fleeing,
 					ground = ground_n, patrol_cars = patrol_n, air_cars = air_n, cops = 0, heat = sc.heat or 0.0,
 					john_wick = OPT.john_wick == true,
-				})
+				}, C.CONFIG.director)
 				if plan.event ~= nil then log("police unit: " .. plan.event) end
 				if plan.air then
 					sc.air_at = C.time.now
@@ -919,7 +924,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				heat = heat, cops = alive_cops, patrol_cars = patrol_cars, heavy_cars = heavy_cars,
 				dead_heavies = dead_heavies, ground = ground, air_cars = air, fleeing = fleeing, tank_ok = OPT.tank == true,
 				john_wick = OPT.john_wick == true,
-			})
+			}, C.CONFIG.director)
 			if plan.event ~= nil then log("police unit: " .. plan.event) end
 			local ground_max = if OPT.john_wick == true then Dir.CONFIG.john_wick_max_ground else Dir.CONFIG.max_ground
 			if plan.heavy then
@@ -987,11 +992,27 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			end
 		end
 	end
-	local ncrew = #u.crew
+	-- One officer of a three-man-or-bigger crew holds back to search while the
+	-- rest fight: a whole crew fighting leaves nobody to look for the one who
+	-- ran off. A two-officer patrol has no spare body, so both fight. Counted
+	-- over the officers still standing, so a dead last slot cannot leave the
+	-- crew with no searcher at all.
+	local live_n = 0
+	for _, o in u.crew do
+		if alive(o) then live_n += 1 end
+	end
+	local engage_slots = if live_n >= 3 and #list > 0 then live_n - 1 else live_n
+	-- Heavies push (threat flags 16: advance and shoot), a patrol pair holds
+	-- cover (0). The two used to be mixed - USE_COVER was on for everyone while
+	-- every task asked for "advance and shoot" - so they pulled against each
+	-- other and nobody moved up.
+	local tflags = threat_flags_for(u.role)
 	local searchers: { [string]: boolean } = {}
 	local searchers_n = 0
+	local live_i = 0
 	for i, o in u.crew do
 		if alive(o) then
+			live_i += 1
 			local ok = o :: string
 			local in_fight = false
 			for _, p in list do
@@ -1029,8 +1050,8 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				off_of(sc, ok).stall = nil
 			end
 			if self_now then
-				task_self_def(sc, ok, ped)
-			elseif stuck_search then
+				task_self_def(sc, ok, ped, tflags)
+			elseif (live_i > engage_slots and not in_fight) or stuck_search then
 				searchers[ok] = true
 				searchers_n += 1
 				if not off_of(sc, ok).searcher then
@@ -1121,12 +1142,35 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							off_of(sc, o).walk_at = C.time.now -- walking in, not a stalled fight (see stuck_search)
 							off_of(sc, o).target = nil
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
-							-- Ask for the doors at the doorway that actually blocks
-							-- the way in, not the ones the waypoint sweep opened.
-							Doors.request(walk_x, walk_y, walk_z - 1.0, 12.0)
-							call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, walk_x, walk_y, walk_z, 1.8, EMPTY_HANDLE, false, 0, -1.0)
+							-- Progress check: a walk that is not closing the distance
+							-- (a door the game refused, the wrong side of the wall,
+							-- stairs the coordinate task will not take) changes shape
+							-- after 4 s - doors requested at the officer's own feet,
+							-- and on the second try the target handed over as an
+							-- entity, so the game's ped navmesh finds the doorway.
+							sc.walk_from = sc.walk_from or {}
+							local was = sc.walk_from[o]
+							local moved = 999.0
+							if was ~= nil and ox ~= nil and oy ~= nil then moved = dist(ox, oy, was.x, was.y) end
+							local stalled = was ~= nil and moved < 2.0 and C.time.now - (was.at or 0.0) >= 4.0
+							if stalled then
+								sc.walk_try = (sc.walk_try or 0) + 1
+								sc.walk_from[o] = { x = ox or 0.0, y = oy or 0.0, at = C.time.now }
+								Doors.request(ox or walk_x, oy or walk_y, (oz or walk_z) - 1.0, 10.0)
+							elseif was == nil then
+								sc.walk_from[o] = { x = ox or 0.0, y = oy or 0.0, at = C.time.now }
+							end
+							if stalled and (sc.walk_try or 0) >= 2 and best ~= nil then
+								call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, best, -1, 2.6, 4.0)
+							else
+								-- Ask for the doors at the doorway that actually blocks
+								-- the way in, not the ones the waypoint sweep opened.
+								Doors.request(walk_x, walk_y, walk_z - 1.0, 12.0)
+								call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, walk_x, walk_y, walk_z, 2.6, EMPTY_HANDLE, false, 0, -1.0)
+							end
 						end
 					else
+						sc.walk_try = nil -- he is in (or close enough): next walk-in starts clean
 						local ok_ts, ts = call("TASK::GET_SCRIPT_TASK_STATUS", "h,u32->i32", o, FIGHT_TASK)
 						local fight_running = ok_ts and type(ts) == "number" and ts <= 2
 						local since = C.time.now - (off_of(sc, o).tasked or -99)
@@ -1144,7 +1188,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							call("AUDIO::STOP_PED_SPEAKING", "h,b->", o, true)
 							-- Native combat task handles cover, firing and closing in;
 							-- the old aiming-walk task often advanced without shooting.
-							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, COMBAT_FLAGS, COMBAT_THREAT, COMBAT_DURATION, 0)
+							call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, best, COMBAT_FLAGS, tflags, COMBAT_DURATION, 0)
 						end
 					end
 				end
@@ -1162,7 +1206,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	if sc.player_assault == true then
 		for _, o in u.crew do
 			if alive(o) and self_target(sc, o :: string, ped, spx, spy) then
-				task_self_def(sc, o :: string, ped)
+				task_self_def(sc, o :: string, ped, threat_flags_for(u.role))
 			end
 		end
 	end

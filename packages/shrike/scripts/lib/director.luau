@@ -166,8 +166,10 @@ function Director.mark_cap(state): number
 end
 
 -- One decision for the scene. Called by the scene's lead on every poll.
-function Director.step(state, s: Snapshot): Plan
-	local cfg = CONFIG
+-- cfg is passed in by the caller when it has one (core.CONFIG.director, or the
+-- Rust Core's DirectorConfig); CONFIG is the default so every existing call works.
+function Director.step(state, s: Snapshot, cfg_in): Plan
+	local cfg = cfg_in or CONFIG
 	local now = s.now
 	local jw = s.john_wick == true
 	local max_ground = if jw then cfg.john_wick_max_ground else cfg.max_ground

@@ -359,14 +359,12 @@ local DISTRACTION_FAR_M = DISTRACTION_M + 55.0 -- a threat this far from a waypo
 local SEARCH_S = 60.0 -- with no one to fight: search around you (or where a threat was lost) this long
 local SEARCH_M = 30.0 -- search spots this far around the anchor
 local SEARCH_TASK_S = 10.0 -- an officer gets a new search spot this often
-local BACKUP_EVERY_S = 30.0 -- while the heat is still up, another backup is radioed this often
-local BACKUPS_MAX = 3
 -- The heat of a police scene: what dispatch would weigh. It rises while armed
 -- people are fighting you or the officers (more for heavier weapons, more of
 -- them, officers hurt or down, officers outnumbered, pinned down, civilians
 -- close by) and cools off once it is quiet, so a tier comes only while things
 -- are still getting worse. Weapon categories from VISE's weapon_catalog.hpp.
-local HEAT_BACKUP, HEAT_SWAT, HEAT_NOOSE, HEAT_ALL = 12.0, 45.0, 90.0, 150.0
+local HEAT_ALL = 150.0 -- ceiling of a scene's heat
 local HEAT_COOL = 10.0
 local WEAPON_HEAT: { [number]: number } = {}
 local function weapon_heat(list: { number }, n: number)
@@ -713,11 +711,6 @@ C.DISTRACTION_FAR_M = DISTRACTION_FAR_M
 C.SEARCH_S = SEARCH_S
 C.SEARCH_M = SEARCH_M
 C.SEARCH_TASK_S = SEARCH_TASK_S
-C.BACKUP_EVERY_S = BACKUP_EVERY_S
-C.BACKUPS_MAX = BACKUPS_MAX
-C.HEAT_BACKUP = HEAT_BACKUP
-C.HEAT_SWAT = HEAT_SWAT
-C.HEAT_NOOSE = HEAT_NOOSE
 C.HEAT_ALL = HEAT_ALL
 C.HEAT_COOL = HEAT_COOL
 C.ENGAGE_AGAIN_S = ENGAGE_AGAIN_S

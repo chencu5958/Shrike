@@ -11,6 +11,13 @@ local P = require("@/police")
 local F = require("@/fire_ems")
 local T = require("@/tow")
 local U = require("@/phone_ui")
+local Dir = require("@/director")
+-- One read-only entry to every number the behaviour depends on: the gameplay
+-- tuning (core.TUNING) and the director's pacing (director.CONFIG). Both are
+-- held by reference, never copied, so every number still has exactly one
+-- home; the Rust Core maps this to one Config { tuning, director } struct and
+-- Extend reads the same table instead of importing core and director itself.
+C.CONFIG = { tuning = C.TUNING, director = Dir.CONFIG }
 type Unit = any
 local TACTICAL_SET, LOADOUT = M.TACTICAL_SET, M.LOADOUT
 local log = C.log
@@ -67,11 +74,6 @@ local THREAT_COOL_S = C.THREAT_COOL_S
 local SEARCH_S = C.SEARCH_S
 local SEARCH_M = C.SEARCH_M
 local SEARCH_TASK_S = C.SEARCH_TASK_S
-local BACKUP_EVERY_S = C.BACKUP_EVERY_S
-local BACKUPS_MAX = C.BACKUPS_MAX
-local HEAT_BACKUP = C.HEAT_BACKUP
-local HEAT_SWAT = C.HEAT_SWAT
-local HEAT_NOOSE = C.HEAT_NOOSE
 local HEAT_ALL = C.HEAT_ALL
 local HEAT_COOL = C.HEAT_COOL
 local ENGAGE_AGAIN_S = C.ENGAGE_AGAIN_S
