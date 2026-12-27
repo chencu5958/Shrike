@@ -493,8 +493,10 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 	-- Air and tank have nowhere to start and are skipped there.
 	local foot = false
 	local boat = false
+	local survey: any = nil
 	if site ~= nil and distraction == true and waypoint_survey ~= nil then
 		local s = waypoint_survey(site.x, site.y, site.z)
+		survey = s
 		if s.water == true then
 			if OPT.coast_guard ~= true then
 				log(string.format("%s: the waypoint is on water and Coast Guard is off in BETA settings, not sent", role))
@@ -527,7 +529,7 @@ lua_send_extra = function(role: string, _target: any?, inc: any?)
 		phase = "load", polls = 0, x = 0, y = 0, z = 0, heading = 0, before = {}, drive = new_drive(),
 		car = nil, crew = {}, since = C.time.now, sent_at = C.time.now, aim_x = 0, aim_y = 0, role = role, requested = requested,
 		kind = kind, site = site, distraction = distraction, foot = foot, boat = boat, doing = if foot then "on foot" else nil,
-		incident = inc, lead = false }
+		incident = inc, lead = false, survey = survey }
 	for _, m in requested do
 		call("STREAMING::REQUEST_MODEL", "u64->", m)
 	end
@@ -767,6 +769,8 @@ waypoint_survey = function(wx: number, wy: number, wz: number): any
 		reachable = nx ~= nil and on_level and not water and d <= math.min(WALK_M, spawn + SNAP_M),
 		road_d = d,
 		road_z = nz,
+		road_x = nx,
+		road_y = ny,
 		on_level = on_level,
 		z = z,
 		water = water,
@@ -872,6 +876,42 @@ local SPAWN_LEVEL_M = 5.0
 spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 	local base = if u.kind == "town" then SPAWN_M.town elseif u.kind == "rural" then SPAWN_M.rural else SPAWN_M.city
 	local turn = math.random() * math.pi * 2
+	-- Is this node far enough from every other unit's car or crew right now?
+	local function spawn_clear(nx: number, ny: number): boolean
+		for _, v in units do
+			if v ~= u and v.phase ~= "gone" then
+				local vx, vy = nil, nil
+				if v.car ~= nil and valid(v.car) then vx, vy = position(v.car) end
+				if vx == nil and v.crew ~= nil then
+					for _, o in v.crew do
+						if o ~= nil and valid(o) then
+							vx, vy = position(o)
+							if vx ~= nil then break end
+						end
+					end
+				end
+				if vx ~= nil and vy ~= nil and dist(nx, ny, vx, vy) < 25.0 then return false end
+			end
+		end
+		return true
+	end
+	-- A waypoint survey already found the nearest road node on the scene's
+	-- own level: try it first. The ring search starts probing one spawn
+	-- radius out, and a node 35 m from the marker does not snap to a probe
+	-- 60 m out - which is how a car landed 83 m away while the survey said
+	-- the nearest road was 35 m off (the backup everyone waits for).
+	local su = u.survey
+	if su ~= nil and su.reachable == true and su.road_x ~= nil and su.road_y ~= nil then
+		local rnx, rny, rnz, rh = road(su.road_x, su.road_y, su.road_z or pz, px, py)
+		if rnx ~= nil and rny ~= nil and rnz ~= nil and rh ~= nil
+			and math.abs(rnz - pz) <= SPAWN_LEVEL_M
+			and dist(rnx, rny, px, py) >= MIN_SPAWN_M
+			and dist(rnx, rny, su.road_x, su.road_y) <= SNAP_M
+			and dry_land(rnx, rny) ~= nil and spawn_clear(rnx, rny) then
+			u.x, u.y, u.z, u.heading = rnx, rny, rnz + 0.5, rh
+			return true
+		end
+	end
 	-- First a road on the scene's own level (not the overpass above it), then
 	-- first a road whose traffic already heads toward you (no U-turn around a
 	-- divider or up a ramp the wrong way); any road only if there is none.
@@ -909,31 +949,8 @@ spawn_point = function(u: Unit, px: number, py: number, pz: number): boolean
 						and (pass == 1 or turned ~= true)
 						and dist(nx, ny, tx, ty) <= SNAP_M and dist(nx, ny, px, py) >= MIN_SPAWN_M
 						and dry_land(nx, ny) ~= nil then
-						-- Check where the other units are now (car, or first crew
-						-- member), not where they spawned: spawn spots stayed blocked
-						-- for the whole scene, so on a narrow road (a pier approach)
-						-- every later van was refused with "no road found near the
-						-- scene" while the earlier cars had long since driven off.
-						local clear = true
-						for _, v in units do
-							if v ~= u and v.phase ~= "gone" then
-								local vx, vy = nil, nil
-								if v.car ~= nil and valid(v.car) then vx, vy = position(v.car) end
-								if vx == nil and v.crew ~= nil then
-									for _, o in v.crew do
-										if o ~= nil and valid(o) then
-											vx, vy = position(o)
-											if vx ~= nil then break end
-										end
-									end
-								end
-								if vx ~= nil and vy ~= nil and dist(nx, ny, vx, vy) < 25.0 then
-									clear = false
-									break
-								end
-							end
-						end
-						if clear then
+						-- Anything already standing on the node (car or crew) blocks it.
+						if spawn_clear(nx, ny) then
 							u.x, u.y, u.z, u.heading = nx, ny, nz + 0.5, h
 							return true
 						end

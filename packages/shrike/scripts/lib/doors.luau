@@ -72,6 +72,8 @@ local door_list: { Door } = {}
 local opened_ids: { [any]: boolean } = {}
 local force_logged = false
 local empty_logged = false
+local group_sample_logged = false
+local walk_count_logged = false
 local pending: { Door } = {}
 local open_ok = 0
 local open_fail = 0
@@ -203,17 +205,45 @@ local function mem_step(now: number)
 		if phase == "groups" then
 			if gi >= group_count then
 				phase = "doors"
+				if not walk_count_logged then
+					walk_count_logged = true
+					log(string.format("doors: %d record(s) extracted from %d group(s)", #list, group_count))
+				end
 				return
 			end
 			local g = mem(groups_addr + gi * GROUP_SIZE, GROUP_SIZE)
 			reads += 1
 			gi += 1
+			-- One sample of group 0: the walk can end with zero records either
+			-- because every group read failed (groups_addr wrong) or because the
+			-- occupied-slot test never matches (ctrl/offsets wrong) - the sample
+			-- tells them apart. This build's log held "the door list is empty"
+			-- with a healthy-looking 128-group, 1250-door header.
+			if gi == 1 and not group_sample_logged then
+				group_sample_logged = true
+				if g == nil then
+					log(string.format("doors: group 0 did not read (groups 0x%X) - every group read will fail", groups_addr))
+				else
+					local cb = {}
+					for s2 = 0, 7 do cb[#cb + 1] = string.format("%02X", buffer.readu8(g, s2)) end
+					log(string.format("doors: group 0 ctrl %s slot0 id 0x%X rec 0x%X",
+						table.concat(cb, " "), u64(g, 16), u64(g, 24)))
+				end
+			end
 			if g ~= nil then
+				-- The old read extracted zero records from a healthy table: it
+				-- treated the first 16 bytes as a separate ctrl block and read
+				-- id/rec from +16, which is actually the SECOND slot. The real
+				-- layout is one 16-byte slot per door starting at the group's own
+				-- offset 0 - the ctrl byte is the slot's first byte and doubles
+				-- as the id's check value (group 0: ctrl 4D, id ...4D, and a
+				-- valid heap pointer at +24 where the old code looked for slot 1).
 				for s = 0, SLOTS_PER_GROUP - 1 do
-					local ctrl = buffer.readu8(g, s)
+					local base = s * 16
+					local ctrl = buffer.readu8(g, base)
 					if bit32.band(ctrl, 0x80) == 0 then
-						local id = u64(g, 16 + s * 16)
-						local rec = u64(g, 16 + s * 16 + 8)
+						local id = u64(g, base)
+						local rec = u64(g, base + 8)
 						if id ~= 0 and rec > 0x10000 and ctrl == bit32.band(id, 0x7F) then
 							table.insert(list, { id = id, rec = rec })
 						end

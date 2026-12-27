@@ -1438,9 +1438,30 @@ vise.on_tick(function(dt: number)
 					if v.distraction == true and v.phase == "out" then wp_fight = true; break end
 				end
 				if wp_fight then
-					for p in pairs(calm_cops) do
+					for p, at in pairs(calm_cops) do
 						if alive(p) then call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p, false) end
-						calm_cops[p] = nil
+						if now_c - at > 30.0 then calm_cops[p] = nil end
+					end
+					-- The guard stands down as a whole, but a cop beating on the
+					-- player while the crews fight the crowd is still pulled: his
+					-- task is dropped and he goes back to the hate group. No
+					-- ignore flag, no alertness zeroing, no event block - those
+					-- were what disarmed the fight.
+					local wp_pulled = 0
+					for _, p in game_cops do
+						if alive(p) and (calm_cops[p] or 0.0) + 2.0 <= now_c then
+							local _, c = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, ped)
+							local _, c2 = call("PED::IS_PED_IN_COMBAT", "h,h->b", ped, p)
+							if c == true or c2 == true then
+								calm_cops[p] = now_c
+								call("TASK::CLEAR_PED_TASKS", "h,b->", p, false)
+								wp_pulled += 1
+							end
+						end
+					end
+					if wp_pulled > 0 and now_c - calm_pull_log_at >= 5.0 then
+						calm_pull_log_at = now_c
+						log(string.format("wanted guard: pulled %d game police officer(s) off the player (waypoint assault)", wp_pulled))
 					end
 				end
 				local calm = (not wp_fight) and wanted_c == 0 and pursuers_c == 0 and now_c - last_assault_at >= 3.0

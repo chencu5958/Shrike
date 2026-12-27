@@ -166,7 +166,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 			local arrived = s ~= nil and dist(ox, oy, s.x, s.y) <= 2.0
 			-- Wait a few seconds after reaching a spot before moving on, so
 			-- the game gets a real look around instead of re-tasking every tick.
-			local dwell_ok = s == nil or now - s.at >= 3.5
+			local dwell_ok = s == nil or now - s.at >= 2.5
 			if s == nil or now - s.at >= SEARCH_TASK_S or (arrived and dwell_ok) then
 				-- Candidate anchors: where threats were lost, shared leads, else you.
 				local cands: { any } = {}
@@ -233,7 +233,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							if not officer_inside or inside_point(cx, cy, bz) then break end
 						end
 						off_of(sc, o).spot = { x = tx, y = ty, at = now }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 1.4, EMPTY_HANDLE, false, 0, -1.0)
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, tx, ty, bz, 2.4, EMPTY_HANDLE, false, 0, -1.0)
 					end
 				else
 					-- Outside: the search route is the building's own doors (see
@@ -274,7 +274,7 @@ local function search_poll(u: Unit, px: number, py: number, pz: number, only: { 
 							log("police unit: checking an enterable building nearby")
 						end
 						off_of(sc, o).spot = { x = door.x, y = door.y, at = now, door = door.id, fx = ox, fy = oy }
-						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.0, EMPTY_HANDLE, false, 0, -1.0)
+						call("TASK::TASK_GO_TO_COORD_ANY_MEANS", "h,v3,f32,h,b,u32,f32->", o, door.x, door.y, door.z, 2.4, EMPTY_HANDLE, false, 0, -1.0)
 					else
 						local chosen_x, chosen_y = nil, nil
 						for try = 0, 3 do

@@ -43,7 +43,7 @@ local Dir = require("@/director")
 C.need("police", Ctx, "off_of", "interior_id_at", "UNARMED_WEAPON", "draw_weapon", "given_weapon", "inside_entity", "inside_point", "is_lead", "leads_of", "nearby_interiors", "push_lead")
 C.need("police", Sup, "air_leave", "air_poll", "auto_support", "heli_task", "tank_poll")
 C.need("police", M, "call_police", "mark_suspect", "send_extra", "send_key")
-C.need("police", Doors, "request")
+C.need("police", Doors, "near", "request")
 C.need("police", Dir, "CONFIG", "mark_cap", "new", "step")
 C.need("police", Scan, "HOT", "distraction_scan", "scan_shared_threats")
 C.need("police", Search, "pursuit_poll", "search_poll", "walk_direct", "wanted_poll", "contain_poll", "contain_post")
@@ -187,6 +187,41 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 	for _, o in u.crew do
 		if alive(o) and u.role ~= "tank" then
 			police_ready(sc, o :: string)
+		end
+	end
+	-- A downed or dead officer publishes his killer to the scene's shared
+	-- threat list: the man who shot him is not visible to the other crews'
+	-- own checks, and who killed a cop is exactly the data one officer
+	-- learns that the others cannot. The player as killer stays with the
+	-- wanted-punish path, which already owns that case; a vehicle is not a
+	-- target the crews can fight.
+	sc.killer_shared = sc.killer_shared or {}
+	for _, o in u.crew do
+		local os = o :: string
+		if sc.killer_shared[os] ~= true and (not alive(os) or C.downed(os)) then
+			sc.killer_shared[os] = true
+			local okk, killer = call("PED::GET_PED_SOURCE_OF_DEATH", "h->h", os)
+			if okk and type(killer) == "string" and killer ~= C.EMPTY_HANDLE and valid(killer) then
+				local okt, kind = call("ENTITY::GET_ENTITY_TYPE", "h->i32", killer)
+				local _, kcop = call("PED::_IS_PED_A_COP", "h->b", killer)
+				if okt and kind == 1 and kcop ~= true and killer ~= ped then
+					sc.threats[killer] = C.time.now
+					if u.incident ~= nil then u.incident.under_fire = C.time.now end
+					-- And crews with no pressure of their own are sent to back
+					-- the downed officer: the kill site goes in as a search
+					-- anchor and a lead, so the nearest idle crew moves there
+					-- instead of holding its original post.
+					local kx, ky, kz = position(killer)
+					if kx ~= nil and ky ~= nil then
+						table.insert(sc.anchors, { kx, ky, kz or pz })
+						if #sc.anchors > 8 then table.remove(sc.anchors, 1) end
+					end
+					push_lead(u, kx or px, ky or py, kz or pz, "officer down", killer)
+					if is_lead(u) then
+						log("police unit: an officer is down - the shooter is shared with every crew on this scene")
+					end
+				end
+			end
 		end
 	end
 	-- The player is only an enemy while actually wanted AND actually attacking
@@ -705,6 +740,20 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						end
 					end
 					if best ~= nil then
+						-- A man firing right now gets no warning: he goes into the
+						-- threat list at once and the combat loop takes over - warning
+						-- an active shooter read as the crew standing around.
+						local _, firing = call("PED::IS_PED_SHOOTING", "h->b", best)
+						if firing == true and sc.threats[best] == nil then
+							sc.threats[best] = C.time.now
+							-- Not waypoint-only behaviour: an active shooter goes into
+							-- the hostile group on a plain call as well, so every crew
+							-- and the game's own cops treat him as a hostile from now
+							-- on instead of one crew's private task list.
+							mark_hostile(best, ped, o :: string)
+							sc.warn_escalated = sc.warn_escalated or {}
+							sc.warn_escalated[best] = true
+						end
 						local w = sc.warn_at[best]
 						if w == nil then
 							sc.warn_at[best] = C.time.now
@@ -721,8 +770,14 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						-- combat loop takes over, instead of warning him for the
 						-- rest of the scene. That warning loop was the half minute
 						-- before the officers did anything on a call to the player.
-						if C.time.now - w >= 8.0 and sc.threats[best] == nil then
+						if C.time.now - w >= 5.0 and sc.threats[best] == nil then
 							sc.threats[best] = C.time.now
+							-- An armed man who ignored the warning joins the hostile
+							-- group here too: the response to him is now the same
+							-- engine path a waypoint assault runs.
+							mark_hostile(best, ped, o :: string)
+							sc.warn_escalated = sc.warn_escalated or {}
+							sc.warn_escalated[best] = true
 							if is_lead(u) and (sc.escalate_at == nil or C.time.now - sc.escalate_at >= 3.0) then
 								sc.escalate_at = C.time.now
 								log("police unit: an armed suspect did not put the weapon down - engaging")
@@ -737,7 +792,15 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 				end
 			end
 			u.doing = "warning an armed suspect"
-			return true
+			-- Warn-and-arrest owns the poll only while every armed man here is
+			-- still being warned: one escalated shooter must not wait behind a
+			-- complying one, or nobody fights him for the whole hands-up show
+			-- (the officer loop below takes him right now).
+			local escalated_alive = false
+			for p, _ in (sc.warn_escalated or {}) do
+				if alive(p) then escalated_alive = true break end
+			end
+			if not escalated_alive then return true end
 		end
 		if C.time.now - sc.search_from < SEARCH_S then
 			if pursuit_poll(u, px, py, pz) then
@@ -1094,6 +1157,32 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", p, officer_ped, 0, 16, -1, 0)
 					end
 				end
+				-- Anyone standing right next to an officer goes into the group
+				-- too: the mark_cap closest were picked around the waypoint, and
+				-- a rifleman five metres from an entering officer could sit
+				-- outside both the group and the threat list - the first wave
+				-- walked past him and got shot in the back. Capped per cycle so
+				-- a dense crowd cannot blow the tick budget.
+				local extra = 0
+				for _, o in u.crew do
+					if extra >= 6 then break end
+					if alive(o) then
+						local ox, oy, oz = position(o :: string)
+						if ox ~= nil and oy ~= nil then
+							for _, p in people_near(ox, oy, oz or pz, 18.0, ped) do
+								if extra >= 6 then break end
+								if alive(p) and not C.downed(p) and sc.threats[p] == nil
+									and p ~= officer_ped and p ~= ped then
+									local _, kcop = call("PED::_IS_PED_A_COP", "h->b", p)
+									if kcop ~= true then
+										mark_hostile(p, ped, officer_ped)
+										extra += 1
+									end
+								end
+							end
+						end
+					end
+				end
 			end
 		end
 	end
@@ -1138,7 +1227,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			-- fight to the game's own multi-target combat against that group.
 			local hated = false
 			local hated_near = nil
-			if u.distraction == true and OPT.assault ~= false and hostiles_ok() and not self_now then
+			if OPT.assault ~= false and hostiles_ok() and not self_now then
 				local hox, hoy = position(ok)
 				if hox ~= nil and hoy ~= nil then
 					local nd = math.huge
@@ -1346,6 +1435,14 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 							for _, sp in spots do
 								if sp.id == tid then walk_x, walk_y, walk_z = sp.x, sp.y, sp.z break end
 							end
+						end
+						-- Spread the entry: the door table knows the building's other
+						-- doors, so an officer takes the nearest door to himself
+						-- instead of queueing at the one probed entrance (the log's
+						-- crowd milling at a single doorway before trickling in).
+						if walk_x == nil then
+							local ds = Doors.near(ox or px, oy or py, (oz or pz), 45.0, 1)
+							if #ds > 0 then walk_x, walk_y, walk_z = ds[1].x, ds[1].y, ds[1].z end
 						end
 						if walk_x == nil and dist(tp[1], tp[2], px, py) <= 45.0 then
 							walk_x, walk_y, walk_z = tp[1], tp[2], tp[3]

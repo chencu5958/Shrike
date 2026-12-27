@@ -155,6 +155,7 @@ local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
 -- is one copy of the hashes.
 local PISTOLS = C.PISTOLS
 local RIFLES = C.RIFLES
+local PATROL_HEAVY = C.PATROL_HEAVY
 -- A chaotic call pile-up is the point of the mod, so this is sized for it:
 -- one scene holds at most 12 ground units (director.CONFIG.max_ground) of up to
 -- four officers, and several scenes can run side by side within active_m, so
@@ -270,7 +271,14 @@ local function give_gun(o: string, heavy: boolean): number?
 	if arm_at[o] == nil then arm_n += 1 end
 	arm_at[o] = C.time.now
 	if given_weapon[o] == nil and (weapon_n >= WEAPON_CAP or arm_n >= WEAPON_CAP) then prune_weapons(o) end
-	for _, w in (if heavy then RIFLES else PISTOLS) do
+	-- A patrol's loadout has some spread: mostly a sidearm, but every so
+	-- often an SMG or a shotgun instead - a whole crew of identical pistols
+	-- read as staged, and in reality a patrol car carries more than one
+	-- long gun. The roll is per give, and the walk starts at a random slot.
+	local pool = if heavy then RIFLES elseif math.random(100) <= 25 then PATROL_HEAVY else PISTOLS
+	local start = math.random(#pool)
+	for i = 0, #pool - 1 do
+		local w = pool[((start - 1 + i) % #pool) + 1]
 		local ok, res = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", o, w, 1)
 		if ok and res == 1 then
 			if given_weapon[o] == nil then weapon_n += 1 end
