@@ -599,6 +599,15 @@ local function app_tick()
 		return
 	end
 	local hit = p.app_poll(tile_id :: number)
+	if hit == false then
+		-- The id is not in the phone's app table any more (the home was rebuilt,
+		-- or the app was dropped): register again, or the tile stays dead for the
+		-- rest of the session and pressing it does nothing at all.
+		tile_id = nil
+		tile_next_try = C.time.now + 2
+		log("the 911 app id was lost (the phone home was rebuilt): adding the tile again")
+		return
+	end
 	if type(hit) == "number" and hit > 0 then
 		-- A finished call screen (sent/ended) must not swallow the tap: reset
 		-- to idle first so the tile answers at once, as it does from idle.
@@ -624,6 +633,12 @@ local function app_tick()
 		return
 	end
 	local shit = p.app_poll(settings_tile_id :: number)
+	if shit == false then
+		settings_tile_id = nil
+		settings_tile_next_try = C.time.now + 2
+		log("the Shrike panel app id was lost (the phone home was rebuilt): adding the tile again")
+		return
+	end
 	if type(shit) == "number" and shit > 0 then
 		if call_state == "sent" or call_state == "ended" then set_state("idle") end
 		if call_state == "idle" then
@@ -678,7 +693,8 @@ local ok_draw, Draw = pcall(require, "ui_kit_draw")
 if not ok_draw or type(Draw) ~= "table" then Draw = nil end
 
 local RT_W, RT_H = 690, 1206 -- the display size the game's phone apps use
-local phone = { ent = nil :: string?, rt = -1, on = nil :: string?, was = -1, fails = 0, warm = 0 }
+local phone = { ent = nil :: string?, rt = -1, on = nil :: string?, was = -1, fails = 0, warm = 0,
+	checked = -99.0 }
 -- The default script render target is 0 in 1.0.2.1. The native that used to
 -- report it (HUD::GET_DEFAULT_SCRIPT_RENDERTARGET_RENDER_ID) is a
 -- constant-return stub in this build (VISE's validator), so the number is
@@ -758,8 +774,12 @@ local function phone_entity(): string?
 end
 
 local function phone_detach()
-	if phone.on ~= nil and phone.was > 0 and valid(phone.on) then
-		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone.on, 0, phone.was)
+	if phone.on ~= nil and valid(phone.on) then
+		-- Give the display back - the target it had, or the default one when the
+		-- game would not say: leaving our deallocated target bound is what makes
+		-- the phone show nothing afterwards.
+		local back = if phone.was > 0 then phone.was else 0
+		call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone.on, 0, back)
 	end
 	if phone.rt >= 0 then
 		call("GRAPHICS::_DEALLOCATE_RENDER_TARGET", "i32->", phone.rt)
@@ -768,7 +788,22 @@ local function phone_detach()
 end
 
 local function phone_attach(): boolean
-	if phone.rt >= 0 and phone.on ~= nil and valid(phone.on) then return true end
+	if phone.rt >= 0 and phone.on ~= nil and valid(phone.on) then
+		-- The phone object outlives the call: closing the phone and opening it
+		-- again (or VISE re-registering the phone home) leaves the entity on
+		-- another target while our state still says "attached", and then the
+		-- screen draws into nothing. Check once a second and put it back.
+		if C.time.now - phone.checked >= 1.0 then
+			phone.checked = C.time.now
+			local ok, now_rt = call("HUD::_GET_ENTITY_RENDER_TARGET_ID", "h,i32->i32", phone.on, 0)
+			if ok and type(now_rt) == "number" and now_rt ~= phone.rt then
+				if now_rt > 0 then phone.was = now_rt end
+				call("GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY", "h,i32,i32->i32", phone.on, 0, phone.rt)
+				log(string.format("the phone's display was on render target %d, not ours: put the call screen back", now_rt))
+			end
+		end
+		return true
+	end
 	if phone.fails >= 3 then return false end
 	local e = phone_entity()
 	if e == nil then

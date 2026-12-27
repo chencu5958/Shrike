@@ -58,6 +58,7 @@ local SNAP_M = C.SNAP_M
 local ARRIVE_M = C.ARRIVE_M
 local STAY_S = C.STAY_S
 local AWAY_M = C.AWAY_M
+local ACTIVE_M = C.ACTIVE_M
 local KEEP_S = C.KEEP_S
 local DRIVE_FLAGS = C.DRIVE_FLAGS
 local DRIVE_V = C.DRIVE_V
@@ -300,6 +301,15 @@ local function unit_poll(u: Unit, ped: string)
 		return
 	end
 	local ax, ay, az = anchor_of(u, px, py, pz)
+	-- The furthest a scene may run from the player. A normal call anchors on
+	-- you and never trips this; a waypoint scene does, and past ACTIVE_M it is
+	-- handed back to the game - released, not deleted - so it keeps going as
+	-- ambient traffic the game culls, instead of being polled for the rest of
+	-- the session. 0 turns the rule off.
+	if ACTIVE_M > 0 and dist(ax, ay, px, py) > ACTIVE_M then
+		M.finish(u, string.format("out of the active range (%.0f m from you)", dist(ax, ay, px, py)), true)
+		return
+	end
 	local svc = u.svc
 	if u.phase == "load" then
 		local all = true
@@ -648,6 +658,18 @@ local function unit_poll(u: Unit, ped: string)
 				math.floor(C.time.now - u.since), if tactical then string.format(" (%.0f m from you)", flat) else ""))
 			u.phase, u.polls, u.since = "out", 0, C.time.now
 			if u.scene == nil then M.scene_start(u, ped, ax, ay, az) end
+			-- A call with nothing to find: the search window starts when the crew
+			-- is on scene, not when the phone rang. The drive in took 10-40 s of
+			-- it, so on a long drive the officers turned round before they had
+			-- looked at anything. Set once per scene by the lead unit, so a backup
+			-- arriving later cannot keep extending it.
+			local sc0 = u.scene
+			if svc.key == "police" and sc0 ~= nil and u.lead == true
+				and not sc0.acted and not sc0.had_threat and sc0.searched_from ~= true then
+				sc0.searched_from = true
+				sc0.search_from = C.time.now
+				log("police unit: nothing found yet - searching the area before leaving")
+			end
 			if gunner ~= nil then
 				u.scene.gunner = gunner
 				if svc.key == "fire" then log("fire unit: the driver stays at the water cannon") end

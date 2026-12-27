@@ -224,6 +224,7 @@ local SNAP_M = 45.0 -- a road node further than this from the point asked for is
 local ARRIVE_M = 22.0 -- the crew get out this close to you
 local STAY_S = 75.0 -- on scene this long
 local AWAY_M = 140.0 -- you this far away: they leave early
+local ACTIVE_M = 500.0 -- a waypoint scene further than this from you is handed to the game (0 = off)
 local KEEP_S = 600.0 -- the game does not clean the crew up for this long
 local DRIVE_FLAGS = 0xC0236 -- viDuty's Code 3 driving
 local DRIVE_V = 30.0
@@ -692,6 +693,7 @@ C.SNAP_M = SNAP_M
 C.ARRIVE_M = ARRIVE_M
 C.STAY_S = STAY_S
 C.AWAY_M = AWAY_M
+C.ACTIVE_M = ACTIVE_M
 C.KEEP_S = KEEP_S
 C.DRIVE_FLAGS = DRIVE_FLAGS
 C.DRIVE_V = DRIVE_V
@@ -754,6 +756,7 @@ C.TUNING = {
 	search_task_s = SEARCH_TASK_S,
 	-- scene pacing and heat
 	heat_cool = HEAT_COOL,
+	active_m = ACTIVE_M,
 	arrive_m = ARRIVE_M,
 	stay_s = STAY_S,
 	keep_s = KEEP_S,

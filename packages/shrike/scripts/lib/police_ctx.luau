@@ -155,10 +155,110 @@ local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
 -- is one copy of the hashes.
 local PISTOLS = C.PISTOLS
 local RIFLES = C.RIFLES
+-- A chaotic call pile-up is the point of the mod, so this is sized for it:
+-- one scene holds at most 12 ground units (director.CONFIG.max_ground) of up to
+-- four officers, and several scenes can run side by side within active_m, so
+-- 128 records filled up on armed officers alone. 512 leaves room for that plus
+-- the corpses still waiting to be culled (each entry is a handle and a number).
+local WEAPON_CAP = 512 -- peds whose given weapon is remembered at once
+local WEAPON_STALE_S = 300.0 -- a record this old whose ped is gone is dropped
+local PRUNE_CHECK = 64 -- handles one prune may look at: a full pass would be a hitch
+local DEAD_AFTER_S = 10.0 -- a record this old is checked for a dead ped (a corpse never draws again)
 local arm_at: { [string]: number } = {}
 local given_weapon: { [string]: number } = {}
-local arm_n = 0
+local arm_n = 0 -- entries in arm_at
+local weapon_n = 0 -- entries in given_weapon
 local arm_logged = false
+
+local function drop_weapon(h: string)
+	if arm_at[h] ~= nil then
+		arm_at[h] = nil
+		arm_n -= 1
+	end
+	if given_weapon[h] ~= nil then
+		given_weapon[h] = nil
+		weapon_n -= 1
+	end
+end
+
+-- Make room for a new record one handle at a time. This used to be a
+-- table.clear() of both tables at 128 entries, which threw away the record of
+-- every officer still standing: the next draw_weapon handed each of them a
+-- second weapon (the give is what draw_weapon trusts when GET_BEST_PED_WEAPON
+-- answers 0) and the "gun / NO GUN" diagnostic went back to NO GUN. Peds that
+-- no longer exist go first, then records the entity call cannot vouch for and
+-- that are old, then the oldest - an unarmed record before an armed one - and
+-- never the handle being written.
+local prune_cursor = 0
+local function prune_weapons(keep: string)
+	local now = C.time.now
+	local dropped = 0
+	-- The liveness sweep walks a rotating slice of the table: a full pass over
+	-- 512 records would be 512 native calls in one tick (a hitch on its own), so
+	-- each prune looks at a slice and the next prune starts where this one
+	-- stopped - a record the slice has not reached yet is simply checked later.
+	local keys: { string } = {}
+	for h in arm_at do table.insert(keys, h) end
+	local n = #keys
+	if n > 0 then
+		local checked = 0
+		for i = 1, n do
+			if checked >= PRUNE_CHECK then break end
+			local h = keys[((prune_cursor + i - 1) % n) + 1]
+			local at = arm_at[h]
+			if h ~= keep and at ~= nil then
+				checked += 1
+				-- A verified answer decides: 0 means the ped is gone, anything else
+				-- means he is still there and keeps his record however long the
+				-- fight lasts. Only a call that failed falls back to the timer,
+				-- so an officer still standing at minute six is never re-armed.
+				local ok, kind = call("ENTITY::GET_ENTITY_TYPE", "h->i32", h)
+				local answered = ok == true and type(kind) == "number"
+				local dead = false
+				if answered and kind ~= 0 and now - at >= DEAD_AFTER_S then
+					-- A body will never draw a weapon again, and the game keeps it
+					-- around for a while, so the record is worthless the moment the
+					-- ped dies (the second call is only made for records older than
+					-- DEAD_AFTER_S, so a fresh give costs one call, not two).
+					local ok2, is_dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", h)
+					dead = ok2 == true and is_dead == true
+				end
+				if (answered and kind == 0) or dead or (not answered and now - at >= WEAPON_STALE_S) then
+					drop_weapon(h)
+					dropped += 1
+				elseif answered then
+					arm_at[h] = now -- still standing: the record is current, not stale
+				end
+			end
+		end
+		prune_cursor = (prune_cursor + PRUNE_CHECK) % n
+	end
+	-- Still full: drop what is least likely to be a live officer first - a record
+	-- old enough that the ped is probably a corpse by now, then an unarmed one,
+	-- then the oldest - so a crew still in the fight keeps its record.
+	while weapon_n >= WEAPON_CAP or arm_n >= WEAPON_CAP do
+		local pick, pick_at, pick_free, pick_stale = nil, math.huge, false, false
+		for h, at in arm_at do
+			if h ~= keep then
+				local free = given_weapon[h] == nil
+				local stale = now - at >= WEAPON_STALE_S
+				if pick == nil
+					or (stale and not pick_stale)
+					or (stale == pick_stale and free and not pick_free)
+					or (stale == pick_stale and free == pick_free and at < pick_at) then
+					pick, pick_at, pick_free, pick_stale = h, at, free, stale
+				end
+			end
+		end
+		if pick == nil then break end
+		drop_weapon(pick)
+		dropped += 1
+	end
+	if dropped > 0 then
+		log(string.format("police unit: %d weapon record(s) dropped (cap %d, %d armed, %d tracked)",
+			dropped, WEAPON_CAP, weapon_n, arm_n))
+	end
+end
 
 -- Give a weapon and remember its hash. A scripted ped spawns with whatever its
 -- outfit carries, and these outfits carry nothing (the assault debug printed
@@ -167,17 +267,14 @@ local arm_logged = false
 -- frames later.
 local function give_gun(o: string, heavy: boolean): number?
 	if C.time.now - (arm_at[o] or -99.0) < 10.0 then return given_weapon[o] end
+	if arm_at[o] == nil then arm_n += 1 end
 	arm_at[o] = C.time.now
-	if given_weapon[o] == nil and arm_n >= 128 then
-		table.clear(arm_at)
-		table.clear(given_weapon)
-		arm_n = 0
-	end
+	if given_weapon[o] == nil and (weapon_n >= WEAPON_CAP or arm_n >= WEAPON_CAP) then prune_weapons(o) end
 	for _, w in (if heavy then RIFLES else PISTOLS) do
 		local ok, res = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", o, w, 1)
 		if ok and res == 1 then
+			if given_weapon[o] == nil then weapon_n += 1 end
 			given_weapon[o] = w
-			arm_n += 1
 			if not arm_logged then
 				arm_logged = true
 				log(string.format("police unit: the crew carried no weapon, giving one (0x%X)", w))
@@ -201,7 +298,13 @@ local function draw_weapon(o: string, heavy: boolean?): boolean
 		return true
 	end
 	local have = given_weapon[o]
-	if have == nil then have = give_gun(o, heavy == true) end
+	if have == nil then
+		have = give_gun(o, heavy == true)
+	else
+		-- Seen holding the weapon it was given: keep the record fresh, so the
+		-- eviction pass never mistakes a fighting officer for an old corpse.
+		arm_at[o] = C.time.now
+	end
 	if have ~= nil then
 		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, have, true, 0, false, false, 0)
 		return true
