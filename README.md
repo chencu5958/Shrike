@@ -12,7 +12,7 @@
   <img alt="GTA VI 1.0.2.1" src="https://img.shields.io/badge/GTA%20VI-1.0.2.1-E81B2C?style=flat-square">
   <img alt="VISE 1.1.0+" src="https://img.shields.io/badge/VISE-1.1.0%2B-2160F0?style=flat-square">
   <img alt="Luau package" src="https://img.shields.io/badge/Luau-package-2b3240?style=flat-square">
-  <img alt="Pre-release" src="https://img.shields.io/badge/status-pre--release-f5a80f?style=flat-square">
+  <img alt="Release" src="https://img.shields.io/badge/status-release-2ea44f?style=flat-square">
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-2b3240?style=flat-square">
   <img alt="GitHub stars" src="https://img.shields.io/github/stars/chencu5958/Shrike?style=flat-square&color=f5a80f">
 </p>
@@ -23,7 +23,7 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 ## 🚧 Status
 
-> **2.4.0 - Alpha** — a large police, driving, door and weapon overhaul on the 2.x Lua line. The core 911 response, scenes, director and VISE 1.1.0 integrations are tested; the **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
+> **2.4.0** — a large police, driving, door and weapon overhaul on the 2.x Lua line. The core 911 response, scenes, director and VISE 1.1.0 integrations are tested; the **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
 >
 > **Requires GTA VI 1.0.2.1 and VISE 1.1.0+.** 2.4.0 reads the game's door table through `vise.memory.read`, so VISE older than 1.1.0 is not supported.
 
