@@ -4,7 +4,7 @@
 -- version and the custom "meta" block for the UI; edit vise.mod.json
 -- and re-run the tool instead of editing this file by hand.
 local A = {}
-A.version = "2.4.0-Alpha"
+A.version = "2.4.0"
 A.author = "chencu5958"
 A.license = "GPL-3.0"
 A.source = "https://github.com/chencu5958/Shrike"

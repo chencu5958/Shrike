@@ -23,17 +23,18 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 ## 🚧 Status
 
-> **2.4.0 - Alpha** — the core 911 response, scenes, director and VISE 1.0.0 integrations are tested. The **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
+> **2.4.0 - Alpha** — a large police, driving, door and weapon overhaul on the 2.x Lua line. The core 911 response, scenes, director and VISE 1.1.0 integrations are tested; the **Beta** tab options (Coast Guard, Tank and John Wick mode) are experimental and may still change.
 >
-> **Requires GTA VI 1.0.2.1 and VISE 1.1.0+.** 2.4.0 reads the game's door table through `vise.memory.read`, which 1.0.x does not have. VISE 0.9.x is not supported.
+> **Requires GTA VI 1.0.2.1 and VISE 1.1.0+.** 2.4.0 reads the game's door table through `vise.memory.read`, so VISE older than 1.1.0 is not supported.
 
 ## ✨ Features
 
 - 📞 **911 call screen** — Police, Fire, Ambulance or hang up; the operator answers, and the line under **911** shows the unit's status (on the way, on scene, leaving).
 - 📱 **Shrike panel** — Status (scene switcher, five-block response tier, shooter count, paged unit list, dispatch card), paged Settings, Beta tab and About page.
-- 🎬 **Scenes and response director** — 911 calls and waypoint scenes in different areas run side by side with their own lead, escalation pool and director. The director sizes patrol cars, SWAT/NOOSE vans, helicopters and the optional tank from live shooters, weapons and casualties, regroups after a wipe and tracks fleeing suspects.
-- 🗺️ **Waypoint operations** — send police to a map waypoint instead of yourself; reachability survey picks a car, on-foot officers or a Coast Guard boat; officers search enterable buildings and can sweep the area in assault mode.
-- 🚔 **Suspect pursuit and wanted** — officers chase on foot, by car, helicopter and boat; wanted stars for attacking 911 officers or medics/firefighters, read through VISE 1.0.0 law introspection; bystander crashes and carjackings identify the other driver as the suspect for arrest.
+- 🎬 **Scenes and response director** — 911 calls and waypoint scenes in different areas run side by side with their own lead, escalation pool and director. The director sizes patrol cars, SWAT/NOOSE vans, helicopters and the optional tank from live shooters, weapons and casualties, regroups after a wipe and tracks fleeing suspects. Quiet crews divert to a nearby fight (mutual aid), crews join fights within reach of another scene, and a scene beyond 500 m is handed back to the game.
+- 🗺️ **Waypoint operations** — send police to a map waypoint instead of yourself; reachability survey picks a car, on-foot officers or a Coast Guard boat; long drives use the game's own navmesh driving, and officers search enterable buildings (door-table spots included) and can sweep the area in assault mode.
+- 🚔 **Suspect pursuit and wanted** — officers chase on foot, by car, helicopter and boat; wanted stars for attacking 911 officers or medics/firefighters, read through VISE law introspection; bystander crashes and carjackings identify the other driver as the suspect for arrest.
+- 🎯 **Role-based loadouts** — patrol carries pistols/SMGs/shotguns, SWAT rifles/SMG/marksman rifles, NOOSE adds belt-fed LMGs; officers are armed at spawn and re-armed if they lose their weapon.
 - 👥 **Bystander 911** — passers-by report burning cars, carjackings, bad crashes, armed strangers and brawls near you; **Crash exempt** keeps your own crashes out of it.
 - 🚒 **Fire, EMS and Tow Truck** — hoses and water cannon, kneeling medics, automatic ambulance/fire support on police calls, and a Tow Truck contact.
 - 🔫 **John Wick mode (BETA)** — infantry-only CQB: no air or tank, no patrol replacements, double SWAT/NOOSE waves every 3 s, closer tactical drop-off, automatic dispatch on wanted stars, native police suppression and a 20 s evade countdown that clears the wanted level.
@@ -41,10 +42,10 @@ Shrike is an independent fork of [Help Me! by keiranross](https://github.com/kei
 
 ## 📦 Install
 
-**Requirements:** GTA VI **1.0.2.1** on PC and [VISE](https://github.com/letilav0/VISE) **1.1.0 or newer** (2.4.0 uses `vise.memory.read` for the door table). Shrike 2.4.0 will not run on VISE 0.9.x or 1.0.x.
+**Requirements:** GTA VI **1.0.2.1** on PC and [VISE](https://github.com/letilav0/VISE) **1.1.0 or newer** (2.4.0 uses `vise.memory.read` for the door table). VISE older than 1.1.0 is not supported.
 
 1. Install VISE 1.1.0+ into your game folder (follow VISE's README).
-2. Download `Shrike-2.3.0.zip` from the releases page.
+2. Download `Shrike-2.4.0.zip` from the releases page.
 3. Unzip it into the VISE root so the file `packages/shrike/vise.mod.json` exists:
    ```
    <VISE>/
@@ -60,16 +61,16 @@ To uninstall, delete `packages/shrike/` (or move it to `packages/.disabled/shrik
 
 ## ⬆️ Upgrading
 
-**From any 2.x version (2.2.0, 2.1.0, 2.0.0):**
+**From an earlier version:**
 
 1. Update VISE to 1.1.0 or newer, then close the game.
 2. Delete the old `packages/shrike/` folder.
-3. Unzip `Shrike-2.3.0.zip` into the VISE root so `packages/shrike/vise.mod.json` exists.
-4. Start the game; `vise.log` should show `shrike: loaded, version 2.3.0` and the Shrike panel footer should read `v2.3.0`.
+3. Unzip `Shrike-2.4.0.zip` into the VISE root so `packages/shrike/vise.mod.json` exists.
+4. Start the game; `vise.log` should show `shrike: loaded, version 2.4.0` and the Shrike panel footer should read `v2.4.0`.
 
-Saved settings carry over. Settings added since 2.2.0: `john_wick` (**John Wick mode**, Beta tab, off by default); since 2.1.0: `bystander_reports` (**Bystander 911**) and `player_crash_exempt` (**Crash exempt**), both on by default; since 2.0.0: `coast_guard` (**Coast Guard**, Beta tab, on by default). The Beta tab now holds Coast Guard, Tank and John Wick mode, and Settings is paged (6 rows a page). **Reset all settings** also resets the Beta options.
+Saved settings carry over. 2.4.0 adds no new setting keys; it requires VISE 1.1.0+ for the door table (older VISE is not supported). Settings added since 2.2.0: `john_wick` (**John Wick mode**, Beta tab, off by default); since 2.1.0: `bystander_reports` (**Bystander 911**) and `player_crash_exempt` (**Crash exempt**), both on by default; since 2.0.0: `coast_guard` (**Coast Guard**, Beta tab, on by default). The Beta tab holds Coast Guard, Tank and John Wick mode, and Settings is paged (6 rows a page). **Reset all settings** also resets the Beta options.
 
-**From 1.0.0 or Help Me!:** those versions used loose files under `scripts/`, so delete `scripts/shrike.luau`, `scripts/shrike/`, `scripts/helpme.luau` and `scripts/helpme/` first (leaving them loads a second copy), then follow the 2.x steps above. Settings from 1.0.0 are not migrated: re-apply them in the **Settings** page or in `packages/shrike/scripts/lib/core.luau`.
+**From 1.0.0 or Help Me!:** those versions used loose files under `scripts/`, so delete `scripts/shrike.luau`, `scripts/shrike/`, `scripts/helpme.luau` and `scripts/helpme/` first (leaving them loads a second copy), then follow the steps above. Settings from 1.0.0 are not migrated: re-apply them in the **Settings** page or in `packages/shrike/scripts/lib/core.luau`.
 
 Full path map, settings table, rollback and troubleshooting: [UPGRADING.md](UPGRADING.md).
 
@@ -81,7 +82,7 @@ Open the **911** app (or the **911** contact), then choose **Police**, **Fire** 
 
 ### 🗺️ Waypoint dispatch
 
-**Enter / A** on the **STATUS** page sends police to you; while a map waypoint is set it first opens a target picker (**Your location** or **Map waypoint**, shown with distance and direction). A waypoint scene is anchored to the waypoint, so walking away does not pull the officers off it. With **Waypoint assault** on (default), the crew gets out with weapons drawn and sweeps the area; with it off, they search and only fight armed or hostile people. The crew drives to the nearest reachable road and walks in; if the waypoint is off the road network, they spawn on foot at the waypoint. A waypoint on water is served by Coast Guard when that Beta switch is on.
+**Enter / A** on the **STATUS** page sends police to you; while a map waypoint is set it first opens a target picker (**Your location** or **Map waypoint**, shown with distance and direction). A waypoint scene is anchored to the waypoint, so walking away does not pull the officers off it. With **Waypoint assault** on (default), the crew gets out with weapons drawn and sweeps the area; with it off, they search and only fight armed or hostile people. Long drives are handed to the game's own navmesh driving (`TASK_VEHICLE_GOTO_NAVMESH`), with the road-node relay as fallback; the crew drives to the nearest reachable road and walks in, and the last few metres are taken at walking pace (at most 25 m at 8 m/s). If the waypoint is off the road network or on another level (an overpass), they spawn on foot at the navmesh point. A waypoint on water is served by Coast Guard when that Beta switch is on.
 
 ### 🚚 Tow truck
 
@@ -100,12 +101,12 @@ Both the panel and the 911 call screen use `packages/shrike/assets/bg-shrike.jpg
 
 ### 🎬 Scenes and the response director
 
-Every call is a **scene**: a 911 call to you or a waypoint operation at a fixed map point. Scenes in different areas run side by side with their own lead, escalation pool, threat lists and director. Status shows one scene at a time (`1/2 YOU`, `2/2 WP 240 m NE`); when a scene is cleared, its police crew redeploys to help another active scene.
+Every call is a **scene**: a 911 call to you or a waypoint operation at a fixed map point. Scenes in different areas run side by side with their own lead, escalation pool, threat lists and director. Status shows one scene at a time (`1/2 YOU`, `2/2 WP 240 m NE`); when a scene is cleared, its police crew redeploys to help another active scene. A scene more than 500 m from the player (`active_m`) is handed back to the game, and a quiet crew can divert to a nearby fight (mutual aid) or join a fight another scene is running within reach.
 
 The director reads live shooters, their weapons, hurt or down officers and medics/firefighters, plus the old heat value into a smoothed pressure, then decides:
 
 - patrol cars: at least 2, one per 2 shooters, up to 8, replacements 20 s apart;
-- heavy vans (SWAT/NOOSE): 3+ shooters or SWAT pressure, one per 6 shooters, up to 6 at once and 16 per scene; NOOSE for big or rifle-heavy groups;
+- heavy vans (SWAT/NOOSE): 3+ shooters or SWAT pressure, one per 6 shooters, up to 6 at once and 16 per scene (24 in John Wick mode); NOOSE for big or rifle-heavy groups;
 - helicopters: one per 10 shooters, up to 3, only after a heavy wave;
 - tank (if enabled): only at the highest pressure after a heavy wave;
 - ground vehicles per scene: at most 12 (14 in John Wick mode).
@@ -114,20 +115,20 @@ After a wipe the next wave is held 18 s to regroup (6 s in John Wick mode). If s
 
 ### 🚑 Who comes
 
-- **Police** — the area's own cars and uniforms. They fight anyone attacking you or them, never come after you unless you are wanted and attacking them, and otherwise search the area (including enterable buildings). If the lead unit is wiped out, the next police unit on scene takes over. An ambulance is called automatically when officers are hurt or down; the fire department comes when something nearby is burning (both switchable in Settings).
+- **Police** — the area's own cars and uniforms. They fight anyone attacking you or them, never come after you unless you are wanted and attacking them, and otherwise search the area (including enterable buildings). Officers are armed with role-based loadouts and re-armed if disarmed; they pick the nearest visible threat nobody else has taken, advance within 30 m / under fire / when the target is indoors (cover is off in 2.4 so they push instead of holding behind the car), and a crew of three or more keeps one officer searching while the others fight. If the lead unit is wiped out, the next police unit on scene takes over. An ambulance is called automatically when officers are hurt or down; the fire department comes when something nearby is burning (both switchable in Settings).
 - **Pursuit and wanted** — officers chase fleeing suspects with line of sight or a fresh last-known spot, on foot, by car, helicopter or boat. While you are wanted and attacking officers, they keep chasing (70 m chase, 75 m engage) and stand down when the wanted level clears. Hurt or dead medics and firefighters count as heavy pressure and raise wanted stars like attacking officers.
 - **Bystander reports** — with **Bystander 911** on, passers-by report burning cars, carjackings, bad crashes, armed strangers or a brawl. For bad crashes and carjackings the other driver/carjacker is named as the suspect and officers move in to arrest them. **Crash exempt** keeps your own crashes out of the report.
 - **K9** — SWAT/NOOSE units are joined by a scripted dog that follows its handler and charges live threats; boats never carry one.
 - **Fire and EMS** — firefighters hose fires around you; EMTs treat you first, then officers and civilians (armed suspects skipped). While shots are still fired or police fight within 50 m, EMS stages outside (up to ~105 m) and moves in once it is safe or after 120 s.
 
-Fire and EMS leave after a short while if there is nothing to do; police search for about a minute first. Everyone leaves when it is quiet, when you go far away, or after four minutes.
+Fire and EMS leave after a short while if there is nothing to do; police search for about a minute first. Everyone leaves when it is quiet, when you go far away (a scene beyond the 500 m active range is released back to the game), or after four minutes.
 
 ### 🔫 John Wick mode (BETA)
 
 Experimental infantry-only CQB option on the **Beta** tab (`john_wick`, off by default).
 
 - No air support or tank, no patrol replacements: ground slots go to SWAT/NOOSE. Heavy waves every 3 s, up to two vans at a time (target +2, up to 8 at once, 24 vans per scene, 14 ground vehicles), regroup 6 s after a wipe.
-- Tactical vans stop 24 m from the player (patrol 30 m) instead of 50-55 m; cover use stays on, so officers still pick cover situationally.
+- Tactical vans stop 24 m from the player (patrol 30 m) instead of 50-55 m; in 2.4 combat cover is off for the crew, so they push and shoot instead of holding cover (advance flag within 30 m, under fire, or target indoors).
 - Wanted stars without calling 911 make Shrike dispatch a police scene on the player automatically; each star counts as an extra shooter, scaling patrol -> SWAT -> NOOSE. Breaking contact (over 140 m from every live officer, no line of sight) starts a 20 s evade countdown (`EVADING (N s)` on Status) that clears the wanted level and withdraws the units.
 - Native game police are suppressed while a Shrike police scene runs: `vise.spawn` filters reject hooked police spawns, and native officers or police cars that still appear within 100 m of a wanted player are removed (car taken too, empty native police cars swept, Shrike's own units excluded).
 - Known limits: the game's own dispatch does not go through the hooked spawn paths, so suppression is active removal — expect `john wick mode: removed ...` log lines (throttled to 15 s, or 30 s for empty cars only). The sweep still scans 100 m around the player, but scans are cached per tick and the per-unit work is spread over 0.125 s slots instead of landing as one 30-50 ms spike; a very heavy scene can still cost a few ms a tick. SWAT/NOOSE arrival can take 20-50 s (spawn distance and traffic), and the breather after wiping a wave is roughly 15-30 s. Bystander 911 is suppressed within 300 m of an active Shrike police scene by design.
@@ -160,11 +161,11 @@ Defaults live in the `SETTINGS` block at the top of `packages/shrike/scripts/lib
 
 ## ⚠️ Notes and limits
 
-- **Shrike never deletes ambient world vehicles** (deleting them crashes the game); only its own script-created car and crew are removed when a unit finishes, and a unit that leaves under its own power is released to the game instead of deleted (it drives or flies off and becomes ambient traffic). A stuck unit gets out and walks; a car only counts as on scene at the scene's own height (no stopping on an overpass above the scene). Long drives relay in 120 m road hops.
-- **Pathing** uses the closest ped-navmesh point (`PATH::_FIND_CLOSEST_NAVMESH_POINT`) and the actual GPS route length, measured for every scene: the route is started in one of the low GPS slots a mod may use (2-7, only while the game reports it free), its radar drawing is switched off, and the slot is stopped again a frame or two later - the player's waypoint (slot 0) and the game's mission slot (slot 1) are never touched. Police cars drive the game's own route points when the game's point layout is recognised (the log line `gps route: N points` confirms it; `shrike.test "route"` probes it), which keeps them on the right side of rivers, barriers and overpasses. Off-level road nodes (an overpass) count as unreachable, so officers go in on foot; the GPS natives can report no route in some scenes, in which case the navmesh/road-node checks still apply.
-- **Doors** read the game's own door table (about 1,250 doors) directly through `vise.memory.read`, a few reads a tick, then unlock and open a door by id. The old route through the `VISE::_DOOR_*` natives cost 3-10 ms a call and is gone; nothing runs between requests.
-- **SWAT/NOOSE** advance by bounds; there are no standard CQB nodes to script from. The tank and helicopters are script-driven with the game's `TASK_*` natives and cannot be enrolled in the game's LAW AI without a native hook.
-- **John Wick mode** is BETA and was tuned from logs: native police suppression is active removal rather than a real dispatch block (expect `removed ...` log lines and occasional short hitches); SWAT/NOOSE arrival and the post-wave breather are still limited by spawn distance and traffic.
+- **Shrike never deletes ambient world vehicles** (deleting them crashes the game); its own car and crew are released back to the game when a unit finishes or a scene goes out of range, instead of being deleted (a wiped crew's car and bodies stay as world props). A stuck unit gets out and walks; a car only counts as on scene at the scene's own height (no stopping on an overpass above the scene), and a scene more than 500 m from the player is handed back to the game.
+- **Pathing** uses the game's ped navmesh (`PATH::_FIND_CLOSEST_NAVMESH_POINT`) and the player's own GPS route length (slot 0, read-only: writing a route into any other slot makes the game assert in 1.0.2.1). A route is only treated as "far" when it is more than four times the straight line plus 250 m; police cars hand long drives (over 130 m) to `TASK_VEHICLE_GOTO_NAVMESH` and keep the road-node relay as a fallback after a stall; the straight-at-the-marker leg is only the last 25 m at 8 m/s. Off-level road nodes (an overpass) count as unreachable, so officers go in on foot; the GPS natives can report no route in some scenes, in which case the navmesh/road-node checks still apply.
+- **Doors** read the game's own door table (about 1,250 doors) directly through `vise.memory.read` (VISE 1.1.0+), 24 reads a tick, then unlock and open a door by id and read the open ratio back from the record. If the table cannot be read (changed build offsets), forcing doors is turned off for the session and the log says why; the old `VISE::_DOOR_*` walk is gone.
+- **SWAT/NOOSE** use role-based heavy loadouts (rifle/SMG/marksman, NOOSE adds LMG) and, at waypoint scenes, the game's `TASK_COMBAT_HATED_TARGETS` with a HATE relationship group; 911 scenes use per-target combat. There are no standard CQB nodes to script from; the tank and helicopters are script-driven and cannot be enrolled in the game's LAW AI without a native hook.
+- **John Wick mode** is BETA and was tuned from logs: native police suppression is active removal rather than a real dispatch block (expect `removed ...` log lines and occasional short hitches); SWAT/NOOSE arrival and the post-wave breather are still limited by spawn distance and traffic. Combat cover is off for the crew in 2.4 (advance flag instead), which keeps the push up at the cost of less cover use.
 - **Coast Guard** is BETA: boat driving relies on `TASK_BOAT_MISSION` with a straight-drive fallback; on narrow rivers, piers and under bridges it can still misbehave.
 - A roadless dry waypoint gets police on foot; fire, EMS and tow are not sent when no road is within reach.
 - About page links are display-only: the phone panel cannot open a browser. If the held phone entity is not found, the call works by sound only.
@@ -174,7 +175,7 @@ Defaults live in the `SETTINGS` block at the top of `packages/shrike/scripts/lib
 
 ### 📦 Version and About
 
-The version comes from `packages/shrike/vise.mod.json` (`version`, currently `2.3.0`). `core.luau` reads `vise.mod.version` at runtime (falling back to the generated `about.luau`), so the panel footer, startup log and About page follow it. The manifest's `meta` block (`author`, `license`, `source`, `upstream`, `tagline`, `note`) is generated into `packages/shrike/scripts/lib/about.luau`:
+The version comes from `packages/shrike/vise.mod.json` (`version`, currently `2.4.0`). `core.luau` reads `vise.mod.version` at runtime (falling back to the generated `about.luau`), so the panel footer, startup log and About page follow it. The manifest's `meta` block (`author`, `license`, `source`, `upstream`, `tagline`, `note`) is generated into `packages/shrike/scripts/lib/about.luau`:
 
 ```
 python tools/sync_about.py          # regenerate about.luau from meta

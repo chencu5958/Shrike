@@ -4,7 +4,7 @@ All notable changes to Shrike. The mod is a fork of
 [Help Me! by keiranross](https://github.com/keiranross/HelpMe) (GPL-3.0);
 independent branch, not synced with upstream.
 
-## 2.4.0-Alpha (⚠️Unreleased) - Changes from 2.3.0
+## 2.4.0 - Changes from 2.3.0
 
 ### Requirements
 
