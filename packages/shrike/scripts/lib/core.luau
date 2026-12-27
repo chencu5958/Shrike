@@ -379,11 +379,13 @@ local RIFLES = { 0xD20C3144, 0x298D4E30, 0x1CDD313E, 0x01B42DD9, 0x5DD5E66D, 0xB
 	0x77080F3E, 0x5694B416, 0xA13BCF8E } -- rifles
 local PATROL_HEAVY = { 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x2E40179C, 0x73C0E6BD, 0xF238661C, 0xA4C51AAE } -- SMGs and shotguns a patrol can roll
 weapon_heat(PISTOLS, 0.2)
-weapon_heat({ 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x9B877501, 0xEDDA1BF8, 0x241C85A2, 0x817F229B }, 0.7) -- SMGs
+local SMGS = { 0x78F78BAD, 0x5EA6E528, 0x3B209582, 0x42A2194A, 0x9B877501, 0xEDDA1BF8, 0x241C85A2, 0x817F229B }
+weapon_heat(SMGS, 0.7)
 weapon_heat({ 0x73C0E6BD, 0xF238661C, 0x2E40179C, 0xA4C51AAE, 0x218CBD7D, 0x8A47693C, 0x62315124, 0x6EE185AC, 0xDD26FA33,
 	0x3A7F4DE1, 0xF6A49C8C, 0xE33BF980 }, 0.8) -- shotguns
 weapon_heat(RIFLES, 1.4)
-weapon_heat({ 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }, 1.2) -- snipers
+local MARKSMAN = { 0xF6F083A9, 0x2F824957, 0x13A8DC79, 0x3DB03763, 0xC4E9D4ED }
+weapon_heat(MARKSMAN, 1.2)
 weapon_heat({ 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }, 2.4) -- heavy, LMGs, launchers
 weapon_heat({ 0x82ACE2D4, 0xC24E18BF, 0x517AB3F0, 0x25EAE03C }, 2.6) -- explosives
 -- VISE 1.0.0 weapon info fields: a weapon missing from WEAPON_HEAT (modded or
@@ -687,7 +689,24 @@ C.weapon_heat_of = weapon_heat_of
 C.WEAPON_HEAT = WEAPON_HEAT
 C.PISTOLS = PISTOLS
 C.RIFLES = RIFLES
+C.SMGS = SMGS
+C.MARKSMAN = MARKSMAN
 C.PATROL_HEAVY = PATROL_HEAVY
+-- The 2.4-heat pool mixes MGs with launchers in this build's catalog;
+-- a NOOSE gunner gets an MG, not a rocket tube. Classified once at
+-- startup by the weapon-info group field (the same query the heat
+-- fallback uses); with no info at all the pool stays as-is - better
+-- a heavy gun than an empty hand.
+local LMGS: { number } = {}
+local heavy_pool = { 0xD1882243, 0xF2FB85F4, 0x9C7767FE, 0x7115D13A, 0x1FEF3CBD, 0x9A605B86, 0xCECD88AB, 0x5DDF8E20 }
+for _, h in heavy_pool do
+	local ok, found, group = call("VISE::_WEAPON_INFO_GET_U32", "u32,u32->b,u32", h, WEAPON_FIELD_GROUP_HASH)
+	if ok and found == true and type(group) == "number" and group ~= 0x992827F7 then
+		table.insert(LMGS, h)
+	end
+end
+if #LMGS == 0 then LMGS = heavy_pool end
+C.LMGS = LMGS
 C.units = units
 C.incidents = incidents
 C.new_incident = new_incident

@@ -156,6 +156,9 @@ local UNARMED_WEAPON = 0xA2719263 -- the game's unarmed / no-weapon hash
 local PISTOLS = C.PISTOLS
 local RIFLES = C.RIFLES
 local PATROL_HEAVY = C.PATROL_HEAVY
+local SMGS = C.SMGS
+local MARKSMAN = C.MARKSMAN
+local LMGS = C.LMGS
 -- A chaotic call pile-up is the point of the mod, so this is sized for it:
 -- one scene holds at most 12 ground units (director.CONFIG.max_ground) of up to
 -- four officers, and several scenes can run side by side within active_m, so
@@ -266,7 +269,7 @@ end
 -- NO GUN for every officer), so they stood in the open with their fists out.
 -- VISE::_GIVE_ITEM_TO_PED runs the game's own give task; the item lands a few
 -- frames later.
-local function give_gun(o: string, heavy: boolean): number?
+local function give_gun(o: string, heavy: boolean, role: string?): number?
 	if C.time.now - (arm_at[o] or -99.0) < 10.0 then return given_weapon[o] end
 	if arm_at[o] == nil then arm_n += 1 end
 	arm_at[o] = C.time.now
@@ -275,7 +278,19 @@ local function give_gun(o: string, heavy: boolean): number?
 	-- often an SMG or a shotgun instead - a whole crew of identical pistols
 	-- read as staged, and in reality a patrol car carries more than one
 	-- long gun. The roll is per give, and the walk starts at a random slot.
-	local pool = if heavy then RIFLES elseif math.random(100) <= 25 then PATROL_HEAVY else PISTOLS
+	-- Realistic tiers: a SWAT entry man mostly carries a rifle with an SMG
+	-- for close work and one marksman rifle on the team; NOOSE (military
+	-- kit) adds belt-fed MGs. Patrol keeps last round's spread.
+	local pool: { number }
+	if not heavy then
+		pool = if math.random(100) <= 25 then PATROL_HEAVY else PISTOLS
+	elseif role == "noose" then
+		local r = math.random(100)
+		pool = if r <= 20 then LMGS elseif r <= 35 then MARKSMAN else RIFLES
+	else
+		local r = math.random(100)
+		pool = if r <= 15 then MARKSMAN elseif r <= 40 then SMGS else RIFLES
+	end
 	local start = math.random(#pool)
 	for i = 0, #pool - 1 do
 		local w = pool[((start - 1 + i) % #pool) + 1]
@@ -299,7 +314,7 @@ end
 -- in combat (VISE cookbook), so the hash we gave is selected directly instead
 -- of trusting that answer - that is why the crew kept reading NO GUN and never
 -- fired even after the give.
-local function draw_weapon(o: string, heavy: boolean?): boolean
+local function draw_weapon(o: string, heavy: boolean?, role: string?): boolean
 	-- What this crew was given wins over "best": the game ranks a pistol above
 	-- the patrol shotgun, so a man carrying both always drew the pistol. Only a
 	-- ped with no record (a heavy handed a whole tactical collection) asks the
@@ -328,7 +343,7 @@ local function draw_weapon(o: string, heavy: boolean?): boolean
 	-- Nothing recorded and nothing to ask the game about: hand one over, then
 	-- select what the give task accepted (the item lands a few frames later, so
 	-- the next draw re-selects it).
-	local give = give_gun(o, heavy == true)
+	local give = give_gun(o, heavy == true, role)
 	if give ~= nil then
 		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", o, give, true, 0, false, false, 0)
 		return true

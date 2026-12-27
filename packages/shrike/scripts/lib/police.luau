@@ -344,7 +344,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 			if alive(o) then
 				local key = o :: string
 				if first or u.polls % 8 == 0 then
-					draw_weapon(key, u.role == "swat" or u.role == "noose")
+					draw_weapon(key, u.role == "swat" or u.role == "noose", u.role)
 				end
 			end
 		end
@@ -596,7 +596,7 @@ local function police_poll(u: Unit, ped: string, px: number, py: number, pz: num
 		end
 		for _, o in u.crew do
 			if alive(o) and (first or u.polls % 8 == 0) then
-				draw_weapon(o :: string, u.role == "swat" or u.role == "noose")
+				draw_weapon(o :: string, u.role == "swat" or u.role == "noose", u.role)
 			end
 		end
 	end
