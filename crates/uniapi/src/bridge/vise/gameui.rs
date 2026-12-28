@@ -27,25 +27,9 @@ pub const GAMEUI_MIN_SIZE: usize =
 pub const GAMEUI_ATLAS_SIZE: usize =
     std::mem::offset_of!(ViseGameuiApiV1, game_atlas) + std::mem::size_of::<usize>();
 
-/// Slots VISE appended after `glyph_atlas` in ABI 1.11 (commit fa5e3fc): the
-/// fourteen settings-page entries, `raster_frame`, then `sprite_budget`.
-/// The generated table ([`ViseGameuiApiV1`], from the bundled VISE headers)
-/// stops at `glyph_atlas`, so the two tail pointers are read from an
-/// over-sized copy of the table (`vise_core_get_gameui_api` copies
-/// `min(buffer, host table)` bytes and writes the filled size to `size`).
-const TAIL_SETTINGS_PAGE_SLOTS: usize = 14;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct GameUiTail {
-    settings_page: [usize; TAIL_SETTINGS_PAGE_SLOTS],
-    raster_frame: usize,
-    sprite_budget: usize,
-}
-
-/// Smallest host table that carries `sprite_budget`.
-pub const GAMEUI_SPRITE_BUDGET_SIZE: usize =
-    std::mem::size_of::<ViseGameuiApiV1>() + std::mem::size_of::<GameUiTail>();
+/// Smallest host table that carries `sprite_budget` (the last slot of the
+/// generated table, from VISE ABI 1.11 / commit fa5e3fc).
+pub const GAMEUI_SPRITE_BUDGET_SIZE: usize = std::mem::size_of::<ViseGameuiApiV1>();
 
 /// `vise_gameui_sprite_budget_v1`: how many script sprites (`_DRAW_SCRIPT_SPRITE_WITH_UV`)
 /// went through VISE's native registry this game frame, against the game's
@@ -104,8 +88,8 @@ impl GameUi {
         let get: GetGameUiFn = unsafe { std::mem::transmute(proc) };
 
         let base = std::mem::size_of::<ViseGameuiApiV1>();
-        // An over-sized buffer, so the slots VISE appended after the generated
-        // table (`raster_frame`, `sprite_budget`) come back too.
+        // Zeroed past what an older host fills, so a slot it does not have
+        // reads as None.
         let mut buf = vec![0u8; GAMEUI_SPRITE_BUDGET_SIZE];
         let ok = unsafe { get(buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
         if ok == 0 {
@@ -118,10 +102,9 @@ impl GameUi {
         if api.available == 0 || (api.size as usize) < GAMEUI_MIN_SIZE {
             return None;
         }
-        let tail: GameUiTail =
-            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(base) as *const GameUiTail) };
-        let sprite_budget = if (api.size as usize) >= GAMEUI_SPRITE_BUDGET_SIZE && tail.sprite_budget != 0 {
-            Some(unsafe { std::mem::transmute::<usize, SpriteBudgetFn>(tail.sprite_budget) })
+        let sprite_budget = if (api.size as usize) >= GAMEUI_SPRITE_BUDGET_SIZE {
+            api.sprite_budget
+                .map(|f| unsafe { std::mem::transmute::<_, SpriteBudgetFn>(f) })
         } else {
             None
         };
@@ -532,8 +515,8 @@ mod tests {
         // and `sprite_budget` after `glyph_atlas` (the last slot our
         // generated table has).
         let base = std::mem::size_of::<ViseGameuiApiV1>();
-        assert_eq!(base, std::mem::offset_of!(ViseGameuiApiV1, glyph_atlas) + 8);
-        assert_eq!(GAMEUI_SPRITE_BUDGET_SIZE, base + 16 * 8);
+        assert_eq!(base, std::mem::offset_of!(ViseGameuiApiV1, sprite_budget) + 8);
+        assert_eq!(GAMEUI_SPRITE_BUDGET_SIZE, base);
         // `vise_gameui_sprite_budget_v1` is seven u32s.
         assert_eq!(std::mem::size_of::<SpriteBudget>(), 28);
         assert_eq!(std::mem::offset_of!(SpriteBudget, warn_at), 20);

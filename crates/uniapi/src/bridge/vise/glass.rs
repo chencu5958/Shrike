@@ -60,6 +60,8 @@ const DRAW_ORDER: i32 = 4;
 /// The picture name the screen image is uploaded under (its texture hash is
 /// `joaat` of this name).
 const GLASS_PICTURE: &str = "shrike_phone_glass";
+/// Seconds between "N screen upload(s)" log lines (only when N > 0).
+const UPLOAD_LOG_S: f64 = 5.0;
 /// A rasterized frame that takes longer than this keeps the previous good
 /// picture instead of uploading (VISE's own `raster_frame` uses 8 ms).
 const RASTER_BUDGET: Duration = Duration::from_millis(8);
@@ -106,6 +108,12 @@ pub struct PhoneDisplay {
     /// it was rasterized from.
     pixels: Vec<u8>,
     frame_hash: u64,
+    /// A copy of the last uploaded screen image: a frame whose pixels are
+    /// identical is not uploaded again.
+    uploaded: Vec<u8>,
+    /// Screen uploads since the last "N upload(s)" log line and its time.
+    uploads: u32,
+    uploads_at: f64,
     /// Picture key of the uploaded screen image.
     picture_key: Option<u64>,
     /// True when the host refused a screen picture: the atlas sprites remain.
@@ -153,6 +161,9 @@ impl PhoneDisplay {
             told_no_natives: false,
             pixels: Vec::new(),
             frame_hash: u64::MAX,
+            uploaded: Vec::new(),
+            uploads: 0,
+            uploads_at: 0.0,
             picture_key: None,
             picture_failed: false,
             told_picture: false,
@@ -267,33 +278,40 @@ impl PhoneDisplay {
                         ),
                     );
                 }
-                let uploaded = if keep_previous {
-                    None
-                } else {
+                if !keep_previous {
                     self.frame_hash = hash;
-                    let uploaded = match &self.picture_upload {
-                        Some(upload) => upload(&self.pixels),
-                        None => gameui().and_then(|ui| {
-                            ui.picture_rgba(GLASS_PICTURE, GLASS_W, GLASS_H, &self.pixels)
-                        }),
-                    };
-                    if uploaded.is_some() {
+                    // The same image as the last upload: nothing to send. A
+                    // draw list can change without the picture changing, and
+                    // a screen that does not move is never uploaded again.
+                    if self.picture_key.is_some() && self.pixels == self.uploaded {
                         self.told_budget = false;
                         self.over_budget_run = 0;
-                    }
-                    uploaded
-                };
-                match uploaded {
-                    Some(key) => self.picture_key = Some(key),
-                    None if keep_previous => {}
-                    None => {
-                        self.picture_failed = true;
-                        if !self.told_picture {
-                            self.told_picture = true;
-                            host.log(
-                                VISE_LOG_INFO,
-                                "phone display: the host refused the screen picture (picture_rgba): using the UI kit atlas sprites instead",
-                            );
+                    } else {
+                        let uploaded = match &self.picture_upload {
+                            Some(upload) => upload(&self.pixels),
+                            None => gameui().and_then(|ui| {
+                                ui.picture_rgba(GLASS_PICTURE, GLASS_W, GLASS_H, &self.pixels)
+                            }),
+                        };
+                        match uploaded {
+                            Some(key) => {
+                                self.picture_key = Some(key);
+                                self.uploaded.clear();
+                                self.uploaded.extend_from_slice(&self.pixels);
+                                self.uploads = self.uploads.saturating_add(1);
+                                self.told_budget = false;
+                                self.over_budget_run = 0;
+                            }
+                            None => {
+                                self.picture_failed = true;
+                                if !self.told_picture {
+                                    self.told_picture = true;
+                                    host.log(
+                                        VISE_LOG_INFO,
+                                        "phone display: the host refused the screen picture (picture_rgba): using the UI kit atlas sprites instead",
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -396,6 +414,21 @@ impl PhoneDisplay {
             if self.warm >= WARM_FRAMES {
                 self.bind(host, now);
             }
+        }
+        // How often the screen image is sent: a static screen uploads once,
+        // an animated one once per changed frame.
+        if now - self.uploads_at >= UPLOAD_LOG_S {
+            if self.uploads > 0 {
+                host.log(
+                    VISE_LOG_INFO,
+                    &format!(
+                        "phone display: {} screen upload(s) in the last {:.0} s",
+                        self.uploads, UPLOAD_LOG_S
+                    ),
+                );
+            }
+            self.uploads = 0;
+            self.uploads_at = now;
         }
         self.on_glass = true;
         true
@@ -1519,6 +1552,55 @@ mod tests {
         assert!(d.tick(&vh, 1.0, true, &glass));
         assert_eq!(uploads.load(Ordering::SeqCst), 2, "uploaded after the run");
         assert_eq!(d.over_budget_run, 0, "the run starts over");
+    }
+
+    #[test]
+    fn a_changed_draw_list_that_rasterizes_the_same_pixels_is_not_uploaded_again() {
+        let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let h = host();
+        let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+        let uploads = std::sync::Arc::new(AtomicU32::new(0));
+        let seen = uploads.clone();
+        let mut d = PhoneDisplay::new()
+            .with_picture(move |_: &[u8]| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Some(0x7777)
+            })
+            .with_raster_budget(Duration::from_secs(60));
+        let glass = shared();
+        glass.lock().unwrap().cmds = vec![DrawCmd::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: GLASS_W as f32,
+            h: GLASS_H as f32,
+            color: Color::rgba(0.1, 0.2, 0.3, 1.0),
+            rounding: 0.0,
+        }];
+        assert!(d.tick(&vh, 1.0, true, &glass));
+        assert_eq!(uploads.load(Ordering::SeqCst), 1, "the first frame goes up");
+        // Another op that is off the glass: the draw list changes, the pixels
+        // do not.
+        glass.lock().unwrap().cmds.push(DrawCmd::Rect {
+            x: -200.0,
+            y: -200.0,
+            w: 50.0,
+            h: 50.0,
+            color: Color::rgba(1.0, 0.0, 0.0, 1.0),
+            rounding: 0.0,
+        });
+        assert!(d.tick(&vh, 1.0, true, &glass));
+        assert_eq!(uploads.load(Ordering::SeqCst), 1, "same pixels: not uploaded again");
+        // A visible change goes up.
+        glass.lock().unwrap().cmds.push(DrawCmd::Rect {
+            x: 10.0,
+            y: 10.0,
+            w: 20.0,
+            h: 20.0,
+            color: Color::rgba(1.0, 0.0, 0.0, 1.0),
+            rounding: 0.0,
+        });
+        assert!(d.tick(&vh, 1.0, true, &glass));
+        assert_eq!(uploads.load(Ordering::SeqCst), 2);
     }
 
     #[test]
