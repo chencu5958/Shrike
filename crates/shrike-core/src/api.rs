@@ -56,6 +56,24 @@ pub struct PlayerState {
     pub wanted_level: u32,
 }
 
+/// What the game's phone is doing, as reported by the host every tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhoneState {
+    /// The phone home is registered (the phone is open on screen).
+    pub open: bool,
+    /// Normalized (0..1) phone screen rectangle: x, y, w, h.
+    pub rect: [f32; 4],
+}
+
+impl Default for PhoneState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            rect: crate::phone::DEFAULT_RECT,
+        }
+    }
+}
+
 /// Errors returned by a host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -99,4 +117,24 @@ pub trait Host {
 
     /// Whether the unit currently has line of sight to the player at `at`.
     fn officer_has_los(&self, id: EntityId, at: Vec3) -> bool;
+
+    /// The game phone's state this tick: open flag and the normalized phone
+    /// screen rectangle (used to anchor an overlay to the phone glass).
+    fn phone_state(&self) -> PhoneState {
+        PhoneState::default()
+    }
+
+    /// Register an app tile on the game's phone home grid (`name` is the
+    /// host-side id, `label` the text under the tile). False when the host
+    /// has no phone tiles or cannot add one yet.
+    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+        let _ = (name, label);
+        false
+    }
+
+    /// How many times the tile `name` was opened since the previous call.
+    fn phone_tile_poll(&mut self, name: &str) -> u32 {
+        let _ = name;
+        0
+    }
 }

@@ -1,0 +1,12 @@
+//! Layout and text metrics for the Shrike UI kit.
+//!
+//! `font` (the TrueType face, parsed and rasterized at run time) and `layout`
+//! (a Taffy wrapper: CSS-like styles in, pixel boxes out) live here so Core
+//! and the dev page's wasm build run exactly the same code.
+
+pub mod font;
+pub mod json;
+pub mod layout;
+
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;

@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "lib": ["ES2020"],
+    "skipLibCheck": true,
+    "types": [],
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment",
+    "baseUrl": ".",
+    "paths": { "@shrike/ui": ["./sdk/ui.ts"] }
+  },
+  "include": ["extensions/*/src/**/*", "sdk/*.ts"]
+}

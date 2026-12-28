@@ -1,5 +1,6 @@
+"use strict";
 (() => {
-  // ../../packages/shrike/extensions/hello.ts
+  // ../../packages/shrike/extensions/hello/src/entry.ts
   var TEXT = "Hello World";
   shrike.log("hello extension loaded (TypeScript)");
   shrike.emit("shrike.hello", { text: TEXT, from: "shrike-ext" });

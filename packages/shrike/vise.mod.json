@@ -1,0 +1,12 @@
+{
+  "schema": "vise.mod.v1",
+  "id": "shrike",
+  "version": "0.1.0",
+  "plugins": [
+    "plugins/shrike_core.asi"
+  ],
+  "meta": {
+    "author": "chencu5958",
+    "license": "MPL-2.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "schema": "shrike.ext.v1",
+  "id": "phone-test",
+  "name": "Phone Test",
+  "version": "0.1.0",
+  "entry": "phone-test.js",
+  "author": "chencu5958",
+  "description": "Phone-anchored overlay test: draws inside the game phone screen rect from VISE",
+  "api": 1
+}

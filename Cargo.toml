@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/uniapi",
     "crates/shrike-core",
+    "crates/shrike-layout",
     "tools/vise-sync",
 ]
 

@@ -1,0 +1,12 @@
+[package]
+name = "shrike-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+ab_glyph = "0.2"
+taffy = "0.9"

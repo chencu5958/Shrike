@@ -1,0 +1,10 @@
+{
+  "schema": "shrike.ext.v1",
+  "id": "phone",
+  "name": "Shrike Phone",
+  "version": "0.1.0",
+  "entry": "phone.js",
+  "author": "chencu5958",
+  "description": "Shrike phone app (TSX, Shrike UI kit)",
+  "api": 1
+}

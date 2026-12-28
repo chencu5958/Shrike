@@ -9,11 +9,15 @@
 //! - [`build`] - plugin metadata (`META`, read from `Cargo.toml`) and the
 //!   exported `vise_plugin_init`.
 //! - [`plugin`] - the Shrike plugin: builds a `shrike_core::Engine`, loads the
-//!   extensions, registers the HUD and forwards tick / events.
+//!   extensions, registers the HUD, the F3 / F4 DebugUI keys and forwards
+//!   tick / events.
 //! - [`hud`] - replays Core's draw list through `vise_draw_api_v1` (drawing and
 //!   canvas upload live here, on the UniAPI side).
 //! - [`gameui`] - the `vise_gameui_api_v1` table (`vise_core_get_gameui_api`).
-//! - [`phone`] - phone tile registration and polling.
+//! - [`phone`] - the built-in phone tile (Core's own app).
+//! - [`native`] - `invoke_native`: calling game natives by hash (ABI 1.1).
+//! - [`glass`] - drawing an app screen on the player's phone display: its
+//!   render target, bound to the phone entity in the player's hand.
 //! - [`paths`] - where the plugin was loaded from and where its extensions are.
 //! - [`modules`] - only the interface-name translation table (VISE slot ->
 //!   UniAPI interface).
@@ -25,9 +29,11 @@ pub mod abi;
 pub mod build;
 pub mod entry;
 pub mod gameui;
+pub mod glass;
 pub mod host;
 pub mod hud;
 pub mod modules;
+pub mod native;
 pub mod paths;
 pub mod phone;
 pub mod plugin;

@@ -1,5 +1,5 @@
-/// <reference path="./shrike.d.ts" />
-// Shrike hello extension - TypeScript, compiled to extensions/hello.js.
+/// <reference path="../../../sdk/shrike.d.ts" />
+// Shrike hello extension - TypeScript, bundled to extensions/hello/hello.js.
 //
 // It runs inside Shrike Core's embedded QuickJS runtime. The only API it
 // has is the `shrike` global: log, emit (to the VISE event bus), command

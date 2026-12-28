@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 rquickjs = "0.15"
+shrike-layout = { path = "../shrike-layout" }

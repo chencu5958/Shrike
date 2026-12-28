@@ -9,7 +9,8 @@
 
 pub use super::abi::*;
 
-use shrike_core::{Capabilities, EntityId, Host, HostError, PlayerState, PoliceRole, Vec3};
+use super::gameui::GameUi;
+use shrike_core::{Capabilities, EntityId, Host, HostError, PhoneState, PlayerState, PoliceRole, Vec3};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -156,9 +157,60 @@ impl ViseHost {
         }
     }
 
+    /// Register a game-window keyboard callback ("keyboard" capability).
+    /// The callback may run on the game window thread, so it must only record
+    /// state; do not call natives from it.
+    pub fn register_key(&self, callback: ViseKeyFn, user: *mut c_void) -> i32 {
+        let h = unsafe { &*self.host };
+        match h.register_key {
+            Some(register) => {
+                let mut handle = ViseHandle::default();
+                unsafe { register(h.ctx, callback, user, &mut handle) }
+            }
+            None => VISE_ERR_NOT_SUPPORTED,
+        }
+    }
+
     /// Ask the host whether a capability is live.
     pub fn capability(&self, name: &str) -> bool {
         has_capability(unsafe { &*self.host }, name)
+    }
+
+    /// The raw host table this adapter wraps (for the native call helpers).
+    pub(crate) fn raw(&self) -> *const ViseHostApiV1 {
+        self.host
+    }
+}
+
+/// Phone tiles requested by extensions (`shrike.phone.app`), kept across the
+/// per-call `ViseHost` values.
+static TILES: std::sync::Mutex<Option<super::glass::Tiles>> = std::sync::Mutex::new(None);
+
+/// Register the tile `name` (retried until the host accepts it). True when
+/// the host has the tile.
+pub fn phone_tile_add(host: &ViseHost, name: &str, label: &str) -> bool {
+    let mut guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    let tiles = guard.get_or_insert_with(super::glass::Tiles::new);
+    tiles.add(name, label);
+    tiles.poll(host, name);
+    tiles.is_registered(name)
+}
+
+/// (name, tile id) of every phone tile the host accepted (diagnostics).
+pub fn tile_ids() -> Vec<(String, u32)> {
+    let guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(tiles) => tiles.ids(),
+        None => Vec::new(),
+    }
+}
+
+/// Launches of the tile `name` since the previous call.
+pub fn phone_tile_poll(host: &ViseHost, name: &str) -> u32 {
+    let mut guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(tiles) => tiles.poll(host, name),
+        None => 0,
     }
 }
 
@@ -170,6 +222,34 @@ fn has_capability(h: &ViseHostApiV1, name: &str) -> bool {
             status == VISE_OK && present != 0
         }
         None => false,
+    }
+}
+
+/// Cached copy of the Game UI table (the host's table never changes; the
+/// slots are read fresh on every call).
+pub(super) fn gameui() -> Option<std::sync::Arc<GameUi>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<Arc<GameUi>>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = GameUi::acquire().map(Arc::new);
+    }
+    slot.clone()
+}
+
+/// The game phone's open flag and normalized screen rect, from
+/// `vise_gameui_api_v1` (`phone_is_open` / `phone_screen_rect`). Falls back to
+/// closed and the 16:9 default rect when the table or those slots are missing.
+pub fn phone_state() -> PhoneState {
+    let Some(ui) = gameui() else {
+        return PhoneState::default();
+    };
+    PhoneState {
+        open: ui.phone_is_open().unwrap_or(false),
+        rect: ui
+            .phone_screen_rect()
+            .unwrap_or(shrike_core::phone::DEFAULT_RECT),
     }
 }
 
@@ -201,6 +281,18 @@ impl Host for ViseHost {
 
     fn officer_has_los(&self, _id: EntityId, _at: Vec3) -> bool {
         false
+    }
+
+    fn phone_state(&self) -> PhoneState {
+        phone_state()
+    }
+
+    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+        phone_tile_add(self, name, label)
+    }
+
+    fn phone_tile_poll(&mut self, name: &str) -> u32 {
+        phone_tile_poll(self, name)
     }
 }
 
@@ -363,5 +455,12 @@ mod tests {
         assert_eq!(h.abi_minor(), 4);
         assert_eq!(h.emit("shrike.hello", r#"{"text":"Hello World"}"#), VISE_OK);
         assert_eq!(LAST_EMIT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn phone_state_falls_back_when_the_gameui_table_is_absent() {
+        // No vise_core.dll in the test process: closed, with the 16:9 rect.
+        assert_eq!(phone_state(), PhoneState::default());
+        assert_eq!(phone_state().rect, [0.775, 0.445, 0.175, 0.485]);
     }
 }

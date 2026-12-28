@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shrike Dev</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body { margin: 0; background: #0d1015; color: #d8dee9; font: 13px/1.5 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 16px; background: #12161d; border-bottom: 1px solid #222936; }
+  header b { color: #ffb840; font-size: 15px; }
+  header span { color: #8b96a8; }
+  header .spacer { flex: 1 1 auto; }
+  button { background: #1d2531; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #263040; }
+  main { flex: 1; min-height: 0; display: grid; gap: 16px; padding: 16px; align-items: start;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) clamp(150px, 14vw, 220px) clamp(240px, 22vw, 360px); }
+  canvas#phone { max-width: 220px; margin: 0 auto; }
+  section { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  h2 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #8b96a8; }
+  canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #15181e; border: 1px solid #222936; border-radius: 6px; }
+  aside { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { padding: 3px 8px; border-radius: 4px; background: #12161d; margin-bottom: 4px; font-family: Consolas, monospace; }
+  li.ok { color: #33d973; }
+  li.bad { color: #f25454; }
+  pre { margin: 0; padding: 8px; background: #12161d; border: 1px solid #222936; border-radius: 6px; max-height: min(260px, 30vh); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; }
+  form { display: flex; gap: 6px; min-width: 0; }
+  input { flex: 1; min-width: 0; background: #12161d; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
+  /* Narrow window: preview + live side by side, panel below; then a single column. */
+  @media (max-width: 1180px) {
+    main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    aside { grid-column: 1 / -1; }
+    canvas#phone { max-width: 180px; }
+  }
+  @media (max-width: 720px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    header .spacer { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <b>Shrike Dev</b>
+  <span id="status">connecting...</span>
+  <span id="tick"></span>
+  <span class="spacer"></span>
+  <button id="toggle">Phone: closed</button>
+  <button id="reload" title="Reload the page">Reload</button>
+</header>
+<main>
+  <section>
+    <h2>Browser preview - extensions run here against a shrike shim</h2>
+    <canvas id="preview"></canvas>
+  </section>
+  <section>
+    <h2>Phone display - shrike.phone.app screens (690 x 1206)</h2>
+    <canvas id="phone"></canvas>
+  </section>
+  <section>
+    <h2>Game (live) - the frame the game is drawing right now</h2>
+    <canvas id="live"></canvas>
+  </section>
+  <aside>
+    <h2>Extensions</h2>
+    <ul id="exts"></ul>
+    <h2>Phone apps - tap to open</h2>
+    <div id="phoneApps"></div>
+    <h2>Console</h2>
+    <form id="evalForm">
+      <input id="evalInput" placeholder="shrike.toast('hi')  /  1 + 1">
+      <button>Run in game</button>
+    </form>
+    <pre id="evalOut"></pre>
+    <h2>Core log</h2>
+    <pre id="logs"></pre>
+  </aside>
+</main>
+<script src="/shim.js"></script>
+<script src="/dev.js"></script>
+</body>
+</html>
