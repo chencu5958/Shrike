@@ -74,6 +74,37 @@ impl Default for PhoneState {
     }
 }
 
+/// The game's current display language, as reported by the host.
+///
+/// `tag` is the BCP-47-style code extensions see (`shrike.game.language()`):
+/// "en", "fr", "de", "it", "es", "pt-BR", "pl", "ru", "ko", "zh-TW", "ja",
+/// "es-MX", "zh-CN". `id` is the host's own numeric value (VISE: the game's
+/// `LOCALIZATION::GET_CURRENT_LANGUAGE` native - on 1.0.2.1 the JOAAT hash
+/// of the tag, e.g. `joaat("zh-hans")`); -1 when the tag is a fallback
+/// rather than the game's own answer (VISE: the Windows display language,
+/// used only when the native fails or answers a value no table knows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameLanguage {
+    pub tag: String,
+    pub id: i32,
+}
+
+impl GameLanguage {
+    /// What Core assumes when the host cannot tell: English.
+    pub fn english() -> Self {
+        Self {
+            tag: "en".to_string(),
+            id: -1,
+        }
+    }
+}
+
+impl Default for GameLanguage {
+    fn default() -> Self {
+        Self::english()
+    }
+}
+
 /// Errors returned by a host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -136,5 +167,11 @@ pub trait Host {
     fn phone_tile_poll(&mut self, name: &str) -> u32 {
         let _ = name;
         0
+    }
+
+    /// The game's current display language. `None` when the host cannot
+    /// tell; Core then treats the game as English ([`GameLanguage::english`]).
+    fn language(&self) -> Option<GameLanguage> {
+        None
     }
 }

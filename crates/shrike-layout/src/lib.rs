@@ -1,4 +1,4 @@
-//! Layout and text metrics for the Shrike UI kit.
+//! Layout and text metrics for the Kestrel UI Engine (Shrike Core's UI kit).
 //!
 //! `font` (the TrueType face, parsed and rasterized at run time) and `layout`
 //! (a Taffy wrapper: CSS-like styles in, pixel boxes out) live here so Core

@@ -9,7 +9,9 @@
 //! Only the script tick thread may call these: the host rejects calls from
 //! the overlay render thread.
 
-use super::abi::{VISE_NATIVE_MAX_ARGS, VISE_NATIVE_MAX_RETURNS, VISE_OK, ViseNativeCtxV1};
+use super::abi::{
+    VISE_ERR_NOT_SUPPORTED, VISE_NATIVE_MAX_ARGS, VISE_NATIVE_MAX_RETURNS, VISE_OK, ViseNativeCtxV1,
+};
 use super::host::ViseHost;
 use shrike_core::Host;
 
@@ -115,13 +117,19 @@ impl NativeResult {
 /// Call the native `hash` with `call`. `None` when the host has no native
 /// bridge (`query_capability("natives")` was 0) or the call failed.
 pub fn call(host: &ViseHost, hash: u64, call: NativeCall) -> Option<NativeResult> {
+    call_result(host, hash, call).ok()
+}
+
+/// Like [`call`], but keeps why a call failed: `Err(VISE_ERR_NOT_SUPPORTED)`
+/// when the host has no native bridge, otherwise the host's status code.
+pub fn call_result(host: &ViseHost, hash: u64, call: NativeCall) -> Result<NativeResult, i32> {
     // Cached at init (`query_capability("natives")`): the sprite path calls
     // this once per sprite, so no host round trip per call.
     if !host.capabilities().native_invoke {
-        return None;
+        return Err(VISE_ERR_NOT_SUPPORTED);
     }
     let h = unsafe { &*host.raw() };
-    let invoke = h.invoke_native?;
+    let invoke = h.invoke_native.ok_or(VISE_ERR_NOT_SUPPORTED)?;
     let mut ctx = ViseNativeCtxV1 {
         size: std::mem::size_of::<ViseNativeCtxV1>() as u32,
         arg_count: call.arg_count(),
@@ -132,9 +140,9 @@ pub fn call(host: &ViseHost, hash: u64, call: NativeCall) -> Option<NativeResult
     };
     let status = unsafe { invoke(h.ctx, hash, &mut ctx) };
     if status != VISE_OK {
-        return None;
+        return Err(status);
     }
-    Some(NativeResult {
+    Ok(NativeResult {
         returns: ctx.returns,
     })
 }
@@ -155,6 +163,129 @@ pub const DRAW_SCRIPT_SPRITE_WITH_UV: u64 = 0x9F47_B86C_D5A2_8148;
 pub const SET_SCRIPT_GFX_DRAW_ORDER: u64 = 0xE374_C7EB_3033_87C6;
 /// `PAD::DISABLE_CONTROL_ACTION(inputGroup, control, disable)`.
 pub const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+/// `LOCALIZATION::GET_CURRENT_LANGUAGE()` -> i32: the game's display
+/// language. See [`language_from_native`] for what the value means.
+pub const GET_CURRENT_LANGUAGE: u64 = 0x397C_A033_246E_825A;
+
+/// The value `LOCALIZATION::GET_CURRENT_LANGUAGE` returned, as a
+/// BCP-47-style tag, or `None` for a value no table here knows.
+///
+/// On 1.0.2.1 the native returns the JOAAT hash of the game's language tag,
+/// not the RAGE index: the log of a Chinese game shows
+/// `0xB45136C5` (`joaat("zh-hans")`) and English shows `0x08659ED8`
+/// (`joaat("en")`). A value in `0..=12` is read as the RAGE language index
+/// instead (the order of the game's `-language` command line: 0 American
+/// English, 1 French, 2 German, 3 Italian, 4 Spanish, 5 Brazilian
+/// Portuguese, 6 Polish, 7 Russian, 8 Korean, 9 Traditional Chinese,
+/// 10 Japanese, 11 Mexican Spanish, 12 Simplified Chinese), which is what
+/// older builds answered.
+pub fn language_from_native(raw: i32) -> Option<&'static str> {
+    if (0..=12).contains(&raw) {
+        return language_tag(raw);
+    }
+    language_hash_tag(raw as u32)
+}
+
+/// The RAGE language index (0..=12) as a tag.
+pub fn language_tag(id: i32) -> Option<&'static str> {
+    Some(match id {
+        0 => "en",
+        1 => "fr",
+        2 => "de",
+        3 => "it",
+        4 => "es",
+        5 => "pt-BR",
+        6 => "pl",
+        7 => "ru",
+        8 => "ko",
+        9 => "zh-TW",
+        10 => "ja",
+        11 => "es-MX",
+        12 => "zh-CN",
+        _ => return None,
+    })
+}
+
+/// Language tag names the game's native may hash (seen: `zh-hans`, `en`;
+/// the rest are the common spellings of the languages the tag table names).
+const LANGUAGE_TAGS: &[(&str, &str)] = &[
+    ("en", "en"),
+    ("en-us", "en"),
+    ("en-gb", "en"),
+    ("american", "en"),
+    ("english", "en"),
+    ("fr", "fr"),
+    ("fr-fr", "fr"),
+    ("french", "fr"),
+    ("francais", "fr"),
+    ("de", "de"),
+    ("de-de", "de"),
+    ("german", "de"),
+    ("deutsch", "de"),
+    ("it", "it"),
+    ("it-it", "it"),
+    ("italian", "it"),
+    ("italiano", "it"),
+    ("es", "es"),
+    ("es-es", "es"),
+    ("spanish", "es"),
+    ("espanol", "es"),
+    ("es-mx", "es-MX"),
+    ("es-419", "es-MX"),
+    ("mexican", "es-MX"),
+    ("pt", "pt-BR"),
+    ("pt-br", "pt-BR"),
+    ("portuguese", "pt-BR"),
+    ("portugues", "pt-BR"),
+    ("pl", "pl"),
+    ("pl-pl", "pl"),
+    ("polish", "pl"),
+    ("ru", "ru"),
+    ("ru-ru", "ru"),
+    ("russian", "ru"),
+    ("ko", "ko"),
+    ("ko-kr", "ko"),
+    ("korean", "ko"),
+    ("ja", "ja"),
+    ("ja-jp", "ja"),
+    ("japanese", "ja"),
+    ("zh", "zh-CN"),
+    ("zh-cn", "zh-CN"),
+    ("zh-hans", "zh-CN"),
+    ("zh-hans-cn", "zh-CN"),
+    ("chinese", "zh-CN"),
+    ("chinesesimp", "zh-CN"),
+    ("simplified chinese", "zh-CN"),
+    ("zh-tw", "zh-TW"),
+    ("zh-hant", "zh-TW"),
+    ("zh-hant-tw", "zh-TW"),
+    ("chinesetrad", "zh-TW"),
+    ("traditional chinese", "zh-TW"),
+];
+
+/// JOAAT (the case-insensitive Jenkins one-at-a-time hash RAGE uses for
+/// names) of a language tag.
+pub fn joaat(name: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in name.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h = h.wrapping_add(h << 15);
+    h
+}
+
+/// The tag of a hashed language name, or `None` when no spelling here hashes
+/// to `hash`.
+pub fn language_hash_tag(hash: u32) -> Option<&'static str> {
+    LANGUAGE_TAGS
+        .iter()
+        .find(|(name, _)| joaat(name) == hash)
+        .map(|(_, tag)| *tag)
+}
 
 #[cfg(test)]
 mod tests {
@@ -167,6 +298,7 @@ mod tests {
     static SEEN: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
     static HAS_NATIVES: AtomicU32 = AtomicU32::new(1);
     static LAST_RETURNS: AtomicU32 = AtomicU32::new(0);
+    static LANG_ID: AtomicU32 = AtomicU32::new(12);
 
     unsafe extern "C" fn fake_query(_ctx: *mut c_void, name: super::super::abi::ViseStrView, out: *mut i32) -> i32 {
         let n = unsafe { std::slice::from_raw_parts(name.data as *const u8, name.len) };
@@ -182,6 +314,11 @@ mod tests {
         let c = unsafe { &mut *ctx };
         let args = c.args[..c.arg_count as usize].to_vec();
         SEEN.lock().unwrap().push((hash, args));
+        if hash == GET_CURRENT_LANGUAGE {
+            c.returns[0] = u64::from(LANG_ID.load(Ordering::SeqCst));
+            c.return_count = 1;
+            return VISE_OK;
+        }
         if LAST_RETURNS.load(Ordering::SeqCst) != 0 {
             // An allocation: the id is 42.
             c.returns[0] = 42;
@@ -254,5 +391,35 @@ mod tests {
         assert!(call(&plain, PLAYER_PED_ID, NativeCall::new()).is_none());
         assert!(SEEN.lock().unwrap().is_empty());
         HAS_NATIVES.store(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_game_language_native_maps_ids_and_tag_hashes() {
+        let h = host();
+        let vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        // The RAGE index table (older builds).
+        assert_eq!(language_tag(0), Some("en"));
+        assert_eq!(language_tag(5), Some("pt-BR"));
+        assert_eq!(language_tag(9), Some("zh-TW"));
+        assert_eq!(language_tag(12), Some("zh-CN"));
+        assert_eq!(language_tag(13), None);
+        // 1.0.2.1 hashes the language tag; the game's log showed these two.
+        assert_eq!(joaat("zh-hans"), 0xB45136C5);
+        assert_eq!(joaat("en"), 0x08659ED8);
+        assert_eq!(language_from_native(0xB45136C5u32 as i32), Some("zh-CN"));
+        assert_eq!(language_from_native(0x08659ED8u32 as i32), Some("en"));
+        assert_eq!(language_from_native(12), Some("zh-CN"));
+        assert_eq!(language_from_native(0x1234_5678u32 as i32), None);
+        LANG_ID.store(0xB45136C5, Ordering::SeqCst);
+        let r = call(&vh, GET_CURRENT_LANGUAGE, NativeCall::new()).expect("call succeeds");
+        assert_eq!(r.i32() as u32, 0xB45136C5);
+        assert_eq!(language_from_native(r.i32()), Some("zh-CN"));
+
+        // A failed call keeps its status code.
+        LAST_RETURNS.store(0, Ordering::SeqCst);
+        assert_eq!(
+            call_result(&vh, PLAYER_PED_ID, NativeCall::new()).unwrap_err(),
+            VISE_ERR_UNAVAILABLE
+        );
     }
 }

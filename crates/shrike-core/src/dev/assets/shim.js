@@ -26,6 +26,11 @@
 		vh: 720,
 		cur: "",
 		time: 0, // ms since the page started ticking
+		// The game's language the preview reports (`shrike.game.language()`):
+		// Simplified Chinese by default, set S.language = "en" to preview the
+		// English side of a bilingual extension.
+		language: "zh-CN",
+		languageId: 12,
 	};
 	// Where the ui ops go: the overlay frame, or the phone display while an
 	// app's draw callback runs.
@@ -159,6 +164,11 @@
 		// The browser preview has no pause menu: extensions are never paused.
 		paused: () => false,
 		onResume: () => {},
+		// The game's language (the preview defaults to Simplified Chinese).
+		game: {
+			language: () => S.language,
+			languageId: () => S.languageId,
+		},
 		// App bus (in-memory, no manifest checks in the preview).
 		bus: (() => {
 			const slots = new Map();

@@ -10,7 +10,9 @@
 pub use super::abi::*;
 
 use super::gameui::GameUi;
-use shrike_core::{Capabilities, EntityId, Host, HostError, PhoneState, PlayerState, PoliceRole, Vec3};
+use shrike_core::{
+    Capabilities, EntityId, GameLanguage, Host, HostError, PhoneState, PlayerState, PoliceRole, Vec3,
+};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -304,6 +306,139 @@ impl Host for ViseHost {
     fn phone_tile_poll(&mut self, name: &str) -> u32 {
         phone_tile_poll(self, name)
     }
+
+    /// The game's language: `LOCALIZATION::GET_CURRENT_LANGUAGE()` (a RAGE
+    /// language id, see [`super::native::language_tag`]). When the native
+    /// fails or answers an id outside the table, the Windows display
+    /// language stands in (`id` is -1 then: not the game's own answer);
+    /// `None` when even that is unknown, so Core treats the game as English.
+    /// What the native said (and why a fallback was used) is logged once per
+    /// distinct outcome.
+    fn language(&self) -> Option<GameLanguage> {
+        match super::native::call_result(
+            self,
+            super::native::GET_CURRENT_LANGUAGE,
+            super::native::NativeCall::new(),
+        ) {
+            Ok(r) => {
+                let raw = r.i32();
+                if let Some(tag) = super::native::language_from_native(raw) {
+                    language_log(
+                        self,
+                        VISE_LOG_INFO,
+                        format!(
+                            "language: GET_CURRENT_LANGUAGE -> {raw} (0x{:08x}) = {tag}",
+                            raw as u32
+                        ),
+                    );
+                    return Some(GameLanguage {
+                        tag: tag.to_string(),
+                        id: raw,
+                    });
+                }
+                language_log(
+                    self,
+                    VISE_LOG_WARN,
+                    format!(
+                        "language: GET_CURRENT_LANGUAGE returned an unknown value {raw} (0x{:08x})",
+                        raw as u32
+                    ),
+                );
+            }
+            Err(status) => {
+                language_log(
+                    self,
+                    VISE_LOG_WARN,
+                    format!("language: GET_CURRENT_LANGUAGE failed (status {status})"),
+                );
+            }
+        }
+        match system_language() {
+            Some(tag) => {
+                language_log(
+                    self,
+                    VISE_LOG_INFO,
+                    format!(
+                        "language: the game's language is unknown, using the Windows display language ({tag})"
+                    ),
+                );
+                Some(GameLanguage {
+                    tag: tag.to_string(),
+                    id: -1,
+                })
+            }
+            None => {
+                language_log(
+                    self,
+                    VISE_LOG_INFO,
+                    "language: no language detected, using English".to_string(),
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Log a language diagnostic line once per distinct message (the check runs
+/// on every tick, and a fallback adds a second line).
+fn language_log(host: &ViseHost, level: ViseLogLevel, message: String) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|m| m == &message) {
+        return;
+    }
+    if guard.len() >= 16 {
+        guard.remove(0);
+    }
+    guard.push(message.clone());
+    drop(guard);
+    host.log(level, &message);
+}
+
+/// The Windows display language as a tag (`GetUserDefaultUILanguage`), the
+/// stand-in when the game's own language cannot be read. `None` off Windows
+/// or for a language the table does not name.
+#[cfg(windows)]
+fn system_language() -> Option<&'static str> {
+    langid_tag(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+}
+
+#[cfg(not(windows))]
+fn system_language() -> Option<&'static str> {
+    None
+}
+
+/// A Windows LANGID (the `GetUserDefaultUILanguage` result) as a tag.
+fn langid_tag(langid: u16) -> Option<&'static str> {
+    let primary = langid & 0x03ff;
+    let sub = langid >> 10;
+    Some(match primary {
+        0x04 => match sub {
+            // Traditional Chinese, Hong Kong, Macau.
+            0x01 | 0x03 | 0x05 => "zh-TW",
+            // Simplified Chinese, Singapore.
+            _ => "zh-CN",
+        },
+        0x09 => "en",
+        0x0c => "fr",
+        0x07 => "de",
+        0x10 => "it",
+        0x0a => {
+            // SUBLANG_SPANISH_MEXICAN.
+            if sub == 0x02 {
+                "es-MX"
+            } else {
+                "es"
+            }
+        }
+        0x16 => "pt-BR",
+        0x15 => "pl",
+        0x19 => "ru",
+        0x12 => "ko",
+        0x11 => "ja",
+        _ => return None,
+    })
 }
 
 /// Fill `vise_plugin_info_v1` and register the tick callback.
@@ -358,12 +493,22 @@ pub fn host_ptr() -> *mut ViseHostApiV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
 
     static TICK_REGISTERED: AtomicU32 = AtomicU32::new(0);
     static LAST_EMIT: AtomicU32 = AtomicU32::new(0);
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     unsafe extern "C" fn fake_tick(_user: *mut c_void, _dt: f64) {}
+
+    unsafe extern "C" fn fake_log(_ctx: *mut c_void, _level: ViseLogLevel, message: ViseStrView) {
+        let text = unsafe { std::slice::from_raw_parts(message.data as *const u8, message.len) };
+        LOGGED
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(text).into_owned());
+    }
 
     unsafe extern "C" fn fake_register_tick(
         _ctx: *mut c_void,
@@ -398,6 +543,7 @@ mod tests {
             size: std::mem::size_of::<ViseHostApiV1>() as u32,
             abi_major: BRIDGE_ABI_MAJOR,
             abi_minor: minor,
+            log: Some(fake_log),
             register_tick: Some(fake_register_tick),
             emit_event: Some(fake_emit),
             ..Default::default()
@@ -472,5 +618,50 @@ mod tests {
         // No vise_core.dll in the test process: closed, with the 16:9 rect.
         assert_eq!(phone_state(), PhoneState::default());
         assert_eq!(phone_state().rect, [0.775, 0.445, 0.175, 0.485]);
+    }
+
+    #[test]
+    fn language_falls_back_to_the_windows_display_language_without_the_native_bridge() {
+        let host = fake_host(4);
+        let h = unsafe { ViseHost::from_raw(&host) }.expect("host validates");
+        LOGGED.lock().unwrap().clear();
+        let got = h.language();
+        match system_language() {
+            Some(tag) => {
+                let l = got.expect("the display language stands in");
+                assert_eq!(l.tag, tag);
+                assert_eq!(l.id, -1, "not the game's own answer");
+            }
+            None => assert_eq!(got, None),
+        }
+        // The first call explains what happened, the next one does not repeat it.
+        let lines = LOGGED.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("GET_CURRENT_LANGUAGE failed (status 3)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("using the Windows display language")
+                    || l.contains("no language detected")),
+            "{lines:?}"
+        );
+        let n = lines.len();
+        let _ = h.language();
+        let after = LOGGED.lock().unwrap().clone();
+        assert_eq!(after.len(), n, "logged once: {after:?}");
+
+        // The LANGID table: Simplified / Traditional Chinese, English, Spanish.
+        assert_eq!(langid_tag(0x0804), Some("zh-CN"));
+        assert_eq!(langid_tag(0x0404), Some("zh-TW"));
+        assert_eq!(langid_tag(0x0409), Some("en"));
+        assert_eq!(langid_tag(0x080a), Some("es-MX"));
+        assert_eq!(langid_tag(0x0c0a), Some("es"));
+        assert_eq!(langid_tag(0x0416), Some("pt-BR"));
+        assert_eq!(langid_tag(0x0411), Some("ja"));
+        assert_eq!(langid_tag(0xffff), None);
     }
 }

@@ -466,6 +466,22 @@ pub(super) fn install(
         )?;
     }
     {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_game_language",
+            Function::new(ctx.clone(), move || -> String {
+                s.borrow().language.clone()
+            })?,
+        )?;
+    }
+    {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_game_language_id",
+            Function::new(ctx.clone(), move || -> i32 { s.borrow().language_id })?,
+        )?;
+    }
+    {
         let apps = apps.clone();
         globals.set(
             "__shrike_bus_publish",

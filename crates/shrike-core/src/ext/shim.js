@@ -93,6 +93,16 @@ var shrike = (function () {
     // Called when the pause menu closes and the extension is running again.
     onResume: function (f) { if (typeof f === "function") resumes.push(f); },
     now: function () { return __shrike_now(); },
+    // The game the host is running (read-only): `language()` is the game's
+    // current display language as a tag ("en", "zh-CN", "zh-TW", "ja", ...;
+    // "en" when the host cannot tell), `languageId()` the host's numeric
+    // value (VISE: LOCALIZATION::GET_CURRENT_LANGUAGE, -1 when unknown).
+    // Read fresh on every call, so an app can detect its language at load
+    // time or follow a switch.
+    game: {
+      language: function () { return __shrike_game_language(); },
+      languageId: function () { return __shrike_game_language_id(); }
+    },
     profile: function (name, fn) {
       return function (dt) {
         __shrike_span_begin(String(name));

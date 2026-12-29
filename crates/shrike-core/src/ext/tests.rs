@@ -6,8 +6,24 @@ fn new_test_runtime() -> ExtRuntime {
         crate::ui::shared(),
         Arc::new(PhoneShared::new()),
         Arc::new(crate::apps::Apps::new()),
+        &crate::api::GameLanguage::english(),
     )
     .unwrap()
+}
+
+#[test]
+fn game_language_is_read_from_core_and_follows_a_change() {
+    let ext = new_test_runtime();
+    let probe = r#"shrike.log(shrike.game.language() + " " + shrike.game.languageId());"#;
+    ext.load("l1", probe).unwrap();
+    assert_eq!(ext.take_logs(), vec!["en -1".to_string()]);
+
+    ext.set_language(&crate::api::GameLanguage {
+        tag: "zh-CN".to_string(),
+        id: 12,
+    });
+    ext.load("l2", probe).unwrap();
+    assert_eq!(ext.take_logs(), vec!["zh-CN 12".to_string()]);
 }
 
 #[test]

@@ -202,3 +202,25 @@ fn images_are_tinted_and_clipped() {
     assert_eq!(px(&img, 50, 38, 5), [0, 0, 255, 255]);
     assert_eq!(px(&img, 50, 46, 5), [0, 0, 0, 255], "unknown image id draws nothing");
 }
+
+#[test]
+fn an_outline_paints_all_four_sides() {
+    // A rounded card outline (the focused card's border in the phone UI):
+    // the ring must cover the left and right sides as well as top and bottom.
+    for t in [1.0f32, 2.0, 4.0] {
+        let cmds = vec![DrawCmd::RectOutline {
+            x: 20.0,
+            y: 20.0,
+            w: 200.0,
+            h: 120.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            rounding: 16.0,
+            thickness: t,
+        }];
+        let img = render(&cmds, &[], 240, 160);
+        let lit = |x: u32, y: u32| px(&img, 240, x, y)[0] > 120;
+        assert!(lit(20, 80) && lit(219, 80), "t={t}: left/right sides");
+        assert!(lit(120, 20) && lit(120, 139), "t={t}: top/bottom sides");
+        assert_eq!(px(&img, 240, 120, 80)[0], 0, "t={t}: inside stays empty");
+    }
+}

@@ -215,7 +215,7 @@ impl<'a> Raster<'a> {
         // row plus `reach`), plus the top/bottom straight edges between the
         // caps. The old full-box loop made a big card outline cost as much as
         // its area (a 660 x 540 ring is 356k pixels of square roots).
-        let reach = t * 0.5 + 1.5;
+        let reach = t + 1.5;
         let c = self.clip_box();
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
@@ -255,8 +255,11 @@ impl<'a> Raster<'a> {
             };
             let outer = half(dy - reach);
             let inner = half(dy + reach);
-            span(cx - outer, cx - inner + reach, py);
-            span(cx + inner - reach, cx + outer, py);
+            // `half()` measures the shape grown by `reach`, so the ring (the
+            // band from the edge inward, `t` wide) reaches `reach + t` past
+            // `inner` on the inside; the vertical sides need that `t` too.
+            span(cx - outer, cx - inner + reach + t, py);
+            span(cx + inner - reach - t, cx + outer, py);
             // The straight top / bottom edge, between the caps.
             if dy >= h * 0.5 - reach && dy <= h * 0.5 + reach {
                 let a = cx - (w * 0.5 - r);

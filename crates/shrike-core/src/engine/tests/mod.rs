@@ -14,6 +14,8 @@ struct TestHost {
     tiles: Vec<(String, String)>,
     /// Launches waiting to be polled, by tile name.
     taps: Vec<(String, u32)>,
+    /// The game's language the host reports (`None`: it cannot tell).
+    language: Option<GameLanguage>,
 }
 
 impl TestHost {
@@ -28,6 +30,7 @@ impl TestHost {
             phone: PhoneState::default(),
             tiles: Vec::new(),
             taps: Vec::new(),
+            language: None,
         }
     }
 
@@ -45,6 +48,13 @@ impl TestHost {
 
     fn set_phone(&mut self, open: bool, rect: [f32; 4]) {
         self.phone = PhoneState { open, rect };
+    }
+
+    fn set_language(&mut self, tag: &str, id: i32) {
+        self.language = Some(GameLanguage {
+            tag: tag.to_string(),
+            id,
+        });
     }
 
     fn move_player(&mut self, pos: Vec3) {
@@ -151,6 +161,10 @@ impl Host for TestHost {
             Some((_, n)) => std::mem::take(n),
             None => 0,
         }
+    }
+
+    fn language(&self) -> Option<GameLanguage> {
+        self.language.clone()
     }
 }
 

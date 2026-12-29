@@ -75,6 +75,7 @@ impl<H: Host> Engine<H> {
                 self.ui.clone(),
                 self.phone.clone(),
                 self.apps.clone(),
+                &self.language,
             )?);
         }
         if let Some(runtime) = self.ext.as_ref() {
@@ -118,7 +119,12 @@ impl<H: Host> Engine<H> {
         self.telemetry.clear_extensions();
         self.apps.clear_caps();
         let deny = read_cap_denies(dir.parent().map(|p| p.join("shrike.ini")).as_deref());
-        match ext::ExtRuntime::new(self.ui.clone(), self.phone.clone(), self.apps.clone()) {
+        match ext::ExtRuntime::new(
+            self.ui.clone(),
+            self.phone.clone(),
+            self.apps.clone(),
+            &self.language,
+        ) {
             Ok(runtime) => {
                 runtime.set_extensions_dir(dir);
                 self.ext = Some(runtime);

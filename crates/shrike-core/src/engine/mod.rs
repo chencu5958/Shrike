@@ -33,6 +33,11 @@ mod tests;
 
 pub use dispatch::{Incident, Unit, UnitState};
 
+/// How long the host has to report a new language in a row before Core takes
+/// it: the game answers `en` for a moment on some transitions (seen when its
+/// settings opened), and a one-off answer must not flip the UI.
+pub const LANGUAGE_SETTLE_S: f64 = 3.0;
+
 /// One toast on screen: text, severity, when it appeared and when it ends.
 #[derive(Clone)]
 struct Toast {
@@ -80,8 +85,18 @@ pub struct Engine<H: Host> {
     /// Audio / videos paused for the menu, resumed when it closes.
     resume_audio: bool,
     paused_videos: Vec<String>,
-    /// Last published `shrike.menu` + `shrike.phone.focus` signature.
+    /// Last published `shrike.menu` + `shrike.phone.focus` + `shrike.language`
+    /// signature.
     state_sig: String,
+    /// The game's language as the host last reported it (English when the
+    /// host cannot tell): what `shrike.game.language()` returns and what
+    /// `shrike.language` on the bus carries.
+    language: GameLanguage,
+    /// True once the host has answered with a language at all: the first
+    /// answer is taken at once, later changes wait for [`LANGUAGE_SETTLE_S`].
+    language_seen: bool,
+    /// A different language the host is reporting, and since when.
+    pending_language: Option<(GameLanguage, f64)>,
 }
 
 impl<H: Host> Engine<H> {
@@ -113,6 +128,9 @@ impl<H: Host> Engine<H> {
             resume_audio: false,
             paused_videos: Vec::new(),
             state_sig: String::new(),
+            language: GameLanguage::english(),
+            language_seen: false,
+            pending_language: None,
         }
     }
 
@@ -174,6 +192,12 @@ impl<H: Host> Engine<H> {
         self.now
     }
 
+    /// The game's language as the host last reported it (English when the
+    /// host cannot tell).
+    pub fn language(&self) -> &GameLanguage {
+        &self.language
+    }
+
     pub fn events(&self) -> &[String] {
         &self.events
     }
@@ -202,6 +226,37 @@ impl<H: Host> Engine<H> {
         // Host-reported phone state: open flag + normalized screen rect.
         let phone_state = self.host.phone_state();
         self.phone.set(phone_state);
+        // The game's language, read from the host once per tick (cheap: a
+        // no-argument native on VISE). Extensions see it through
+        // `shrike.game.language()`; a change is logged once. The first answer
+        // is taken at once; a later change only after the host reported it
+        // for `LANGUAGE_SETTLE_S` in a row, and never while the pause menu
+        // is open (the game answers with its default there).
+        let reported = self.host.language();
+        if let Some(language) = reported {
+            if language == self.language {
+                self.pending_language = None;
+            } else if !self.language_seen
+                || (!self.paused
+                    && self.pending_language.as_ref().is_some_and(|(p, since)| {
+                        *p == language && self.now - *since >= LANGUAGE_SETTLE_S
+                    }))
+            {
+                self.pending_language = None;
+                self.language_seen = true;
+                if language.tag != self.language.tag {
+                    self.log(format!("game language: {} ({})", language.tag, language.id));
+                }
+                self.language = language;
+                if let Some(runtime) = self.ext.as_ref() {
+                    runtime.set_language(&self.language);
+                }
+            } else if !self.paused {
+                if self.pending_language.as_ref().is_none_or(|(p, _)| *p != language) {
+                    self.pending_language = Some((language, self.now));
+                }
+            }
+        }
         // Rebuild the draw frame: Core's own toast first, extensions append after.
         {
             let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());

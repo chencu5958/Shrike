@@ -14,6 +14,11 @@ impl<H: Host> Engine<H> {
             return;
         }
         self.paused = on;
+        if on {
+            // A language change the host was reporting is dropped: the game
+            // answers with its default language while its menu is open.
+            self.pending_language = None;
+        }
         self.apps.set_paused(on);
         let _ = self.apps.publish_internal(
             "shrike-core",

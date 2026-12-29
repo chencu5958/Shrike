@@ -93,6 +93,10 @@ struct Shared {
     http: std::sync::Arc<crate::net::Http>,
     /// Fingerprint of the file last decoded into each `shrike.ui.picture` id.
     pictures: std::collections::HashMap<String, PictureStamp>,
+    /// The game's language as Core last read it from the host
+    /// (`shrike.game.language()` / `shrike.game.languageId()`).
+    language: String,
+    language_id: i32,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -185,9 +189,14 @@ impl ExtRuntime {
         ui: SharedUi,
         phone: Arc<PhoneShared>,
         apps: Arc<crate::apps::Apps>,
+        language: &crate::api::GameLanguage,
     ) -> Result<Self, ExtError> {
         let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
-        let shared = Rc::new(RefCell::new(Shared::default()));
+        let shared = Rc::new(RefCell::new(Shared {
+            language: language.tag.clone(),
+            language_id: language.id,
+            ..Shared::default()
+        }));
         {
             let s = shared.clone();
             rt.set_interrupt_handler(Some(Box::new(move || {
@@ -394,6 +403,14 @@ impl ExtRuntime {
     /// `assets/` files (`shrike.phone.video`).
     pub fn set_extensions_dir(&self, dir: &std::path::Path) {
         self.shared.borrow_mut().ext_dir = Some(dir.to_path_buf());
+    }
+
+    /// The game's language changed (the host reported a new one): the next
+    /// `shrike.game.language()` / `languageId()` call sees the new value.
+    pub fn set_language(&self, language: &crate::api::GameLanguage) {
+        let mut s = self.shared.borrow_mut();
+        s.language = language.tag.clone();
+        s.language_id = language.id;
     }
 }
 

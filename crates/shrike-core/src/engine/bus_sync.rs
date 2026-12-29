@@ -1,11 +1,13 @@
-//! Core's own read-only bus topics: `shrike.menu` and `shrike.phone.focus`.
+//! Core's own read-only bus topics: `shrike.menu`, `shrike.phone.focus` and
+//! `shrike.language`.
 
 use super::*;
 
 impl<H: Host> Engine<H> {
     /// Publish Core's own read-only state on the app bus (only when it
-    /// changed): `shrike.menu` `{open}` (the game's pause menu) and
-    /// `shrike.phone.focus` `{open, app, textFocus, menu}`. Extensions read
+    /// changed): `shrike.menu` `{open}` (the game's pause menu),
+    /// `shrike.phone.focus` `{open, app, textFocus, menu}` and
+    /// `shrike.language` `{tag, id}` (the game's language). Extensions read
     /// them with `shrike.bus.get(...)` / `shrike.bus.on(...)` once their
     /// manifest subscribes; the external bridge exposes them read-only.
     pub(super) fn sync_state_topics(&mut self) {
@@ -13,7 +15,11 @@ impl<H: Host> Engine<H> {
         let open = self.phone.is_open();
         let text_focus = self.phone.text_focused();
         let active = self.phone.active();
-        let sig = format!("{menu}|{open}|{text_focus}|{active:?}");
+        let language = &self.language;
+        let sig = format!(
+            "{menu}|{open}|{text_focus}|{active:?}|{}|{}",
+            language.tag, language.id
+        );
         if sig == self.state_sig {
             return;
         }
@@ -33,6 +39,12 @@ impl<H: Host> Engine<H> {
             "shrike-core",
             "shrike.menu",
             &format!("{{\"open\":{menu}}}"),
+        );
+        let tag = crate::apps::json_string(&language.tag);
+        let _ = self.apps.publish_internal(
+            "shrike-core",
+            "shrike.language",
+            &format!("{{\"tag\":{tag},\"id\":{}}}", language.id),
         );
     }
 }
