@@ -18,7 +18,8 @@ pub const BUS_VALUE_MAX: usize = 16 * 1024;
 pub const BUS_EVENTS_MAX: usize = 256;
 /// Event log kept for the external bridge (`shrike_bus_poll`).
 pub const BUS_LOG_MAX: usize = 256;
-/// Topics the outside world (VISE plugins, Luau) may write: its own prefix.
+/// Topics the outside world (the host side) may write: its own prefix.
+/// The `shrike_bus_*` bridge (the VISE adapter) uses `vise.`.
 pub const EXTERNAL_WRITE_PREFIX: &str = "vise.";
 /// Topics the outside world may read without any manifest declaring them:
 /// Core's own state (`shrike.*`), the apps' published state (`music.*`) and
@@ -40,7 +41,7 @@ pub struct ExtCaps {
     pub publish: Vec<String>,
     /// `bus.subscribe`: patterns (exact key or `prefix.*`) it may read.
     pub subscribe: Vec<String>,
-    /// `bus.expose`: patterns the outside world (VISE side) may read as well.
+    /// `bus.expose`: patterns the outside world (the host side) may read as well.
     pub expose: Vec<String>,
 }
 

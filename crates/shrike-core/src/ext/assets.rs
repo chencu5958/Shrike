@@ -1,5 +1,5 @@
 //! Asset lookup and image ops for extensions: where `assets/` files resolve
-//! from, and the `shrike.ui.image` / `shrike.ui.picture` draws.
+//! from, and the `shrike.ui.videoFrame` / `shrike.ui.picture` draws.
 
 use super::*;
 
@@ -18,7 +18,7 @@ pub(super) fn target(ui: &SharedUi, phone: &Arc<PhoneShared>) -> SharedUi {
 /// dir itself, then the package's top-level `assets/`, then `textures/media/`.
 ///
 /// `textures/media/<file>` is where the big files (video clips, songs, frame
-/// files) live: VISE caps the package's core payload (scripts, assets,
+/// files) live: the host caps the package's core payload (scripts, assets,
 /// plugins, everything else) at 32 MiB, while the top-level asset-subsystem
 /// directories `stream/ textures/ patches/ overrides/` get 2 GiB. The
 /// `textures/` scanner only reads `*.dgtex`, so other files there are inert.
@@ -43,8 +43,8 @@ pub(super) fn resolve_asset(shared: &Shared, file: &str) -> Option<std::path::Pa
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// `shrike.ui.image(id, ...)`: draw the video's current frame, expanding and
-/// uploading it only when the frame changed.
+/// `shrike.ui.videoFrame(id, ...)`: draw the video's current frame, expanding
+/// and uploading it only when the frame changed.
 pub(super) fn draw_video_image(
     ui: &SharedUi,
     phone: &Arc<PhoneShared>,

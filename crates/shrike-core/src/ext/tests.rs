@@ -14,16 +14,15 @@ fn new_test_runtime() -> ExtRuntime {
 #[test]
 fn game_language_is_read_from_core_and_follows_a_change() {
     let ext = new_test_runtime();
-    let probe = r#"shrike.log(shrike.game.language() + " " + shrike.game.languageId());"#;
+    let probe = r#"shrike.log("lang " + shrike.game.language());"#;
     ext.load("l1", probe).unwrap();
-    assert_eq!(ext.take_logs(), vec!["en -1".to_string()]);
+    assert_eq!(ext.take_logs(), vec!["lang en".to_string()]);
 
     ext.set_language(&crate::api::GameLanguage {
         tag: "zh-CN".to_string(),
-        id: 12,
     });
     ext.load("l2", probe).unwrap();
-    assert_eq!(ext.take_logs(), vec!["zh-CN 12".to_string()]);
+    assert_eq!(ext.take_logs(), vec!["lang zh-CN".to_string()]);
 }
 
 #[test]
@@ -36,7 +35,7 @@ fn loads_and_logs() {
 #[test]
 fn emit_serialises_payload() {
     let ext = new_test_runtime();
-    ext.load("e", r#"shrike.emit("shrike.hello", { text: "Hello World" });"#)
+    ext.load("e", r#"shrike.host.emit("shrike.hello", { text: "Hello World" });"#)
         .unwrap();
     let emitted = ext.take_emitted();
     assert_eq!(emitted.len(), 1);
@@ -45,14 +44,13 @@ fn emit_serialises_payload() {
 }
 
 #[test]
-fn tick_runs_and_collects_commands() {
+fn tick_runs_every_registered_callback() {
     let ext = new_test_runtime();
     ext.load(
         "t",
         r#"
         shrike.onTick(function (dt) {
           shrike.log("tick " + dt);
-          if (dt > 1.0) shrike.command({ kind: "stand_down" });
         });
         "#,
     )
@@ -61,9 +59,76 @@ fn tick_runs_and_collects_commands() {
     ext.tick(2.0);
     let logs = ext.take_logs();
     assert_eq!(logs, vec!["tick 0.5".to_string(), "tick 2".to_string()]);
-    let cmds = ext.take_commands();
-    assert_eq!(cmds.len(), 1);
-    assert!(cmds[0].contains("stand_down"));
+}
+
+#[test]
+fn http_fetch_rejects_a_bad_url() {
+    let ext = new_test_runtime();
+    ext.load(
+        "h",
+        r#"
+        shrike.http.fetch("ftp://example.com/x").then(
+          function () { shrike.log("resolved"); },
+          function (e) { shrike.log("rejected: " + e.message + " (status " + e.status + ")"); }
+        );
+        "#,
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..400 {
+        ext.tick(0.01);
+        logs = ext.take_logs();
+        if !logs.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].starts_with("rejected: unsupported url"), "{logs:?}");
+    assert!(logs[0].ends_with("(status 0)"), "{logs:?}");
+}
+
+#[test]
+fn http_fetch_resolves_with_the_response_on_a_later_tick() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+        let body = "{\"ok\":true}";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.write_all(body.as_bytes());
+    });
+    let ext = new_test_runtime();
+    ext.load(
+        "h",
+        &format!(
+            r#"
+            shrike.http.fetch("http://127.0.0.1:{port}/x").then(
+              function (r) {{ shrike.log("got " + r.ok + " " + r.status + " " + r.json().ok + " " + r.type); }},
+              function (e) {{ shrike.log("failed: " + e.message); }}
+            );
+            "#
+        ),
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..400 {
+        ext.tick(0.01);
+        logs = ext.take_logs();
+        if !logs.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    server.join().unwrap();
+    assert_eq!(logs, vec!["got true 200 true application/json".to_string()]);
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //! overlay callback.
 //!
 //! Core and its extensions push commands into a [`UiFrame`]; the host adapter
-//! (`bridge::vise::hud`) replays the frame on its overlay render
-//! thread every frame. The frame's commands are cleared at the start of every
+//! replays the frame on its overlay render thread every frame. The frame's
+//! commands are cleared at the start of every
 //! `Engine::tick` and rebuilt, so commands never accumulate. Uploaded images
 //! ([`UiFrame::upload_image`]) are not per-frame: they stay until replaced.
 //!
@@ -34,9 +34,9 @@ pub const WEIGHT_REGULAR: i32 = 0;
 pub const WEIGHT_SEMIBOLD: i32 = 1;
 pub const WEIGHT_BOLD: i32 = 2;
 
-/// Left to right (`VISE_GRADIENT_HORIZONTAL`).
+/// Left to right (the host's horizontal gradient direction).
 pub const GRADIENT_HORIZONTAL: i32 = 0;
-/// Top to bottom (`VISE_GRADIENT_VERTICAL`).
+/// Top to bottom (the host's vertical gradient direction).
 pub const GRADIENT_VERTICAL: i32 = 1;
 
 /// One RGBA8 bitmap referenced by `DrawCmd::Image` (see

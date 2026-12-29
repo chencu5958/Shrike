@@ -45,7 +45,7 @@ pub struct ExtensionManifest {
     /// read / receive events for (`music.nowPlaying` or `music.*`).
     pub bus_publish: Vec<String>,
     pub bus_subscribe: Vec<String>,
-    /// `bus.expose`: extra patterns the outside world (VISE side) may read.
+    /// `bus.expose`: extra patterns the outside world (the host side) may read.
     pub bus_expose: Vec<String>,
 }
 

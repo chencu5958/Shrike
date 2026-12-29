@@ -1,6 +1,7 @@
 //! The app data bus: value slots, one-shot events, subscriptions, the event
-//! log for external pollers and the rules for the outside world (VISE
-//! plugins / Luau): read the whitelisted topics, write only `vise.*`.
+//! log for external pollers and the rules for the outside world (the host
+//! side's plugins / scripts): read the whitelisted topics, write only the
+//! host prefix (`vise.*` on the VISE bridge).
 
 use super::*;
 
@@ -99,7 +100,7 @@ impl Apps {
         Ok(())
     }
 
-    // -- external bridge (VISE plugins / Luau) -----------------------------
+    // -- external bridge (the host side) -----------------------------------
     //
     // The world outside Shrike is one more, restricted participant of the
     // same bus: it may read the whitelisted topics (`EXTERNAL_READ` plus the
@@ -146,7 +147,7 @@ impl Apps {
                 "bus: the outside world may only write {EXTERNAL_WRITE_PREFIX}* topics (got \"{key}\")"
             ));
         }
-        self.publish_internal("vise", key, json)
+        self.publish_internal("host", key, json)
     }
 
     /// External `emit` (only `vise.*`).
@@ -156,7 +157,7 @@ impl Apps {
                 "bus: the outside world may only write {EXTERNAL_WRITE_PREFIX}* topics (got \"{key}\")"
             ));
         }
-        self.emit_internal("vise", key, json)
+        self.emit_internal("host", key, json)
     }
 
     /// The cursor of the event log right now: pass it to [`Apps::poll_external`]

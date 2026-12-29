@@ -1,8 +1,9 @@
-//! The unified interface between Shrike Core and a host (VISE or another
-//! loader): the [`Host`] trait plus the plain data types that cross it.
+//! The unified interface between Shrike Core and the host it runs in: the
+//! [`Host`] trait plus the plain data types that cross it.
 //!
-//! Core only ever talks to this trait; a host adapter (see the `uniapi` crate)
-//! implements it on top of a loader's C ABI.
+//! Core only ever talks to this trait and never to a particular host: a host
+//! adapter (the `uniapi` crate implements one) maps it onto the loader's C
+//! ABI, so Core and the extensions it runs stay portable between hosts.
 
 /// A position in game world space (metres).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -78,15 +79,12 @@ impl Default for PhoneState {
 ///
 /// `tag` is the BCP-47-style code extensions see (`shrike.game.language()`):
 /// "en", "fr", "de", "it", "es", "pt-BR", "pl", "ru", "ko", "zh-TW", "ja",
-/// "es-MX", "zh-CN". `id` is the host's own numeric value (VISE: the game's
-/// `LOCALIZATION::GET_CURRENT_LANGUAGE` native - on 1.0.2.1 the JOAAT hash
-/// of the tag, e.g. `joaat("zh-hans")`); -1 when the tag is a fallback
-/// rather than the game's own answer (VISE: the Windows display language,
-/// used only when the native fails or answers a value no table knows).
+/// "es-MX", "zh-CN". The host adapter decides what to answer (the game's own
+/// language, a system-language fallback, ...); how the host stores or
+/// computes it stays inside the adapter and Core only ever sees the tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameLanguage {
     pub tag: String,
-    pub id: i32,
 }
 
 impl GameLanguage {
@@ -94,7 +92,6 @@ impl GameLanguage {
     pub fn english() -> Self {
         Self {
             tag: "en".to_string(),
-            id: -1,
         }
     }
 }
@@ -125,8 +122,9 @@ impl std::error::Error for HostError {}
 
 /// The host boundary used by Shrike Core.
 ///
-/// A real adapter (VISE, standalone ASI, ...) implements this on top of the loader's C ABI;
-/// The `uniapi` crate implements it for VISE; tests use a local stub.
+/// A host adapter implements this on top of the loader's C ABI (the `uniapi`
+/// crate is that adapter; tests use a local stub). Core and the extensions it
+/// runs never see which host is behind it.
 pub trait Host {
     /// Capabilities the current loader can provide.
     fn capabilities(&self) -> Capabilities;

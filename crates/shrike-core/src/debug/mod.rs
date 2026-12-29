@@ -6,7 +6,7 @@
 //! drawn by Core itself (Rust, on the overlay) so it keeps working when an
 //! extension fails to load or the QuickJS runtime misbehaves.
 //!
-//! Toggled with F3 (registered by the VISE plugin); F4 cycles the pages:
+//! Toggled with F3 (registered by the host adapter); F4 cycles the pages:
 //! VM, Perf, Flame, Custom.
 
 use crate::ext::BUDGET_MS;
@@ -111,7 +111,6 @@ pub struct Telemetry {
     pub interrupts: u64,
     pub reloads: u64,
     pub ext_events: u64,
-    pub commands: u64,
     pub metrics: Vec<Metric>,
     pub notes: Vec<Note>,
 }

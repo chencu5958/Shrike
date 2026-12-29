@@ -367,8 +367,8 @@ fn a_phone_app_draws_a_video_frame_on_the_display() {
             "phone-test",
             r#"
             shrike.phone.app("phone-test", "Phone Test (TS)", function (w, height, taps, opened) {
-              if (opened) shrike.phone.video("clip", "clip.bin");
-              if (shrike.phone.videoState("clip")) shrike.ui.image("clip", 0, 0, 8, 2);
+              if (opened) globalThis.clip = shrike.phone.video("clip", "clip.bin");
+              if (globalThis.clip && globalThis.clip.state()) shrike.ui.videoFrame("clip", 0, 0, 8, 2);
             });
             "#,
         )

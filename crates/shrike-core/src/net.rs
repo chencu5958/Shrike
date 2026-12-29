@@ -1,20 +1,19 @@
-//! HTTP for extensions (`shrike.http.*`): asynchronous WinHTTP requests.
+//! HTTP for extensions (`shrike.http.fetch`): asynchronous WinHTTP requests.
 //!
-//! An extension starts a request under an id of its own choosing and polls its
-//! state on later ticks:
+//! The extension layer (`ext/shim.js`) turns these slots into a Promise: the
+//! native side starts a request under an id and keeps its state here, and the
+//! shim settles the Promise on a later tick:
 //!
 //! ```js
-//! shrike.http.request("page", { url: "https://example.com/", headers: { Accept: "text/html" } });
-//! const st = shrike.http.state("search");   // null | { state, ok, status, size, path, type, error }
-//! const body = shrike.http.text("search");  // once state is "done" and nothing was saved
+//! const r = await shrike.http.fetch("https://example.com/", { headers: { Accept: "text/html" } });
+//! r.ok; r.status; r.text(); r.json();
 //! ```
 //!
 //! Every request runs on its own thread (WinHTTP: system proxy settings, TLS,
 //! redirects), so a slow server never stalls the game tick. `save: "name"`
 //! streams the body into `<cache>/<name>` (the package's
 //! `textures/media/cache/` folder) and reports the absolute path in `path`;
-//! the body is then not kept in memory. `shrike.http.release(id)` drops the
-//! slot.
+//! the body is then not kept in memory.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

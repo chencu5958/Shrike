@@ -25,18 +25,9 @@ pub(super) fn install(
     {
         let s = shared.clone();
         globals.set(
-            "__shrike_emit",
+            "__shrike_host_emit",
             Function::new(ctx.clone(), move |name: String, payload: String| {
                 s.borrow_mut().emitted.push((name, payload));
-            })?,
-        )?;
-    }
-    {
-        let s = shared.clone();
-        globals.set(
-            "__shrike_command",
-            Function::new(ctx.clone(), move |json: String| {
-                s.borrow_mut().commands.push(json);
             })?,
         )?;
     }
@@ -318,7 +309,7 @@ pub(super) fn install(
     {
         let tapped = phone.clone();
         globals.set(
-            "__shrike_phone_open",
+            "__shrike_phone_tile_tapped",
             Function::new(ctx.clone(), move || -> bool {
                 tapped.tapped.load(Ordering::SeqCst)
             })?,
@@ -475,13 +466,6 @@ pub(super) fn install(
         )?;
     }
     {
-        let s = shared.clone();
-        globals.set(
-            "__shrike_game_language_id",
-            Function::new(ctx.clone(), move || -> i32 { s.borrow().language_id })?,
-        )?;
-    }
-    {
         let apps = apps.clone();
         globals.set(
             "__shrike_bus_publish",
@@ -546,7 +530,7 @@ pub(super) fn install(
         let ui = ui.clone();
         let phone = phone.clone();
         globals.set(
-            "__shrike_ui_image",
+            "__shrike_ui_video_frame",
             Function::new(
                 ctx.clone(),
                 move |id: String, x: f64, y: f64, w: f64, h: f64, a: f64| {

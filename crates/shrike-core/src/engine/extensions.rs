@@ -315,7 +315,8 @@ impl<H: Host> Engine<H> {
         }
     }
 
-    /// Events emitted by extensions (`shrike.emit`), as (name, JSON payload).
+    /// Events extensions sent to the host (`shrike.host.emit`), as (name,
+    /// JSON payload).
     pub fn ext_events(&self) -> &[(String, String)] {
         &self.ext_events
     }
@@ -329,10 +330,5 @@ impl<H: Host> Engine<H> {
     /// Take the extension-emitted events accumulated so far.
     pub fn take_ext_events(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.ext_events)
-    }
-
-    /// Commands sent by extensions (`shrike.command`), as JSON.
-    pub fn ext_commands(&self) -> &[String] {
-        &self.ext_commands
     }
 }

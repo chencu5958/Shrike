@@ -6,13 +6,12 @@
 //!
 //! ```js
 //! shrike.log("hello from QuickJS");
-//! shrike.emit("shrike.hello", { text: "Hello World" });
+//! shrike.host.emit("shrike.hello", { text: "Hello World" });
 //! shrike.onTick(function (dt) { ... });
-//! shrike.command({ kind: "stand_down" });
 //! shrike.ui.rect(x, y, w, h, r, g, b, a, rounding);
 //! shrike.ui.text(x, y, "Hello", 20, r, g, b, a, 0, 1);
 //! shrike.ui.viewport();     // [w, h]
-//! shrike.phone.open();      // Core: the phone tile was tapped (app screen)
+//! shrike.phone.tileTapped(); // Core: the phone tile was tapped (app screen)
 //! shrike.phone.isOpen();    // host: the game phone is open
 //! shrike.phone.screenPixels(); // [x, y, w, h] of the phone screen in overlay px
 //! shrike.toast("saved");    // bottom-right toast ("info" | "success" | "warning" | "error")
@@ -69,7 +68,6 @@ impl std::error::Error for ExtError {}
 struct Shared {
     logs: Vec<String>,
     emitted: Vec<(String, String)>,
-    commands: Vec<String>,
     /// `shrike.toast(text, kind)` calls waiting for Core's tick.
     toasts: Vec<(String, String)>,
     /// `shrike.debug.metric` / `shrike.debug.note` calls of the current tick.
@@ -89,14 +87,13 @@ struct Shared {
     cur_ext: String,
     /// The package's `extensions/` folder, for resolving `assets/` files.
     ext_dir: Option<std::path::PathBuf>,
-    /// HTTP requests started with `shrike.http.request` (`net.rs`).
+    /// HTTP requests started by `shrike.http.fetch` (`net.rs`).
     http: std::sync::Arc<crate::net::Http>,
     /// Fingerprint of the file last decoded into each `shrike.ui.picture` id.
     pictures: std::collections::HashMap<String, PictureStamp>,
     /// The game's language as Core last read it from the host
-    /// (`shrike.game.language()` / `shrike.game.languageId()`).
+    /// (`shrike.game.language()`).
     language: String,
-    language_id: i32,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -194,7 +191,6 @@ impl ExtRuntime {
         let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
         let shared = Rc::new(RefCell::new(Shared {
             language: language.tag.clone(),
-            language_id: language.id,
             ..Shared::default()
         }));
         {
@@ -346,14 +342,10 @@ impl ExtRuntime {
         std::mem::take(&mut self.shared.borrow_mut().logs)
     }
 
-    /// Events extensions emitted (`shrike.emit`), as (name, JSON payload).
+    /// Events extensions sent to the host (`shrike.host.emit`), as (name,
+    /// JSON payload).
     pub fn take_emitted(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.shared.borrow_mut().emitted)
-    }
-
-    /// Commands extensions sent (`shrike.command`), as JSON.
-    pub fn take_commands(&self) -> Vec<String> {
-        std::mem::take(&mut self.shared.borrow_mut().commands)
     }
 
     /// Toast requests (`shrike.toast`), as (text, kind).
@@ -406,11 +398,9 @@ impl ExtRuntime {
     }
 
     /// The game's language changed (the host reported a new one): the next
-    /// `shrike.game.language()` / `languageId()` call sees the new value.
+    /// `shrike.game.language()` call sees the new value.
     pub fn set_language(&self, language: &crate::api::GameLanguage) {
-        let mut s = self.shared.borrow_mut();
-        s.language = language.tag.clone();
-        s.language_id = language.id;
+        self.shared.borrow_mut().language = language.tag.clone();
     }
 }
 

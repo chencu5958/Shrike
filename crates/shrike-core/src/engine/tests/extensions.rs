@@ -78,28 +78,28 @@ fn extensions_see_the_game_language_and_the_bus_topic_carries_it() {
     set_viewport(&engine);
     // A host that cannot tell: Core falls back to English.
     engine
-        .load_extension("plain", r#"shrike.log("plain " + shrike.game.language() + " " + shrike.game.languageId());"#)
+        .load_extension("plain", r#"shrike.log("plain " + shrike.game.language());"#)
         .unwrap();
     engine.tick(0.1);
     assert!(engine
         .events()
         .iter()
-        .any(|e| e.contains("ext: plain en -1")));
+        .any(|e| e.contains("ext: plain en")));
 
     // A host that reports Chinese: the next tick learns it (and logs it),
     // and an extension loaded afterwards sees it at load time.
-    engine.host_mut().set_language("zh-CN", 12);
+    engine.host_mut().set_language("zh-CN");
     engine.tick(0.1);
     engine
         .load_extension(
             "lang",
             r#"
-            shrike.log("at load " + shrike.game.language() + " " + shrike.game.languageId());
+            shrike.log("at load " + shrike.game.language());
             shrike.onTick(function () {
               var l = shrike.game.language();
               if (l !== globalThis.__lastLang) {
                 globalThis.__lastLang = l;
-                shrike.log("now " + l + " " + shrike.game.languageId());
+                shrike.log("now " + l);
               }
             });
             "#,
@@ -107,49 +107,49 @@ fn extensions_see_the_game_language_and_the_bus_topic_carries_it() {
         .unwrap();
     engine.tick(0.1);
     let events = engine.events().join("\n");
-    assert!(events.contains("game language: zh-CN (12)"), "{events}");
-    assert!(events.contains("ext: at load zh-CN 12"), "{events}");
-    assert!(events.contains("ext: now zh-CN 12"), "{events}");
+    assert!(events.contains("game language: zh-CN"), "{events}");
+    assert!(events.contains("ext: at load zh-CN"), "{events}");
+    assert!(events.contains("ext: now zh-CN"), "{events}");
     let topic = engine
         .apps()
         .get_external("shrike.language")
         .expect("shrike.language topic");
-    assert!(topic.contains("\"tag\":\"zh-CN\"") && topic.contains("\"id\":12"), "{topic}");
+    assert!(topic.contains("\"value\":{\"tag\":\"zh-CN\"}"), "{topic}");
 
     // A language switch the host reports for the settle time reaches the
     // loaded extension; a one-off answer does not.
-    engine.host_mut().set_language("en", 0);
+    engine.host_mut().set_language("en");
     engine.tick(0.1);
     assert!(
-        !engine.events().join("\n").contains("ext: now en 0"),
+        !engine.events().join("\n").contains("ext: now en"),
         "a one-off answer is not taken"
     );
     engine.tick(LANGUAGE_SETTLE_S);
     let events = engine.events().join("\n");
-    assert!(events.contains("ext: now en 0"), "{events}");
+    assert!(events.contains("ext: now en"), "{events}");
     let topic = engine.apps().get_external("shrike.language").unwrap();
-    assert!(topic.contains("\"tag\":\"en\"") && topic.contains("\"id\":0"), "{topic}");
+    assert!(topic.contains("\"value\":{\"tag\":\"en\"}"), "{topic}");
 }
 
 #[test]
 fn a_one_off_language_answer_is_ignored_and_the_pause_menu_holds_it() {
     let mut engine = Engine::new(TestHost::new());
     set_viewport(&engine);
-    engine.host_mut().set_language("zh-CN", 12);
+    engine.host_mut().set_language("zh-CN");
     engine.tick(0.1);
     assert_eq!(engine.language().tag, "zh-CN", "the first answer is taken at once");
 
     // One tick of "en" (the game answers that on some transitions): ignored.
-    engine.host_mut().set_language("en", 0);
+    engine.host_mut().set_language("en");
     engine.tick(0.1);
     assert_eq!(engine.language().tag, "zh-CN");
-    engine.host_mut().set_language("zh-CN", 12);
+    engine.host_mut().set_language("zh-CN");
     engine.tick(0.1);
     assert_eq!(engine.language().tag, "zh-CN");
 
     // While the pause menu is open the language stays as it was.
     engine.set_paused(true);
-    engine.host_mut().set_language("en", 0);
+    engine.host_mut().set_language("en");
     engine.tick(0.1);
     engine.tick(LANGUAGE_SETTLE_S * 2.0);
     assert_eq!(engine.language().tag, "zh-CN", "no change while the pause menu is open");
@@ -202,8 +202,8 @@ fn loads_the_shipped_ts_extension_from_disk() {
     assert!(call.contains("\"from\":\"shrike-911\""), "{call}");
     assert!(call.contains("\"state\":\"idle\""), "{call}");
     assert_eq!(
-        t.listeners, 5,
-        "hello and probe tick; phone-test ticks to stop its video audio when the phone is put away; phone-music polls its requests; shrike-911 runs its mock ETA clock"
+        t.listeners, 4,
+        "probe ticks; phone-test ticks to stop its video audio when the phone is put away; phone-music ticks to follow its song and publish it on the bus; shrike-911 runs its mock ETA clock"
     );
     let frames = t
         .metrics

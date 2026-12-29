@@ -307,13 +307,13 @@ impl Host for ViseHost {
         phone_tile_poll(self, name)
     }
 
-    /// The game's language: `LOCALIZATION::GET_CURRENT_LANGUAGE()` (a RAGE
-    /// language id, see [`super::native::language_tag`]). When the native
-    /// fails or answers an id outside the table, the Windows display
-    /// language stands in (`id` is -1 then: not the game's own answer);
-    /// `None` when even that is unknown, so Core treats the game as English.
-    /// What the native said (and why a fallback was used) is logged once per
-    /// distinct outcome.
+    /// The game's language, the adapter's business: the native's answer is a
+    /// RAGE index or the JOAAT hash of the tag (see
+    /// [`super::native::language_from_native`]). When the native fails or
+    /// answers a value no table knows, the Windows display language stands
+    /// in; `None` when even that is unknown, so Core treats the game as
+    /// English. Core only ever receives the tag. What the native said (and
+    /// why a fallback was used) is logged once per distinct outcome.
     fn language(&self) -> Option<GameLanguage> {
         match super::native::call_result(
             self,
@@ -333,7 +333,6 @@ impl Host for ViseHost {
                     );
                     return Some(GameLanguage {
                         tag: tag.to_string(),
-                        id: raw,
                     });
                 }
                 language_log(
@@ -364,7 +363,6 @@ impl Host for ViseHost {
                 );
                 Some(GameLanguage {
                     tag: tag.to_string(),
-                    id: -1,
                 })
             }
             None => {
@@ -630,7 +628,6 @@ mod tests {
             Some(tag) => {
                 let l = got.expect("the display language stands in");
                 assert_eq!(l.tag, tag);
-                assert_eq!(l.id, -1, "not the game's own answer");
             }
             None => assert_eq!(got, None),
         }

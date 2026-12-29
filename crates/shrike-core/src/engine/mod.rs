@@ -58,7 +58,6 @@ pub struct Engine<H: Host> {
     events: Vec<String>,
     ext: Option<ext::ExtRuntime>,
     ext_events: Vec<(String, String)>,
-    ext_commands: Vec<String>,
     ui: ui::SharedUi,
     phone: std::sync::Arc<phone::PhoneShared>,
     toast: Option<Toast>,
@@ -109,7 +108,6 @@ impl<H: Host> Engine<H> {
             events: Vec::new(),
             ext: None,
             ext_events: Vec::new(),
-            ext_commands: Vec::new(),
             ui: ui::shared(),
             phone: std::sync::Arc::new(phone::PhoneShared::new()),
             toast: None,
@@ -227,7 +225,7 @@ impl<H: Host> Engine<H> {
         let phone_state = self.host.phone_state();
         self.phone.set(phone_state);
         // The game's language, read from the host once per tick (cheap: a
-        // no-argument native on VISE). Extensions see it through
+        // no-argument query on the host). Extensions see it through
         // `shrike.game.language()`; a change is logged once. The first answer
         // is taken at once; a later change only after the host reported it
         // for `LANGUAGE_SETTLE_S` in a row, and never while the pause menu
@@ -245,7 +243,7 @@ impl<H: Host> Engine<H> {
                 self.pending_language = None;
                 self.language_seen = true;
                 if language.tag != self.language.tag {
-                    self.log(format!("game language: {} ({})", language.tag, language.id));
+                    self.log(format!("game language: {}", language.tag));
                 }
                 self.language = language;
                 if let Some(runtime) = self.ext.as_ref() {
@@ -424,7 +422,7 @@ impl<H: Host> Engine<H> {
         let mut ext_spans = Vec::new();
         let mut interrupted = false;
         let phone_start_us = elapsed_us(&tick_start);
-        let (logs, emitted, commands, toasts, metrics, notes) = match self.ext.as_ref() {
+        let (logs, emitted, toasts, metrics, notes) = match self.ext.as_ref() {
             Some(runtime) => {
                 let outcome = runtime.tick(dt);
                 ext_spans = outcome.spans;
@@ -454,14 +452,12 @@ impl<H: Host> Engine<H> {
                 (
                     runtime.take_logs(),
                     runtime.take_emitted(),
-                    runtime.take_commands(),
                     runtime.take_toasts(),
                     runtime.take_metrics(),
                     runtime.take_notes(),
                 )
             }
             None => (
-                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -504,12 +500,10 @@ impl<H: Host> Engine<H> {
             self.toast_kind(kind, &text, 5.0);
         }
         let n_events = emitted.len() as u64;
-        let n_commands = commands.len() as u64;
         for (name, payload) in emitted {
             self.log(format!("ext event {name} {payload}"));
             self.ext_events.push((name, payload));
         }
-        self.ext_commands.extend(commands);
         let fold_us = elapsed_us(&tick_start).saturating_sub(ext_end_us);
 
         self.sync_state_topics();
@@ -561,7 +555,6 @@ impl<H: Host> Engine<H> {
             depth: 1,
         });
         self.telemetry.ext_events += n_events;
-        self.telemetry.commands += n_commands;
         for metric in metrics {
             self.telemetry.upsert_metric(metric);
         }

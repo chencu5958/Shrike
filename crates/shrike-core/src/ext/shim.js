@@ -66,6 +66,57 @@ var shrike = (function () {
     return 0;
   }
 
+  // HTTP: `shrike.http.fetch(url, options)` returns a Promise that settles on
+  // a later tick (the requests run on Core's own thread). The options are
+  // { method, headers, body, save, timeoutMs, onProgress }.
+  var httpSeq = 0;
+  var httpPending = [];
+  function httpError(message, status) {
+    var e = new Error(message);
+    e.status = status || 0;
+    return e;
+  }
+  // Advance the pending requests by one tick: call onProgress, settle the
+  // finished ones. A saved body (`save`) reports where it went in `path`;
+  // anything else carries its text.
+  function httpStep() {
+    if (!httpPending.length) return;
+    for (var i = 0; i < httpPending.length; ) {
+      var p = httpPending[i];
+      var raw = __shrike_http_state(p.id);
+      var st = raw ? JSON.parse(raw) : null;
+      if (!st) {
+        httpPending.splice(i, 1);
+        p.reject(httpError("the request is gone", 0));
+        continue;
+      }
+      if (st.state === "pending") {
+        if (p.onProgress) {
+          try { p.onProgress(st.size); } catch (e) { __shrike_log("http progress error: " + e); }
+        }
+        i++;
+        continue;
+      }
+      httpPending.splice(i, 1);
+      var body = "";
+      if (st.state === "done") body = __shrike_http_text(p.id);
+      __shrike_http_release(p.id);
+      if (st.state === "done") {
+        p.resolve({
+          ok: !!st.ok,
+          status: st.status,
+          size: st.size,
+          type: st.type || "",
+          path: st.path || null,
+          text: function () { return body; },
+          json: function () { return JSON.parse(body); }
+        });
+      } else {
+        p.reject(httpError(st.error || ("HTTP " + st.status), st.status));
+      }
+    }
+  }
+
   // null: leave the phone's own navigation alone ("game"); an array of six
   // Win32 VK codes: take the phone's navigation keys with that map.
   function phoneKeyMap(options) {
@@ -81,8 +132,11 @@ var shrike = (function () {
   }
   return {
     log: function (m) { __shrike_log(String(m)); },
-    emit: function (n, p) { __shrike_emit(String(n), JSON.stringify(p === undefined ? null : p)); },
-    command: function (c) { __shrike_command(JSON.stringify(c)); },
+    // An event to the host: the host decides what to do with it; nothing in
+    // the extension or in Core knows which host it is.
+    host: {
+      emit: function (n, p) { __shrike_host_emit(String(n), JSON.stringify(p === undefined ? null : p)); }
+    },
     toast: function (m, kind) {
       __shrike_toast(String(m), (kind === undefined || kind === null) ? "" : String(kind));
     },
@@ -95,13 +149,10 @@ var shrike = (function () {
     now: function () { return __shrike_now(); },
     // The game the host is running (read-only): `language()` is the game's
     // current display language as a tag ("en", "zh-CN", "zh-TW", "ja", ...;
-    // "en" when the host cannot tell), `languageId()` the host's numeric
-    // value (VISE: LOCALIZATION::GET_CURRENT_LANGUAGE, -1 when unknown).
-    // Read fresh on every call, so an app can detect its language at load
-    // time or follow a switch.
+    // "en" when the host cannot tell). Read fresh on every call, so an app
+    // can detect its language at load time or follow a switch.
     game: {
-      language: function () { return __shrike_game_language(); },
-      languageId: function () { return __shrike_game_language_id(); }
+      language: function () { return __shrike_game_language(); }
     },
     profile: function (name, fn) {
       return function (dt) {
@@ -148,10 +199,10 @@ var shrike = (function () {
         __shrike_ui_text_max([x, y, size, r, g, b, a, align || 0, weight || 0, maxWidth || 0], String(t));
       },
       viewport: function () { return __shrike_ui_viewport(); },
-      // A video frame (shrike.phone.video): the frame for the current time is
-      // uploaded to the display only when it changes.
-      image: function (id, x, y, w, h, a) {
-        __shrike_ui_image(String(id), x, y, w, h, (a === undefined || a === null) ? 1 : a);
+      // A frame of an open video (`shrike.phone.video(id, file)`): the frame
+      // for the current time is uploaded to the display only when it changes.
+      videoFrame: function (id, x, y, w, h, a) {
+        __shrike_ui_video_frame(String(id), x, y, w, h, (a === undefined || a === null) ? 1 : a);
       },
       // A picture file (png/jpg/... — an absolute path, a name in this
       // extension's assets, or a file in the package's textures/media): decoded
@@ -165,7 +216,7 @@ var shrike = (function () {
       measureText: function (t, size, weight) { return __shrike_ui_measure(String(t), Number(size), Number(weight) || 0); }
     },
     phone: {
-      open: function () { return __shrike_phone_open(); },
+      tileTapped: function () { return __shrike_phone_tile_tapped(); },
       isOpen: function () { return __shrike_phone_live(); },
       screenRect: function () { return __shrike_phone_rect(); },
       screenPixels: function () {
@@ -193,36 +244,60 @@ var shrike = (function () {
       // Back event no longer closes the app screen (the app leaves the field
       // itself, e.g. with the left key). Call it every draw while focused.
       textFocus: function (on) { __shrike_phone_text_focus(!!on); },
-      // Video: a 1-bit frame file from this extension's assets folder
-      // (`assets/<file>`). Playback starts at once, looping.
+      // Video: a clip from this extension's assets folder (`assets/<file>`):
+      // `.mp4` (full colour, Media Foundation) or `.bin` (1-bit BAF1 frames).
+      // Playback starts at once and loops. Returns a handle, or null when the
+      // file cannot be opened.
       video: function (id, file) {
-        var text = __shrike_phone_video(cur, String(id), String(file));
-        return text ? JSON.parse(text) : null;
+        var sid = String(id);
+        var text = __shrike_phone_video(cur, sid, String(file));
+        if (!text) return null;
+        var info = JSON.parse(text);
+        return {
+          id: sid,
+          width: info.width,
+          height: info.height,
+          count: info.count,
+          fps: info.fps,
+          duration: info.duration,
+          state: function () {
+            var t = __shrike_phone_video_state(sid);
+            return t ? JSON.parse(t) : null;
+          },
+          play: function () { __shrike_phone_video_control(sid, "play", 0); },
+          pause: function () { __shrike_phone_video_control(sid, "pause", 0); },
+          toggle: function () { __shrike_phone_video_control(sid, "toggle", 0); },
+          seek: function (frame) { __shrike_phone_video_control(sid, "seek", Number(frame) || 0); },
+          close: function () { __shrike_phone_video_control(sid, "close", 0); }
+        };
       },
-      videoState: function (id) {
-        var text = __shrike_phone_video_state(String(id));
-        return text ? JSON.parse(text) : null;
-      },
-      videoControl: function (id, action, value) {
-        __shrike_phone_video_control(String(id), String(action), Number(value) || 0);
-      },
-      // Audio: an mp3/wav file from this extension's assets folder, played
-      // through the default output device.
+      // Audio: a song from this extension's assets folder (mp3/wav/mp4) played
+      // through the default output device. Returns a handle, or null when the
+      // file cannot be opened.
       audio: function (id, file) {
-        var text = __shrike_phone_audio(cur, String(id), String(file));
-        return text ? JSON.parse(text) : null;
-      },
-      audioState: function (id) {
-        var text = __shrike_phone_audio_state(String(id));
-        return text ? JSON.parse(text) : null;
-      },
-      // Spectrum bands (0..1) of the open file, for audio visualizers.
-      audioBands: function (id, count) {
-        var text = __shrike_phone_audio_bands(String(id), Number(count) || 16);
-        return text ? JSON.parse(text) : [];
-      },
-      audioControl: function (id, action, value) {
-        __shrike_phone_audio_control(String(id), String(action), Number(value) || 0);
+        var sid = String(id);
+        var text = __shrike_phone_audio(cur, sid, String(file));
+        if (!text) return null;
+        var info = JSON.parse(text);
+        return {
+          id: sid,
+          duration: info.duration,
+          state: function () {
+            var t = __shrike_phone_audio_state(sid);
+            return t ? JSON.parse(t) : null;
+          },
+          // Spectrum bands (0..1) of the open file, for audio visualizers.
+          bands: function (count) {
+            var t = __shrike_phone_audio_bands(sid, Number(count) || 16);
+            return t ? JSON.parse(t) : [];
+          },
+          play: function () { __shrike_phone_audio_control(sid, "play", 0); },
+          pause: function () { __shrike_phone_audio_control(sid, "pause", 0); },
+          toggle: function () { __shrike_phone_audio_control(sid, "toggle", 0); },
+          seek: function (seconds) { __shrike_phone_audio_control(sid, "seek", Number(seconds) || 0); },
+          stop: function () { __shrike_phone_audio_control(sid, "stop", 0); },
+          close: function () { __shrike_phone_audio_control(sid, "close", 0); }
+        };
       },
       // Register an app: a tile `label` on the phone home grid plus `draw(w, h, taps)`,
       // called every tick with the display size and the tile launches since the last
@@ -237,32 +312,37 @@ var shrike = (function () {
         __shrike_phone_app(sid, text, phoneKeyMap(options));
       }
     },
-    // HTTP: requests run on their own thread (WinHTTP) and are polled from the
-    // ticks. `request(id, { url, method, headers, body, save })` starts one,
-    // replacing an earlier request with the same id; `save: "name"` streams
-    // the body to <package>/textures/media/cache/<name> and `state().path`
-    // reports where it went. `state(id)` is null or
-    // { state: "pending"|"done"|"error", ok, status, size, path, type, error }.
+    // HTTP: `fetch(url, options)` resolves on a later tick with
+    // { ok, status, size, type, path, text(), json() }; a network failure or
+    // timeout rejects with an Error whose `status` is the HTTP status (0 when
+    // there was none). Options: { method, headers, body, save, timeoutMs,
+    // onProgress }. `save: "name"` streams the body to
+    // <package>/textures/media/cache/<name> and `path` says where it went;
+    // `onProgress(bytes)` is called every tick while the body arrives.
     http: {
-      request: function (id, opts) {
-        var o = opts || {};
+      fetch: function (url, options) {
+        var o = options || {};
+        var id = "fetch" + (++httpSeq);
         var body = (o.body === undefined || o.body === null) ? "" : String(o.body);
         var method = o.method ? String(o.method) : (body !== "" ? "POST" : "GET");
-        return __shrike_http_request(String(id), JSON.stringify({
-          url: String(o.url || ""),
+        var err = __shrike_http_request(id, JSON.stringify({
+          url: String(url === undefined || url === null ? "" : url),
           method: method,
           headers: o.headers || {},
           body: body,
           save: o.save ? String(o.save) : "",
           timeoutMs: Number(o.timeoutMs) || 0
         }));
-      },
-      state: function (id) {
-        var text = __shrike_http_state(String(id));
-        return text ? JSON.parse(text) : null;
-      },
-      text: function (id) { return __shrike_http_text(String(id)); },
-      release: function (id) { __shrike_http_release(String(id)); }
+        if (err) return Promise.reject(httpError(err, 0));
+        return new Promise(function (resolve, reject) {
+          httpPending.push({
+            id: id,
+            resolve: resolve,
+            reject: reject,
+            onProgress: typeof o.onProgress === "function" ? o.onProgress : null
+          });
+        });
+      }
     },
     // The app bus: opt-in only. `publish(key, value)` keeps the latest value
     // for others to `get(key)`; `emit(key, value)` sends a one-shot event to
@@ -303,6 +383,7 @@ var shrike = (function () {
     _enter: function (name) { cur = name; },
     _count: function () { return ticks.length; },
     _tick: function (dt) {
+      httpStep();
       for (var i = 0; i < ticks.length; i++) {
         var t = ticks[i];
         // Paused with the game's menu open and no background capability: idle.

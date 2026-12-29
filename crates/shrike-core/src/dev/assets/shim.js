@@ -20,7 +20,7 @@
 		logs: [],
 		toasts: [],
 		open: false,
-		// Normalized phone screen rect: VISE's 16:9 default.
+		// Normalized phone screen rect: the default 16:9 rect.
 		rect: [0.775, 0.445, 0.175, 0.485],
 		vw: 1280,
 		vh: 720,
@@ -30,12 +30,52 @@
 		// Simplified Chinese by default, set S.language = "en" to preview the
 		// English side of a bilingual extension.
 		language: "zh-CN",
-		languageId: 12,
 	};
 	// Where the ui ops go: the overlay frame, or the phone display while an
 	// app's draw callback runs.
 	let target = S.ops;
 	const op = (o) => target.push(o);
+
+	// The simulated video / audio clocks behind the handles `phone.video` and
+	// `phone.audio` return.
+	function videoState(id) {
+		const v = S.video;
+		if (!v || v.id !== String(id)) return null;
+		if (v.playing) {
+			v.time += (S.time - v.at) / 1000;
+			v.at = S.time;
+			if (v.time > v.duration) v.time %= v.duration;
+		}
+		const frame = Math.floor(v.time * v.fps) % v.count;
+		return { frame, count: v.count, fps: v.fps, playing: v.playing, time: v.time, duration: v.duration };
+	}
+	function audioState(id) {
+		const a = S.audio;
+		if (!a || a.id !== String(id)) return null;
+		if (a.playing) {
+			a.time += (S.time - a.at) / 1000;
+			a.at = S.time;
+			if (a.time > a.duration) a.time %= a.duration;
+		}
+		return { playing: a.playing, position: a.time, duration: a.duration };
+	}
+	function audioBands(id, count) {
+		const a = S.audio;
+		const n = Math.max(1, Math.min(64, Number(count) || 16));
+		if (!a || a.id !== String(id)) return new Array(n).fill(0);
+		const t = S.time / 1000;
+		const out = [];
+		for (let i = 0; i < n; i++) {
+			if (!a.playing) {
+				out.push(0);
+				continue;
+			}
+			const base = 0.3 + 0.7 * Math.abs(Math.sin(t * (1.6 + i * 0.11) + i * 0.55));
+			const env = 0.5 + 0.5 * Math.sin(t * 0.8 + i * 0.3);
+			out.push(Math.max(0, Math.min(1, base * env)));
+		}
+		return out;
+	}
 
 	const ACCENT = {
 		info: [0.35, 0.65, 1.0],
@@ -64,10 +104,6 @@
 			op({ op: "gradient", x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, dir: dir || 0, rad: rad || 0 }),
 		clip: (x, y, w, h) => op({ op: "clip", x, y, w, h }),
 		unclip: () => op({ op: "unclip" }),
-		// A video frame: the browser preview has no frame file, so the op is
-		// recorded but the page draws nothing for it.
-		image: (id, x, y, w, h, a) =>
-			op({ op: "image", id: String(id), x, y, w, h, a: a === undefined ? 1 : a }),
 		text: (x, y, text, size, r, g, b, a, align, weight) =>
 			op({
 				op: "text",
@@ -83,9 +119,10 @@
 				weight: weight || 0,
 				max: 0,
 			}),
-		// Video/image frames: the page records the draw; the browser preview
-		// shows a placeholder box (the frame data is only decoded in game).
-		image: (id, x, y, w, h, alpha) =>
+		// A video frame (`shrike.phone.video`): the page records the draw; the
+		// browser preview shows a placeholder box (the frame data is only
+		// decoded in game).
+		videoFrame: (id, x, y, w, h, alpha) =>
 			op({ op: "image", id: String(id), x, y, w, h, alpha: alpha === undefined ? 1 : alpha }),
 		// A picture file (shrike.ui.picture): recorded like a video frame; the
 		// browser preview draws a placeholder box.
@@ -157,8 +194,9 @@
 			S.logs.push(String(m));
 			console.log("[shrike]", m);
 		},
-		emit: (n, p) => console.log("[shrike] emit", n, p),
-		command: (c) => console.log("[shrike] command", c),
+		host: {
+			emit: (n, p) => console.log("[shrike] host.emit", n, p),
+		},
 		toast: (text, kind) => S.toasts.push({ text: String(text), kind: kind || "info", until: S.time + 5000 }),
 		onTick: (f) => S.ticks.push({ name: S.cur || "", fn: f }),
 		// The browser preview has no pause menu: extensions are never paused.
@@ -167,7 +205,6 @@
 		// The game's language (the preview defaults to Simplified Chinese).
 		game: {
 			language: () => S.language,
-			languageId: () => S.languageId,
 		},
 		// App bus (in-memory, no manifest checks in the preview).
 		bus: (() => {
@@ -212,7 +249,7 @@
 			close: () => {
 				S.active = "";
 			},
-			open: () => S.open,
+			tileTapped: () => S.open,
 			isOpen: () => S.open,
 			size: () => [690, 1206],
 			keys: () => {
@@ -241,6 +278,7 @@
 			// Video / audio: the browser preview has no frame file or output
 			// device, so it simulates a running clock and fake spectrum bands
 			// (the page draws the same chrome, progress bar and visualizer).
+			// Both return a handle like Core's, with the same methods.
 			video: (id, file) => {
 				const sid = String(id);
 				S.video = {
@@ -255,87 +293,71 @@
 					time: 0,
 					at: S.time,
 				};
-				return { width: 480, height: 360, count: 7710, fps: 29.97, duration: 257.4 };
-			},
-			videoState: (id) => {
 				const v = S.video;
-				if (!v || v.id !== String(id)) return null;
-				if (v.playing) {
-					v.time += (S.time - v.at) / 1000;
-					v.at = S.time;
-					if (v.time > v.duration) v.time %= v.duration;
-				}
-				const frame = Math.floor(v.time * v.fps) % v.count;
-				return { frame, count: v.count, fps: v.fps, playing: v.playing, time: v.time, duration: v.duration };
-			},
-			videoControl: (id, action, value) => {
-				const v = S.video;
-				if (!v || v.id !== String(id)) return;
-				if (action === "close") {
-					S.video = null;
-					return;
-				}
-				if (action === "play") v.playing = true;
-				else if (action === "pause") v.playing = false;
-				else if (action === "toggle") {
-					v.playing = !v.playing;
-					v.at = S.time;
-				} else if (action === "seek") {
-					v.time = (Number(value) || 0) / v.fps;
-					v.at = S.time;
-				}
+				const own = () => S.video && S.video.id === sid;
+				return {
+					id: sid,
+					width: v.width,
+					height: v.height,
+					count: v.count,
+					fps: v.fps,
+					duration: v.duration,
+					state: () => videoState(sid),
+					play: () => {
+						if (own()) S.video.playing = true;
+					},
+					pause: () => {
+						if (own()) S.video.playing = false;
+					},
+					toggle: () => {
+						if (!own()) return;
+						S.video.playing = !S.video.playing;
+						S.video.at = S.time;
+					},
+					seek: (frame) => {
+						if (!own()) return;
+						S.video.time = (Number(frame) || 0) / S.video.fps;
+						S.video.at = S.time;
+					},
+					close: () => {
+						if (own()) S.video = null;
+					},
+				};
 			},
 			audio: (id, file) => {
 				const sid = String(id);
 				S.audio = { id: sid, file: String(file), duration: 257, playing: true, time: 0, at: S.time };
-				return { duration: 257 };
-			},
-			audioState: (id) => {
-				const a = S.audio;
-				if (!a || a.id !== String(id)) return null;
-				if (a.playing) {
-					a.time += (S.time - a.at) / 1000;
-					a.at = S.time;
-					if (a.time > a.duration) a.time %= a.duration;
-				}
-				return { playing: a.playing, position: a.time, duration: a.duration };
-			},
-			audioControl: (id, action, value) => {
-				const a = S.audio;
-				if (!a || a.id !== String(id)) return;
-				if (action === "close") {
-					S.audio = null;
-					return;
-				}
-				if (action === "play" || action === "resume") a.playing = true;
-				else if (action === "pause") a.playing = false;
-				else if (action === "toggle") {
-					a.playing = !a.playing;
-					a.at = S.time;
-				} else if (action === "seek") {
-					a.time = Number(value) || 0;
-					a.at = S.time;
-				} else if (action === "stop") {
-					a.time = 0;
-					a.at = S.time;
-				}
-			},
-			audioBands: (id, count) => {
-				const a = S.audio;
-				const n = Math.max(1, Math.min(64, Number(count) || 16));
-				if (!a || a.id !== String(id)) return new Array(n).fill(0);
-				const t = S.time / 1000;
-				const out = [];
-				for (let i = 0; i < n; i++) {
-					if (!a.playing) {
-						out.push(0);
-						continue;
-					}
-					const base = 0.3 + 0.7 * Math.abs(Math.sin(t * (1.6 + i * 0.11) + i * 0.55));
-					const env = 0.5 + 0.5 * Math.sin(t * 0.8 + i * 0.3);
-					out.push(Math.max(0, Math.min(1, base * env)));
-				}
-				return out;
+				const own = () => S.audio && S.audio.id === sid;
+				return {
+					id: sid,
+					duration: 257,
+					state: () => audioState(sid),
+					bands: (count) => audioBands(sid, count),
+					play: () => {
+						if (own()) S.audio.playing = true;
+					},
+					pause: () => {
+						if (own()) S.audio.playing = false;
+					},
+					toggle: () => {
+						if (!own()) return;
+						S.audio.playing = !S.audio.playing;
+						S.audio.at = S.time;
+					},
+					seek: (seconds) => {
+						if (!own()) return;
+						S.audio.time = Number(seconds) || 0;
+						S.audio.at = S.time;
+					},
+					stop: () => {
+						if (!own()) return;
+						S.audio.time = 0;
+						S.audio.at = S.time;
+					},
+					close: () => {
+						if (own()) S.audio = null;
+					},
+				};
 			},
 			screenPixels: () => {
 				const r = S.rect;
@@ -347,57 +369,32 @@
 				];
 			},
 		},
-		// HTTP: the browser preview sends real requests through fetch(), with
-		// the same request/state/text polling contract as Core's shrike.http.
-		http: (() => {
-			const slots = {};
-			return {
-				request: (id, opts) => {
-					const o = opts || {};
-					const key = String(id);
-					const slot = { state: "pending", ok: false, status: 0, size: 0, path: "", type: "", error: "", body: "" };
-					slots[key] = slot;
-					const body = o.body === undefined || o.body === null ? "" : String(o.body);
-					try {
-						fetch(String(o.url), {
-							method: o.method || (body !== "" ? "POST" : "GET"),
-							headers: o.headers || {},
-							body: body !== "" ? body : undefined,
-						})
-							.then(async (r) => {
-								const text = await r.text();
-								slot.status = r.status;
-								slot.ok = r.ok;
-								slot.size = text.length;
-								slot.type = r.headers.get("content-type") || "";
-								slot.body = text;
-								slot.state = "done";
-							})
-							.catch((e) => {
-								slot.state = "error";
-								slot.error = String(e);
-							});
-					} catch (e) {
-						slot.state = "error";
-						slot.error = String(e);
-					}
-					return "";
-				},
-				state: (id) => {
-					const s = slots[String(id)];
-					return s
-						? { state: s.state, ok: s.ok, status: s.status, size: s.size, path: s.path, type: s.type, error: s.error }
-						: null;
-				},
-				text: (id) => {
-					const s = slots[String(id)];
-					return s && s.state === "done" ? s.body : "";
-				},
-				release: (id) => {
-					delete slots[String(id)];
-				},
-			};
-		})(),
+		// HTTP: the browser preview sends real requests through the page's
+		// fetch(), with the same Promise contract as Core's shrike.http.fetch.
+		// `save` and `onProgress` are only approximated (no file, no bytes).
+		http: {
+			fetch: (url, options) => {
+				const o = options || {};
+				const body = o.body === undefined || o.body === null ? "" : String(o.body);
+				const method = o.method || (body !== "" ? "POST" : "GET");
+				return fetch(String(url), {
+					method,
+					headers: o.headers || {},
+					body: body !== "" ? body : undefined,
+				}).then(async (r) => {
+					const text = await r.text();
+					return {
+						ok: r.ok,
+						status: r.status,
+						size: text.length,
+						type: r.headers.get("content-type") || "",
+						path: null,
+						text: () => text,
+						json: () => JSON.parse(text),
+					};
+				});
+			},
+		},
 		ui,
 	};
 

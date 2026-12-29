@@ -50,10 +50,9 @@ impl TestHost {
         self.phone = PhoneState { open, rect };
     }
 
-    fn set_language(&mut self, tag: &str, id: i32) {
+    fn set_language(&mut self, tag: &str) {
         self.language = Some(GameLanguage {
             tag: tag.to_string(),
-            id,
         });
     }
 

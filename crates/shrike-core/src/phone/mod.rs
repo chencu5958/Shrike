@@ -2,12 +2,11 @@
 //! runtime's `shrike.phone.*`:
 //!
 //! - `tapped`: Core's own flag, set for a few seconds when the phone tile is
-//!   tapped (`shrike.phone.open()` - the old "show the app screen" switch).
+//!   tapped (`shrike.phone.tileTapped()`).
 //! - `open` / `rect`: what the host reports every tick
-//!   (`shrike.phone.isOpen()`, `screenRect()`, `screenPixels()`). On VISE
-//!   that is `vise_gameui_api_v1::phone_is_open` (the phone home is up) and
-//!   `phone_screen_rect` (the calibrated, normalized 0..1 phone screen
-//!   rectangle used to anchor an overlay to the phone glass).
+//!   (`shrike.phone.isOpen()`, `screenRect()`, `screenPixels()`): the host's
+//!   phone-is-open query and its calibrated, normalized 0..1 phone screen
+//!   rectangle (used to anchor an overlay to the phone glass).
 //! - `glass` / `drawing` / `live`: the phone display. An app draws its screen
 //!   with the ordinary `shrike.ui.*` calls inside its `shrike.phone.app`
 //!   callback; while that callback runs the ops land in `glass` (display
@@ -49,8 +48,8 @@ pub struct PhoneApp {
     pub taps: u32,
 }
 
-/// Normalized phone screen rectangle for 16:9 screens, as VISE's default
-/// (`core/include/vise/game_ui.hpp`: `0.775, 0.445, 0.175, 0.485`).
+/// Normalized phone screen rectangle for 16:9 screens, the default the host
+/// starts from before it reports its own (`0.775, 0.445, 0.175, 0.485`).
 pub const DEFAULT_RECT: [f32; 4] = [0.775, 0.445, 0.175, 0.485];
 
 pub struct PhoneShared {

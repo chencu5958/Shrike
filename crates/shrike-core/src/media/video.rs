@@ -1,10 +1,10 @@
 //! Phone display video: 1-bit frame files (`BAF1`) drawn on the phone glass.
 //!
 //! `shrike.phone.video(id, "badapple/frames.bin")` opens a frame file from the
-//! extension's `assets/` folder. `shrike.ui.image(id, x, y, w, h)` draws the
-//! frame for the current time (the frame is expanded and uploaded to the
-//! display's image list only when it changes) and `shrike.phone.videoControl`
-//! plays, pauses or seeks.
+//! extension's `assets/` folder and returns a handle. `shrike.ui.videoFrame(id,
+//! x, y, w, h)` draws the frame for the current time (the frame is expanded
+//! and uploaded to the display's image list only when it changes); the
+//! handle's `play` / `pause` / `toggle` / `seek` / `close` control playback.
 //!
 //! File layout (little endian):
 //!

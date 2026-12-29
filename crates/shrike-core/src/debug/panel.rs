@@ -270,12 +270,7 @@ fn page_vm(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
     frame.text(
         x,
         y,
-        format!(
-            "ext events {} · commands {} · log lines {}",
-            t.ext_events,
-            t.commands,
-            t.logs.len()
-        ),
+        format!("ext events {} · log lines {}", t.ext_events, t.logs.len()),
         13.0,
         WHITE,
         ALIGN_LEFT,

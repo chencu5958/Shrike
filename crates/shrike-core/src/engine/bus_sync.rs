@@ -7,7 +7,7 @@ impl<H: Host> Engine<H> {
     /// Publish Core's own read-only state on the app bus (only when it
     /// changed): `shrike.menu` `{open}` (the game's pause menu),
     /// `shrike.phone.focus` `{open, app, textFocus, menu}` and
-    /// `shrike.language` `{tag, id}` (the game's language). Extensions read
+    /// `shrike.language` `{tag}` (the game's language). Extensions read
     /// them with `shrike.bus.get(...)` / `shrike.bus.on(...)` once their
     /// manifest subscribes; the external bridge exposes them read-only.
     pub(super) fn sync_state_topics(&mut self) {
@@ -17,8 +17,8 @@ impl<H: Host> Engine<H> {
         let active = self.phone.active();
         let language = &self.language;
         let sig = format!(
-            "{menu}|{open}|{text_focus}|{active:?}|{}|{}",
-            language.tag, language.id
+            "{menu}|{open}|{text_focus}|{active:?}|{}",
+            language.tag
         );
         if sig == self.state_sig {
             return;
@@ -44,7 +44,7 @@ impl<H: Host> Engine<H> {
         let _ = self.apps.publish_internal(
             "shrike-core",
             "shrike.language",
-            &format!("{{\"tag\":{tag},\"id\":{}}}", language.id),
+            &format!("{{\"tag\":{tag}}}"),
         );
     }
 }
