@@ -156,8 +156,15 @@ var shrike = (function () {
     // current display language as a tag ("en", "zh-CN", "zh-TW", "ja", ...;
     // "en" when the host cannot tell). Read fresh on every call, so an app
     // can detect its language at load time or follow a switch.
+    // `clock()` is the game's world clock, refreshed once per tick:
+    // { hour, minute, second, day, month, year, weekday } — month is 1-based,
+    // weekday 0 = Sunday. null when the host cannot tell.
     game: {
-      language: function () { return __shrike_game_language(); }
+      language: function () { return __shrike_game_language(); },
+      clock: function () {
+        var s = __shrike_game_clock();
+        return s ? JSON.parse(s) : null;
+      }
     },
     profile: function (name, fn) {
       return function (dt) {

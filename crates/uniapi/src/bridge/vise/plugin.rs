@@ -117,6 +117,49 @@ pub const PHONE_NAV_BLOCK: [u32; 15] = [
     0x43DBF61F, 0x37933367, 0xC7B5340A, // accept
 ];
 
+/// Gameplay actions switched off on pad 0 every tick while an app screen has
+/// the keys (the same list `ui_kit_game.luau` blocks while its menus are up).
+/// Without this the game still answers the keys the app is using: typing a
+/// search box moves the player, arrows trigger gameplay actions. None of
+/// these is one [`PHONE_NAV_BLOCK`] covers.
+pub const GAMEPLAY_BLOCK: [u32; 40] = [
+    0x4CF871D0, // phone
+    0x0F39B3D4, // radar mode
+    0x972F8D1E, // character wheel
+    0xE8342FF2, // multiplayer info
+    0x580C4473, // HUD special
+    0xF1301666, // vehicle headlight
+    0xAC4BD4F1, // wheel menu
+    0xD9D0E1C0, // jump
+    0x8FFC75D6, // sprint
+    0xCEFD9220, // enter vehicle
+    0x07CE1E61, // attack
+    0xF84FA74F, // aim
+    0xB2F377E8, // melee
+    0xE30CD707, // reload
+    0xDE794E3E, // cover
+    0xDB096B85, // duck
+    0x06052D11, // dive
+    0x7DCA9C75, // talk
+    0xB73BCA77, // context
+    0xF19BE385, // context secondary
+    0x9469BE68, // draw weapon
+    0xCEE12B50, // special ability
+    0xD0842EDF, // next weapon
+    0xF78D7337, // previous weapon
+    0x7F8D09B8, // next camera
+    0x9959A6F0, // look behind
+    0xF8982F00, // lock-on
+    0xF63A17F9, 0x26A18F47, 0x09A92B8B, // lock-on options
+    0xF6BB7378, 0x424BD2D2, // interact
+    0xFEFAB9B4, // vehicle exit
+    0x63A0D258, // horn
+    0x65D24C98, // handbrake
+    0x22E0F7E7, 0x9785CE13, // radio
+    0x889A626F, // vehicle weapon
+    0x4D8FB4C1, 0xFDA83190, // move
+];
+
 /// Record one key transition from the game window thread. Auto-repeat events
 /// are ignored, so holding F3 does not flicker the panel.
 pub fn key_event(vk: u32, down: bool, modifiers: u32) {
@@ -261,6 +304,15 @@ impl VisePlugin for ShrikePlugin {
         // switch the phone's navigation controls off then.
         if override_nav && !paused {
             for hash in PHONE_NAV_BLOCK {
+                let _ = native::call(
+                    host,
+                    native::DISABLE_CONTROL_ACTION,
+                    NativeCall::new().i32(0).i32(hash as i32).bool(false),
+                );
+            }
+            // The app owns the keys: the game's own gameplay actions answer
+            // to the same keys otherwise (typing moves the player).
+            for hash in GAMEPLAY_BLOCK {
                 let _ = native::call(
                     host,
                     native::DISABLE_CONTROL_ACTION,
@@ -697,5 +749,23 @@ mod tests {
         assert_eq!(tile_token("shrike_phone_test", Some(5), &tiles), Some(7));
         // An app whose tile is neither has no token.
         assert_eq!(tile_token("shrike_other", Some(5), &tiles), None);
+    }
+
+    #[test]
+    fn the_blocked_gameplay_actions_never_cover_a_phone_navigation_action() {
+        // A gameplay action blocked twice does nothing extra, and blocking
+        // one of the actions the phone home reads would make the home grid
+        // freeze under an app screen.
+        for nav in PHONE_NAV_BLOCK {
+            assert!(
+                !GAMEPLAY_BLOCK.contains(&nav),
+                "phone navigation hash {nav:#x} must not be blocked as gameplay"
+            );
+        }
+        // The gameplay list is what `ui_kit_game.luau` blocks while its
+        // menus are up: the movement keys the player answers with are in it.
+        for key in [0x4D8FB4C1, 0xFDA83190, 0x07CE1E61, 0xF84FA74F] {
+            assert!(GAMEPLAY_BLOCK.contains(&key), "{key:#x} expected in the list");
+        }
     }
 }

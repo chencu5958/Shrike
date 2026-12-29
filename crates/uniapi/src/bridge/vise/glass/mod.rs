@@ -75,6 +75,14 @@ const RASTER_BUDGET: Duration = Duration::from_millis(8);
 /// After this many frames in a row went over the raster budget the next one
 /// is uploaded anyway: a slow raster is better than a screen that never moves.
 const MAX_BUDGET_SKIPS: u32 = 3;
+/// Minimum time between two screen-picture uploads. Every upload has the game
+/// make a fresh texture from its heap and frees the previous one while the
+/// render thread may still be drawing with it; an animated screen pushed that
+/// swap out to once per tick and the game crashed (0xC0000005) under frame
+/// generation. 24 ms still halves the churn against 60 uploads a second
+/// while keeping 30 fps video free of phase-lock judder (a 33 ms window
+/// against a 33.3 ms frame drops a frame every few seconds).
+const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(24);
 /// Counts of the last frame drawn on the glass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlassStats {
@@ -136,6 +144,10 @@ pub struct PhoneDisplay {
     /// A frame may take this long to rasterize; past it the previous good
     /// picture stays (tests shorten it).
     raster_budget: Duration,
+    /// Minimum time between two picture uploads (tests set it to zero).
+    upload_interval: Duration,
+    /// When the last screen picture went up.
+    last_upload: Option<Instant>,
     /// Frames kept back because rasterizing took longer than the budget.
     pub budget_skips: u32,
     /// Skipped frames in a row (reset when a frame goes up).
@@ -182,6 +194,8 @@ impl PhoneDisplay {
             told_picture: false,
             told_ops: 0,
             raster_budget: RASTER_BUDGET,
+            upload_interval: MIN_UPLOAD_INTERVAL,
+            last_upload: None,
             budget_skips: 0,
             over_budget_run: 0,
             told_budget: false,
@@ -204,6 +218,12 @@ impl PhoneDisplay {
     /// Use `budget` as the raster time limit (tests).
     pub fn with_raster_budget(mut self, budget: Duration) -> Self {
         self.raster_budget = budget;
+        self
+    }
+
+    /// Use `interval` as the minimum time between two picture uploads (tests).
+    pub fn with_upload_interval(mut self, interval: Duration) -> Self {
+        self.upload_interval = interval;
         self
     }
 
@@ -263,7 +283,20 @@ impl PhoneDisplay {
             // image in place, so the generation has to change the hash too.
             let hash = raster::frame_hash(&cmds)
                 ^ images_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            if hash != self.frame_hash || self.picture_key.is_none() || self.fresh {
+            // Rate limit: until the next upload slot the previous good
+            // picture stays on the glass. The frame hash is left alone, so
+            // the frame is rasterized and uploaded at the next chance; the
+            // first frame of an opening is never held back.
+            let throttled = !self.fresh
+                && self.picture_key.is_some()
+                && self.upload_interval > Duration::ZERO
+                && self
+                    .last_upload
+                    .map(|t| t.elapsed() < self.upload_interval)
+                    .unwrap_or(false);
+            if !throttled
+                && (hash != self.frame_hash || self.picture_key.is_none() || self.fresh)
+            {
                 let started = Instant::now();
                 raster::render_into(&cmds, &images, GLASS_W, GLASS_H, &mut self.pixels);
                 let took = started.elapsed();
@@ -422,6 +455,23 @@ impl PhoneDisplay {
             .map(|r| r.bool())
             .unwrap_or(false);
             if exists {
+                // The 3D phone screen comes back now, but the game's own
+                // target still holds a stale native frame (the lock screen):
+                // cover it with our last 2D frame first — both on the target
+                // the entity is on and on the one being handed back.
+                let current = native::call(
+                    host,
+                    native::GET_ENTITY_RENDER_TARGET_ID,
+                    NativeCall::new().handle(self.ent).i32(0),
+                )
+                .map(|r| r.i32())
+                .unwrap_or(-1);
+                if current > 0 && current != self.rt {
+                    self.paint_cover(host, current);
+                }
+                if self.was > 0 && self.was != current {
+                    self.paint_cover(host, self.was);
+                }
                 let back = if self.was > 0 { self.was } else { 0 };
                 let _ = native::call(
                     host,
@@ -432,14 +482,12 @@ impl PhoneDisplay {
             host.log(VISE_LOG_INFO, "phone display: screen closed, phone target restored");
         }
         if self.rt >= 0 {
-            let _ = native::call(
-                host,
-                native::DEALLOCATE_RENDER_TARGET,
-                NativeCall::new().i32(self.rt),
-            );
+            // The target stays allocated for the session: allocating and
+            // freeing a 690x1206 target on every app switch is exactly the
+            // churn the game does not survive under frame generation. One
+            // target lives as long as the plugin does.
         }
         let _ = now;
-        self.rt = -1;
         self.fails = 0;
         // The next screen is rasterized again, even if it looks the same.
         self.frame_hash = u64::MAX;
@@ -473,7 +521,11 @@ impl PhoneDisplay {
                     let current = r.i32();
                     if current != self.rt {
                         if current > 0 {
+                            // The game just put its native frame (the lock
+                            // screen) on the glass: cover it with our 2D
+                            // frame before handing the glass back to ours.
                             self.was = current;
+                            self.paint_cover(host, current);
                         }
                         let _ = native::call(
                             host,
@@ -547,6 +599,12 @@ impl PhoneDisplay {
         .map(|r| r.i32())
         .unwrap_or(-1);
         self.was = if was != self.rt { was } else { -1 };
+        // The native frame this target holds (the lock screen at open) is
+        // covered with our 2D frame before our own target takes over, so it
+        // never shows through — not even for the frames before the bind.
+        if self.was > 0 {
+            self.paint_cover(host, self.was);
+        }
         let status = native::call(
             host,
             native::UPDATE_RENDER_TARGET_ON_ENTITY,
@@ -567,6 +625,15 @@ impl PhoneDisplay {
                 VISE_LOG_INFO,
                 &format!("phone display: binding render target {} failed", self.rt),
             );
+        }
+    }
+
+    /// Paint the last uploaded screen picture into render target `target`
+    /// (the game's own phone screen): the native 3D frame (the lock screen)
+    /// is covered with our 2D content before it can show.
+    fn paint_cover(&self, host: &ViseHost, target: i32) {
+        if let Some(key) = self.picture_key {
+            let _ = draw_picture(host, target, key);
         }
     }
 }
@@ -594,7 +661,7 @@ mod upload;
 #[cfg(test)]
 mod tests;
 
-use draw::find_phone;
+use draw::{draw_picture, find_phone};
 use painter::draw;
 
 pub use debug::PhoneDebug;

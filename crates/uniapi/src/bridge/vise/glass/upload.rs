@@ -30,7 +30,7 @@ impl PhoneDisplay {
         match uploaded {
             Some(key) => {
                 self.picture_key = Some(key);
-                self.uploaded.clear();
+                self.last_upload = Some(Instant::now());
                 self.uploaded.extend_from_slice(&self.pixels);
                 self.uploads = self.uploads.saturating_add(1);
                 self.told_budget = false;

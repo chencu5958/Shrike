@@ -102,6 +102,23 @@ impl Default for GameLanguage {
     }
 }
 
+/// The game's world clock, as the host reports it once per tick
+/// (`shrike.game.clock()`). `month` is 1-based, `weekday` is 0 = Sunday
+/// through 6 = Saturday; the host adapter maps the game's own natives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameTime {
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// Day of month, 1-based.
+    pub day: u32,
+    /// Month, 1-based (January = 1).
+    pub month: u32,
+    pub year: u32,
+    /// Day of week: 0 = Sunday .. 6 = Saturday.
+    pub weekday: u32,
+}
+
 /// Errors returned by a host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -170,6 +187,12 @@ pub trait Host {
     /// The game's current display language. `None` when the host cannot
     /// tell; Core then treats the game as English ([`GameLanguage::english`]).
     fn language(&self) -> Option<GameLanguage> {
+        None
+    }
+
+    /// The game's world clock (`shrike.game.clock()`). `None` when the host
+    /// cannot tell; Core then keeps the last answer it got.
+    fn game_time(&self) -> Option<GameTime> {
         None
     }
 

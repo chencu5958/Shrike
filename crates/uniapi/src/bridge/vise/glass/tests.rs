@@ -191,7 +191,7 @@ fn a_screen_worth_more_than_the_sprite_budget_is_still_one_sprite() {
     assert_eq!(fallback.dropped, 192 * 6 - SPRITE_BUDGET, "the atlas path drops the rest");
 
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let mut d = PhoneDisplay::new().with_picture(|pixels: &[u8]| {
+    let mut d = PhoneDisplay::new().with_upload_interval(Duration::ZERO).with_picture(|pixels: &[u8]| {
         assert_eq!(pixels.len(), (GLASS_W * GLASS_H * 4) as usize);
         Some(0x7777)
     });
@@ -200,7 +200,9 @@ fn a_screen_worth_more_than_the_sprite_budget_is_still_one_sprite() {
         assert!(d.tick(&vh, 1.0, true, &glass));
     }
     assert_eq!(d.stats, GlassStats { sprites: 1, dropped: 0 }, "all of it is one sprite");
-    assert_eq!(sprites().len(), 3, "one sprite per frame");
+    // 3 per-tick sprite draws plus the one-off cover of the native target
+    // at the bind.
+    assert_eq!(sprites().len(), 4, "one sprite per frame + the bind cover");
 }
 
 #[test]
@@ -211,6 +213,7 @@ fn a_frame_over_the_raster_budget_keeps_the_previous_picture() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |_: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
@@ -255,6 +258,7 @@ fn a_run_of_over_budget_frames_ends_with_an_upload() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |_: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
@@ -300,6 +304,7 @@ fn a_changed_draw_list_that_rasterizes_the_same_pixels_is_not_uploaded_again() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |_: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
@@ -349,6 +354,7 @@ fn every_changed_frame_goes_up_as_one_full_picture() {
     let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
     let seen = sizes.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |pixels: &[u8]| {
             seen.lock().unwrap().push(pixels.len());
             Some(0x7777)
@@ -417,6 +423,7 @@ fn the_screen_goes_up_as_one_picture_and_one_sprite_per_frame() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |pixels: &[u8]| {
             assert_eq!(pixels.len(), (GLASS_W * GLASS_H * 4) as usize);
             assert_eq!(pixels[3], 255, "opaque");
@@ -443,7 +450,11 @@ fn the_screen_goes_up_as_one_picture_and_one_sprite_per_frame() {
             .iter()
             .filter(|(h, _)| *h == native::DRAW_SCRIPT_SPRITE_WITH_UV)
             .collect();
-        assert_eq!(sprites.len(), 3, "one sprite per frame, whatever the UI has");
+        assert_eq!(
+            sprites.len(),
+            4,
+            "one sprite per frame, whatever the UI has (+ the bind cover)"
+        );
         assert_eq!(sprites[0].1[0], 0x7777, "the picture key");
         assert_eq!(sprites[0].1[1], joaat(GLASS_PICTURE) as i32 as u64);
         assert_eq!(f(&sprites[0].1, 2), 0.5);
@@ -476,19 +487,87 @@ fn the_phone_target_is_bound_on_the_first_frame_and_restored_on_close() {
     assert!(d.is_on_glass());
     assert_eq!(RT.load(Ordering::SeqCst), 5, "our target is bound to the phone");
 
-    // Closing gives the phone its old target back and frees ours.
+    // Closing gives the phone its old target back. Our target stays
+    // allocated: one target lives for the session instead of an
+    // allocate/free churn on every app switch.
     assert!(!d.tick(&vh, 2.0, false, &glass));
     assert!(!d.is_on_glass());
     assert_eq!(RT.load(Ordering::SeqCst), 9);
     let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(calls
-        .iter()
-        .any(|(h, a)| *h == native::DEALLOCATE_RENDER_TARGET && a == &vec![5]));
+    assert!(
+        !calls.iter().any(|(h, _)| *h == native::DEALLOCATE_RENDER_TARGET),
+        "the target is not freed on close"
+    );
     let bind = calls
         .iter()
         .find(|(h, _)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY)
         .unwrap();
     assert_eq!(bind.1, vec![0x20, 0, 0, 5]);
+    drop(calls);
+    // The next opening reuses the same target: no second ALLOCATE.
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 2.1, true, &glass));
+    assert!(d.is_on_glass());
+    assert!(
+        !CALLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(h, _)| *h == native::ALLOCATE_RENDER_TARGET),
+        "the kept target is reused"
+    );
+}
+
+/// Animated screens changed their whole picture every tick; the upload rate
+/// is capped so the game's texture churn stays survivable.
+#[test]
+fn animated_frames_upload_at_most_once_per_interval() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(AtomicU32::new(0));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_picture(move |_: &[u8]| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(0x7777)
+        })
+        // Unbudgeted: a debug build's rasterizer is slower than the 8 ms limit.
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    for i in 0..3 {
+        glass.lock().unwrap().rect(
+            10.0 + i as f32 * 5.0,
+            10.0,
+            20.0,
+            20.0,
+            Color::rgba(1.0, 0.0, 0.0, 1.0),
+            4.0,
+        );
+        assert!(d.tick(&vh, 1.0, true, &glass));
+    }
+    assert_eq!(
+        uploads.load(Ordering::SeqCst),
+        1,
+        "changed frames inside the interval are held back"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    glass.lock().unwrap().rect(
+        40.0,
+        10.0,
+        20.0,
+        20.0,
+        Color::rgba(1.0, 0.0, 0.0, 1.0),
+        4.0,
+    );
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), 2, "the next slot uploads");
 }
 
 #[test]
@@ -517,6 +596,89 @@ fn the_game_taking_the_phone_target_back_is_undone_on_the_next_tick() {
     assert_eq!(d.was, 35);
 }
 
+/// The native 3D frame (the lock screen) is covered with our 2D picture at
+/// every handover: before the bind, when the game takes the target back, and
+/// when the screen closes and the phone's own target is restored.
+#[test]
+fn the_native_frame_is_covered_with_our_picture_at_the_handovers() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
+        .with_picture(move |_: &[u8]| Some(0x7777))
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
+    let set_text =
+        |calls: &[(u64, Vec<u64>)], target: u64| -> Vec<usize> {
+            calls
+                .iter()
+                .enumerate()
+                .filter(|(_, (h, a))| *h == native::SET_TEXT_RENDER_ID && a.first() == Some(&target))
+                .map(|(i, _)| i)
+                .collect()
+        };
+    let sprite_of = |calls: &[(u64, Vec<u64>)], target: u64| -> bool {
+        set_text(calls, target).iter().any(|&i| {
+            calls.get(i + 1).is_some_and(|(h, a)| {
+                *h == native::DRAW_SCRIPT_SPRITE_WITH_UV
+                    && a[0] == 0x7777
+                    && a[1] == joaat(GLASS_PICTURE) as i32 as u64
+            })
+        })
+    };
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    {
+        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        // Bind: our picture went into the native target (9) before the
+        // entity was switched to ours (5).
+        let bind = calls
+            .iter()
+            .position(|(h, a)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY && a[3] == 5)
+            .expect("bound");
+        assert!(
+            set_text(&calls, 9).iter().any(|&i| i < bind) && sprite_of(&calls, 9),
+            "the native frame is covered before the bind"
+        );
+    }
+    // The game takes its target back (35): it is covered, then ours (5)
+    // goes back on.
+    RT.store(35, Ordering::SeqCst);
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 1.01, true, &glass));
+    {
+        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let reassert = calls
+            .iter()
+            .position(|(h, a)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY && a[3] == 5)
+            .expect("reasserted");
+        assert!(
+            set_text(&calls, 35).iter().any(|&i| i < reassert) && sprite_of(&calls, 35),
+            "the taken-back target is covered before ours returns"
+        );
+    }
+    assert_eq!(d.was, 35);
+    // Closing: the target handed back (35) is covered with our frame, then
+    // the entity is switched to it.
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(!d.tick(&vh, 2.0, false, &glass));
+    {
+        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let restore = calls
+            .iter()
+            .position(|(h, a)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY && a[3] == 35)
+            .expect("restored");
+        assert!(
+            set_text(&calls, 35).iter().any(|&i| i < restore) && sprite_of(&calls, 35),
+            "the restored target is covered before the switch"
+        );
+    }
+}
+
 #[test]
 fn a_new_opening_uploads_its_first_frame_even_over_the_raster_budget() {
     let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,6 +687,7 @@ fn a_new_opening_uploads_its_first_frame_even_over_the_raster_budget() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
         .with_picture(move |_: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)

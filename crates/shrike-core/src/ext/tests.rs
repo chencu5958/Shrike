@@ -30,6 +30,46 @@ fn game_language_is_read_from_core_and_follows_a_change() {
 }
 
 #[test]
+fn the_game_clock_reaches_the_extensions_and_stays_none_without_a_host() {
+    let ext = new_test_runtime();
+    // No host answer yet: clock() is null.
+    ext.load("c0", r#"shrike.log("clock " + shrike.game.clock());"#)
+        .unwrap();
+    assert_eq!(ext.take_logs(), vec!["clock null".to_string()]);
+
+    ext.set_game_time(Some(crate::api::GameTime {
+        hour: 18,
+        minute: 38,
+        second: 8,
+        day: 29,
+        month: 12,
+        year: 2026,
+        weekday: 1,
+    }));
+    let shown = ext.eval("shrike.game.clock()");
+    assert_eq!(
+        shown,
+        r#"{"hour":18,"minute":38,"second":8,"day":29,"month":12,"year":2026,"weekday":1}"#
+    );
+
+    // The host answers again (a second has passed): the next call sees it.
+    ext.set_game_time(Some(crate::api::GameTime {
+        hour: 19,
+        minute: 2,
+        second: 0,
+        day: 29,
+        month: 12,
+        year: 2026,
+        weekday: 1,
+    }));
+    let shown = ext.eval("shrike.game.clock()");
+    assert_eq!(
+        shown,
+        r#"{"hour":19,"minute":2,"second":0,"day":29,"month":12,"year":2026,"weekday":1}"#
+    );
+}
+
+#[test]
 fn loads_and_logs() {
     let ext = new_test_runtime();
     ext.load("hello", r#"shrike.log("hello from QuickJS");"#).unwrap();

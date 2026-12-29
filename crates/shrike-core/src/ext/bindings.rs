@@ -477,6 +477,21 @@ pub(super) fn install(
         )?;
     }
     {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_game_clock",
+            Function::new(ctx.clone(), move || -> String {
+                match s.borrow().game_time {
+                    Some(t) => format!(
+                        r#"{{"hour":{},"minute":{},"second":{},"day":{},"month":{},"year":{},"weekday":{}}}"#,
+                        t.hour, t.minute, t.second, t.day, t.month, t.year, t.weekday
+                    ),
+                    None => String::new(),
+                }
+            })?,
+        )?;
+    }
+    {
         let apps = apps.clone();
         globals.set(
             "__shrike_bus_publish",

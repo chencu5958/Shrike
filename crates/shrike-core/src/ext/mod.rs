@@ -99,6 +99,9 @@ struct Shared {
     /// The game's language as Core last read it from the host
     /// (`shrike.game.language()`).
     language: String,
+    /// The game's world clock as Core last read it from the host
+    /// (`shrike.game.clock()`).
+    game_time: Option<crate::api::GameTime>,
     /// When the runtime was created: the clock `shrike.now()` and the
     /// animations read (microseconds since).
     origin: Option<Instant>,
@@ -467,6 +470,12 @@ impl ExtRuntime {
     /// `shrike.game.language()` call sees the new value.
     pub fn set_language(&self, language: &crate::api::GameLanguage) {
         self.shared.borrow_mut().language = language.tag.clone();
+    }
+
+    /// The game's world clock changed (Core re-read it this tick): the next
+    /// `shrike.game.clock()` call sees the new value.
+    pub fn set_game_time(&self, time: Option<crate::api::GameTime>) {
+        self.shared.borrow_mut().game_time = time;
     }
 }
 

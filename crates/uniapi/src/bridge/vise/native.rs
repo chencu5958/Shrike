@@ -166,6 +166,20 @@ pub const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
 /// `LOCALIZATION::GET_CURRENT_LANGUAGE()` -> i32: the game's display
 /// language. See [`language_from_native`] for what the value means.
 pub const GET_CURRENT_LANGUAGE: u64 = 0x397C_A033_246E_825A;
+/// `CLOCK::GET_CLOCK_HOURS()` -> i32: the game world's hour (0..=23).
+pub const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
+/// `CLOCK::GET_CLOCK_MINUTES()` -> i32 (0..=59).
+pub const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
+/// `CLOCK::GET_CLOCK_SECONDS()` -> i32 (0..=59).
+pub const GET_CLOCK_SECONDS: u64 = 0x9D4A_0F7F_49EF_E541;
+/// `CLOCK::GET_CLOCK_DAY_OF_MONTH()` -> i32 (1-based).
+pub const GET_CLOCK_DAY_OF_MONTH: u64 = 0x3ABB_7F5A_20D0_2869;
+/// `CLOCK::GET_CLOCK_MONTH()` -> i32 (0-based; Core adds 1).
+pub const GET_CLOCK_MONTH: u64 = 0x8615_4E53_D2BB_1703;
+/// `CLOCK::GET_CLOCK_YEAR()` -> i32.
+pub const GET_CLOCK_YEAR: u64 = 0x73B5_B745_1EC9_235D;
+/// `CLOCK::GET_CLOCK_DAY_OF_WEEK()` -> i32 (0 = Sunday .. 6 = Saturday).
+pub const GET_CLOCK_DAY_OF_WEEK: u64 = 0x804C_FF89_B22F_D2B3;
 
 /// The value `LOCALIZATION::GET_CURRENT_LANGUAGE` returned, as a
 /// BCP-47-style tag, or `None` for a value no table here knows.

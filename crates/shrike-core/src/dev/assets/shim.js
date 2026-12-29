@@ -213,6 +213,20 @@
 		// The game's language (the preview defaults to Simplified Chinese).
 		game: {
 			language: () => S.language,
+			// The preview reports the machine's own wall clock as the game's
+			// world clock (month 1-based, weekday 0 = Sunday).
+			clock: () => {
+				const d = new Date();
+				return {
+					hour: d.getHours(),
+					minute: d.getMinutes(),
+					second: d.getSeconds(),
+					day: d.getDate(),
+					month: d.getMonth() + 1,
+					year: d.getFullYear(),
+					weekday: d.getDay(),
+				};
+			},
 		},
 		// App bus (in-memory, no manifest checks in the preview).
 		bus: (() => {

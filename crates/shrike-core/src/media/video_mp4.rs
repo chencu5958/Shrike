@@ -169,10 +169,14 @@ impl Mp4Handle {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let duration = st.duration;
         // Decoder far from the playhead (lagging behind, or the clock jumped):
-        // ask it to jump instead of draining frames one by one.
+        // ask it to jump instead of draining frames one by one. The gaps are
+        // generous: a seek throws the queue away and re-decodes a whole GOP,
+        // which looks like the video being held and, near the loop point,
+        // like it restarting from the beginning. Only a stall of whole
+        // seconds justifies that.
         if let (Some(front), Some(back)) = (st.frames.front(), st.frames.back()) {
-            if ahead_of(front.time, target, duration) > 1.0
-                || ahead_of(back.time, target, duration) < -1.5
+            if ahead_of(front.time, target, duration) > 2.0
+                || ahead_of(back.time, target, duration) < -2.5
             {
                 st.seek = Some(target.max(0.0));
                 st.frames.clear();
@@ -382,8 +386,20 @@ unsafe fn decode_loop(url: &str, shared: &Arc<Shared>) -> Result<(), String> {
             if let Some(target) = st.seek.take() {
                 drop(st);
                 let p = prop_i64((target.max(0.0) * 1e7) as i64);
-                unsafe { reader.SetCurrentPosition(&null_guid, &p) }
-                    .map_err(|e| format!("seek: {e}"))?;
+                // A failed seek must not kill the decoder thread (that would
+                // hold the picture forever with nothing saying why): put the
+                // request back and retry on the next pass.
+                if unsafe { reader.SetCurrentPosition(&null_guid, &p) }.is_err() {
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.seek = Some(target);
+                    drop(st);
+                    let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shared
+                        .cv
+                        .wait_timeout(guard, Duration::from_millis(8))
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.frames.clear();
                 end_of_stream = false;
@@ -419,8 +435,14 @@ unsafe fn decode_loop(url: &str, shared: &Arc<Shared>) -> Result<(), String> {
             end_of_stream = true;
             skip_to = None;
             let p = prop_i64(0);
-            unsafe { reader.SetCurrentPosition(&null_guid, &p) }
-                .map_err(|e| format!("loop seek: {e}"))?;
+            // Same: a failed loop seek is retried, not fatal.
+            if unsafe { reader.SetCurrentPosition(&null_guid, &p) }.is_err() {
+                let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = shared
+                    .cv
+                    .wait_timeout(guard, Duration::from_millis(8))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
             continue;
         }
         if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 || sample.is_none() {

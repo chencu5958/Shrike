@@ -105,6 +105,9 @@ pub struct Engine<H: Host> {
     language_seen: bool,
     /// A different language the host is reporting, and since when.
     pending_language: Option<(GameLanguage, f64)>,
+    /// The game's world clock as the host last reported it (`None` until it
+    /// answers once): `shrike.game.clock()`.
+    game_time: Option<GameTime>,
 }
 
 impl<H: Host> Engine<H> {
@@ -138,6 +141,7 @@ impl<H: Host> Engine<H> {
             language: GameLanguage::english(),
             language_seen: false,
             pending_language: None,
+            game_time: None,
             storage: std::sync::Arc::new(storage::Storage::new(std::path::PathBuf::from("data"))),
             data_dir_set: false,
             open_url: None,
@@ -225,6 +229,12 @@ impl<H: Host> Engine<H> {
     /// host cannot tell).
     pub fn language(&self) -> &GameLanguage {
         &self.language
+    }
+
+    /// The game's world clock as the host last reported it (`None` until the
+    /// host answered once): what `shrike.game.clock()` reads.
+    pub fn game_time(&self) -> Option<GameTime> {
+        self.game_time
     }
 
     pub fn events(&self) -> &[String] {
@@ -336,6 +346,13 @@ impl<H: Host> Engine<H> {
         let ui_us = elapsed_us(&tick_start);
 
         let player = self.host.player();
+        let game_time = self.host.game_time();
+        if let Some(t) = game_time {
+            self.game_time = Some(t);
+            if let Some(runtime) = self.ext.as_ref() {
+                runtime.set_game_time(Some(t));
+            }
+        }
         if player.wanted_level > 0 && self.player_live_units() == 0 {
             self.auto_dispatch();
         }

@@ -11,7 +11,8 @@ pub use super::abi::*;
 
 use super::gameui::GameUi;
 use shrike_core::{
-    Capabilities, EntityId, GameLanguage, Host, HostError, PhoneState, PlayerState, PoliceRole, Vec3,
+    Capabilities, EntityId, GameLanguage, GameTime, Host, HostError, PhoneState, PlayerState,
+    PoliceRole, Vec3,
 };
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -380,6 +381,26 @@ impl Host for ViseHost {
     fn data_dir(&self) -> Option<std::path::PathBuf> {
         storage_dir()
     }
+
+    /// The game's world clock (`shrike.game.clock()`): the seven `CLOCK::`
+    /// natives, read together. `None` when any of them fails (the host has
+    /// no native bridge, or the call was refused); Core keeps the last
+    /// answer it got. `GET_CLOCK_MONTH` is 0-based in the game and 1-based
+    /// here, like a calendar month.
+    fn game_time(&self) -> Option<GameTime> {
+        let read = |hash: u64| -> Option<i32> {
+            super::native::call(self, hash, super::native::NativeCall::new()).map(|r| r.i32())
+        };
+        Some(GameTime {
+            hour: read(super::native::GET_CLOCK_HOURS)? as u32,
+            minute: read(super::native::GET_CLOCK_MINUTES)? as u32,
+            second: read(super::native::GET_CLOCK_SECONDS)? as u32,
+            day: read(super::native::GET_CLOCK_DAY_OF_MONTH)? as u32,
+            month: read(super::native::GET_CLOCK_MONTH)? as u32 + 1,
+            year: read(super::native::GET_CLOCK_YEAR)? as u32,
+            weekday: read(super::native::GET_CLOCK_DAY_OF_WEEK)? as u32,
+        })
+    }
 }
 
 /// Per-user data folder for `shrike.storage`: `%APPDATA%/Shrike` (falling
@@ -741,5 +762,88 @@ mod tests {
         assert!(!super::open_url("file:///C:/Windows/win.ini"));
         assert!(!super::open_url("mailto:a@b.c"));
         assert!(!super::open_url(""));
+    }
+
+    use super::super::native;
+
+    unsafe extern "C" fn fake_query_natives(
+        _ctx: *mut c_void,
+        name: ViseStrView,
+        out: *mut i32,
+    ) -> i32 {
+        let n = unsafe { std::slice::from_raw_parts(name.data as *const u8, name.len) };
+        unsafe { *out = i32::from(n == b"natives") };
+        VISE_OK
+    }
+
+    unsafe extern "C" fn fake_invoke_clock(
+        _ctx: *mut c_void,
+        hash: u64,
+        ctx: *mut ViseNativeCtxV1,
+    ) -> i32 {
+        let c = unsafe { &mut *ctx };
+        // Answers in the order `game_time` reads them: 18:38:08, the 29th,
+        // month 11 + 1 = 12, year 2026, Monday.
+        let value: i32 = match hash {
+            x if x == native::GET_CLOCK_HOURS => 18,
+            x if x == native::GET_CLOCK_MINUTES => 38,
+            x if x == native::GET_CLOCK_SECONDS => 8,
+            x if x == native::GET_CLOCK_DAY_OF_MONTH => 29,
+            x if x == native::GET_CLOCK_MONTH => 11,
+            x if x == native::GET_CLOCK_YEAR => 2026,
+            x if x == native::GET_CLOCK_DAY_OF_WEEK => 1,
+            _ => return VISE_ERR_UNAVAILABLE,
+        };
+        c.returns[0] = value as u32 as u64;
+        c.return_count = 1;
+        VISE_OK
+    }
+
+    fn clock_host(natives: bool) -> ViseHostApiV1 {
+        ViseHostApiV1 {
+            size: std::mem::size_of::<ViseHostApiV1>() as u32,
+            abi_major: BRIDGE_ABI_MAJOR,
+            abi_minor: BRIDGE_ABI_MINOR,
+            query_capability: Some(fake_query_natives),
+            invoke_native: Some(fake_invoke_clock),
+            ..Default::default()
+        }
+        .with_natives(natives)
+    }
+
+    trait WithNatives {
+        fn with_natives(self, on: bool) -> Self;
+    }
+    impl WithNatives for ViseHostApiV1 {
+        fn with_natives(mut self, on: bool) -> Self {
+            if !on {
+                self.invoke_native = None;
+            }
+            self
+        }
+    }
+
+    #[test]
+    fn the_game_clock_natives_answer_a_calendar_clock() {
+        let h = clock_host(true);
+        let vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        let t = Host::game_time(&vh).expect("the host answers");
+        assert_eq!(
+            t,
+            GameTime {
+                hour: 18,
+                minute: 38,
+                second: 8,
+                day: 29,
+                month: 12,
+                year: 2026,
+                weekday: 1,
+            }
+        );
+        // A host without the native bridge answers `None` (Core keeps the
+        // last answer it got).
+        let h = clock_host(false);
+        let vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        assert!(Host::game_time(&vh).is_none());
     }
 }

@@ -218,7 +218,7 @@ impl Video {
                 raw
             };
             if (self.mp4_target < 0.0 && target > 0.5)
-                || (self.mp4_target >= 0.0 && (target - self.mp4_target).abs() > 0.5)
+                || (self.mp4_target >= 0.0 && (target - self.mp4_target).abs() > 1.0)
             {
                 mp4.request_seek(target);
             }

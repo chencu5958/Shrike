@@ -16,6 +16,8 @@ struct TestHost {
     taps: Vec<(String, u32)>,
     /// The game's language the host reports (`None`: it cannot tell).
     language: Option<GameLanguage>,
+    /// The game's world clock the host reports (`None`: it cannot tell).
+    game_time: Option<GameTime>,
 }
 
 impl TestHost {
@@ -31,6 +33,7 @@ impl TestHost {
             tiles: Vec::new(),
             taps: Vec::new(),
             language: None,
+            game_time: None,
         }
     }
 
@@ -54,6 +57,10 @@ impl TestHost {
         self.language = Some(GameLanguage {
             tag: tag.to_string(),
         });
+    }
+
+    fn set_game_time(&mut self, time: Option<GameTime>) {
+        self.game_time = time;
     }
 
     fn move_player(&mut self, pos: Vec3) {
@@ -165,6 +172,39 @@ impl Host for TestHost {
     fn language(&self) -> Option<GameLanguage> {
         self.language.clone()
     }
+
+    fn game_time(&self) -> Option<GameTime> {
+        self.game_time
+    }
+}
+
+/// The game world clock follows the host's answer, and the last answer
+/// sticks when the host stops reporting one.
+#[test]
+fn the_game_clock_sticks_to_the_last_answer_the_host_gave() {
+    let mut engine = Engine::new(TestHost::new());
+    engine.tick(0.1);
+    assert!(engine.game_time().is_none(), "no host answer yet");
+
+    engine.host_mut().set_game_time(Some(GameTime {
+        hour: 18,
+        minute: 38,
+        second: 8,
+        day: 29,
+        month: 12,
+        year: 2026,
+        weekday: 1,
+    }));
+    engine.tick(0.1);
+    let t = engine.game_time().expect("the host answered");
+    assert_eq!((t.hour, t.minute, t.month, t.weekday), (18, 38, 12, 1));
+
+    engine.host_mut().set_game_time(None);
+    engine.tick(0.1);
+    assert!(
+        engine.game_time().is_some(),
+        "the last answer the host gave stays"
+    );
 }
 
 /// Give the draw frame a viewport so the toast has somewhere to anchor.
