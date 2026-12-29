@@ -150,10 +150,98 @@ impl<'a> Raster<'a> {
             words.fill(word);
             return;
         }
-        let keep = self.transparent;
+        if self.transparent {
+            let span = &mut self.px[i..i + n * 4];
+            for p in span.chunks_exact_mut(4) {
+                over(p, color, color.a, true);
+            }
+            return;
+        }
+        // Opaque target: integer source-over, one multiply per channel (the
+        // rounded cards are all translucent, this is their inner fill).
+        let a = (color.a * 255.0 + 0.5) as i32;
+        let inv = 255 - a;
+        let sr = (color.r * 255.0 + 0.5) as i32 * a;
+        let sg = (color.g * 255.0 + 0.5) as i32 * a;
+        let sb = (color.b * 255.0 + 0.5) as i32 * a;
         let span = &mut self.px[i..i + n * 4];
         for p in span.chunks_exact_mut(4) {
-            over(p, color, color.a, keep);
+            let r = p[0] as i32 * inv + sr + 128;
+            let g = p[1] as i32 * inv + sg + 128;
+            let b = p[2] as i32 * inv + sb + 128;
+            p[0] = ((r + (r >> 8)) >> 8) as u8;
+            p[1] = ((g + (g >> 8)) >> 8) as u8;
+            p[2] = ((b + (b >> 8)) >> 8) as u8;
+            p[3] = 255;
+        }
+    }
+
+    /// Rounded rectangle: straight middle rows are spans, only the four
+    /// corner squares go through the signed-distance coverage.
+    fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, r: f32) {
+        let c = self.clip_box();
+        let bx0 = (x - 1.0).floor().max(c[0].floor()).max(0.0) as i32;
+        let by0 = (y - 1.0).floor().max(c[1].floor()).max(0.0) as i32;
+        let bx1 = (x + w + 1.0).ceil().min(c[0] + c[2]).min(self.w as f32) as i32;
+        let by1 = (y + h + 1.0).ceil().min(c[1] + c[3]).min(self.h as f32) as i32;
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let x1 = x + w;
+        let y1 = y + h;
+        let split = ((x + w * 0.5) as i32).clamp(bx0, bx1);
+        let lx1 = ((x + r).ceil() as i32).min(split).clamp(bx0, bx1);
+        let rx0 = ((x1 - r).floor() as i32).max(split).clamp(bx0, bx1);
+        let top1 = (y + r).ceil() as i32;
+        let bot0 = (y1 - r).floor() as i32;
+        let sx0 = (x.ceil() as i32).clamp(bx0, bx1);
+        let sx1 = (x1.floor() as i32).clamp(bx0, bx1);
+        for py in by0..by1 {
+            let fy = py as f32;
+            if py < top1 || py >= bot0 {
+                // Corner row: signed distance on the left and right zones.
+                let pyc = fy + 0.5;
+                for px in bx0..lx1 {
+                    let cov = (0.5 - sdf_round_rect(px as f32 + 0.5, pyc, x, y, w, h, r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend(px, py, color, cov);
+                    }
+                }
+                for px in rx0..bx1 {
+                    let cov = (0.5 - sdf_round_rect(px as f32 + 0.5, pyc, x, y, w, h, r)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend(px, py, color, cov);
+                    }
+                }
+                let a0 = lx1.max(sx0);
+                let a1 = rx0.min(sx1);
+                if a1 > a0 {
+                    self.fill_span(py, a0, a1, color);
+                }
+            } else {
+                // Straight row: exact area coverage on the two edge columns,
+                // one span in between.
+                if sx1 > sx0 {
+                    self.fill_span(py, sx0, sx1, color);
+                }
+                let cy = (y1.min(fy + 1.0) - y.max(fy)).clamp(0.0, 1.0);
+                if cy > 0.0 {
+                    let left = x.floor() as i32;
+                    if left >= bx0 && left < bx1 && left < sx0 {
+                        let cov = (x1.min(left as f32 + 1.0) - x.max(left as f32)).clamp(0.0, 1.0) * cy;
+                        if cov > 0.0 {
+                            self.blend(left, py, color, cov);
+                        }
+                    }
+                    let right = x1.floor() as i32;
+                    if right >= bx0 && right < bx1 && right >= sx1 {
+                        let cov = (x1.min(right as f32 + 1.0) - x.max(right as f32)).clamp(0.0, 1.0) * cy;
+                        if cov > 0.0 {
+                            self.blend(right, py, color, cov);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -199,10 +287,7 @@ impl<'a> Raster<'a> {
             }
             return;
         }
-        self.pixels(x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0, |px, py| {
-            let d = sdf_round_rect(px, py, x, y, w, h, r);
-            (color, (0.5 - d).clamp(0.0, 1.0))
-        });
+        self.rounded_rect(x, y, w, h, color, r);
     }
 
     fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, rounding: f32, t: f32) {
@@ -210,20 +295,29 @@ impl<'a> Raster<'a> {
             return;
         }
         let r = rounding.min(w * 0.5).min(h * 0.5).max(0.0);
-        // Only the pixels near the boundary: per row, a zone around the left
-        // and the right boundary (as wide as the boundary moves across this
-        // row plus `reach`), plus the top/bottom straight edges between the
-        // caps. The old full-box loop made a big card outline cost as much as
-        // its area (a 660 x 540 ring is 356k pixels of square roots).
-        let reach = t + 1.5;
+        // The ring is the band between the shape and the shape shrunk by `t`.
+        // Both are rounded rectangles, so their half width on a row has a
+        // closed form: per row only the two bands (left and right of the
+        // hole) are shaded with the signed distance; a circle's top and
+        // bottom arcs are covered like any other row (the hole simply ends
+        // and the two bands meet in the middle).
         let c = self.clip_box();
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
-        let outer_h = h + reach * 2.0;
-        let outer_r = r + reach;
-        let outer_w = w + reach * 2.0;
-        let by0 = (y - reach).floor().max(c[1].floor()).max(0.0) as i32;
-        let by1 = (y + h + reach).ceil().min(c[1] + c[3]).min(self.h as f32) as i32;
+        let half_width = |w: f32, h: f32, r: f32, dy: f32| -> f32 {
+            let half_h = h * 0.5;
+            if dy >= half_h {
+                return 0.0;
+            }
+            if dy <= half_h - r {
+                return w * 0.5;
+            }
+            let q = dy - (half_h - r);
+            w * 0.5 - r + (r * r - q * q).max(0.0).sqrt()
+        };
+        let (w1, h1, r1) = ((w - 2.0 * t).max(0.0), (h - 2.0 * t).max(0.0), (r - t).max(0.0));
+        let by0 = (y - 1.0).floor().max(c[1].floor()).max(0.0) as i32;
+        let by1 = (y + h + 1.0).ceil().min(c[1] + c[3]).min(self.h as f32) as i32;
         let x_min = c[0].floor().max(0.0) as i32;
         let x_max = (c[0] + c[2]).min(self.w as f32).ceil() as i32;
         let mut span = |lo: f32, hi: f32, py: i32| {
@@ -239,35 +333,18 @@ impl<'a> Raster<'a> {
         };
         for py in by0..by1 {
             let dy = (py as f32 + 0.5 - cy).abs();
-            if dy >= outer_h * 0.5 {
+            if dy >= h * 0.5 + 0.5 {
                 continue;
             }
-            // Half width of the shape (grown by `reach`) at height `d`.
-            let half = |d: f32| -> f32 {
-                let d = d.clamp(0.0, outer_h * 0.5);
-                if d > outer_h * 0.5 - outer_r {
-                    let k = outer_h * 0.5 - outer_r;
-                    let q = d - k;
-                    outer_w * 0.5 - outer_r + (outer_r * outer_r - q * q).max(0.0).sqrt()
-                } else {
-                    outer_w * 0.5
-                }
+            let outer = half_width(w, h, r, dy);
+            let inner = if h1 <= 0.0 || w1 <= 0.0 {
+                0.0
+            } else {
+                half_width(w1, h1, r1, dy)
             };
-            let outer = half(dy - reach);
-            let inner = half(dy + reach);
-            // `half()` measures the shape grown by `reach`, so the ring (the
-            // band from the edge inward, `t` wide) reaches `reach + t` past
-            // `inner` on the inside; the vertical sides need that `t` too.
-            span(cx - outer, cx - inner + reach + t, py);
-            span(cx + inner - reach - t, cx + outer, py);
-            // The straight top / bottom edge, between the caps.
-            if dy >= h * 0.5 - reach && dy <= h * 0.5 + reach {
-                let a = cx - (w * 0.5 - r);
-                let b = cx + (w * 0.5 - r);
-                if b > a {
-                    span(a, b, py);
-                }
-            }
+            // Half a pixel of anti-alias margin on both sides of each band.
+            span(cx - outer - 0.5, cx - inner + 0.5, py);
+            span(cx + inner - 0.5, cx + outer + 0.5, py);
         }
     }
 

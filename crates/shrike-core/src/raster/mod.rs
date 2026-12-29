@@ -29,12 +29,16 @@ pub fn render(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32) -> Vec<u
 /// Like [`render`], but reuses `out` (the caller's buffer) - one less 3 MB
 /// allocation per frame.
 pub fn render_into(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32, out: &mut Vec<u8>) {
+    let len = (w as usize) * (h as usize) * 4;
     out.clear();
-    out.resize((w as usize) * (h as usize) * 4, 0);
-    // Opaque black before the first command, in one pass.
-    for p in out.chunks_exact_mut(4) {
-        p[3] = 255;
+    out.reserve(len);
+    // SAFETY: u8 has no invalid values; every byte is written just below.
+    unsafe {
+        out.set_len(len);
     }
+    // Opaque black before the first command, one 32-bit store per pixel.
+    let words = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u32, len / 4) };
+    words.fill(u32::from_ne_bytes([0, 0, 0, 255]));
     raster_into(cmds, images, w, h, false, out);
 }
 

@@ -52,12 +52,10 @@ pub(super) fn install(
         )?;
     }
     {
-        let origin = Instant::now();
+        let s = shared.clone();
         globals.set(
             "__shrike_now",
-            Function::new(ctx.clone(), move || -> f64 {
-                origin.elapsed().as_micros() as f64
-            })?,
+            Function::new(ctx.clone(), move || -> f64 { s.borrow().clock_us() as f64 })?,
         )?;
     }
     {
@@ -341,11 +339,14 @@ pub(super) fn install(
     }
     {
         let apps = phone.clone();
+        let shared = shared.clone();
         globals.set(
             "__shrike_phone_app",
             Function::new(
                 ctx.clone(),
                 move |id: String, label: String, keys: Option<Vec<i32>>| {
+                    let owner = shared.borrow().cur_ext.clone();
+                    shared.borrow_mut().app_ext.insert(id.clone(), owner);
                     let keys = match keys {
                         // null: the phone's own navigation stays live.
                         None => crate::phone::AppKeys::Game,
@@ -755,18 +756,38 @@ pub(super) fn install(
         globals.set(
             "__shrike_http_request",
             Function::new(ctx.clone(), move |id: String, opts: String| -> String {
-                let (http, cache_dir) = {
+                let (http, cache_dir, ext, policy, policy_ext) = {
                     let s = shared.borrow();
                     let dir = s.ext_dir.as_ref().map(|d| {
                         d.parent()
                             .map(|p| p.join("textures").join("media").join("cache"))
                             .unwrap_or_else(|| d.join("cache"))
                     });
-                    (s.http.clone(), dir)
+                    let ext = s.cur_ext.clone();
+                    // While a phone app draws, `cur_ext` is the app id: its
+                    // extension is the one that registered it.
+                    let owner = s
+                        .net
+                        .get(&ext)
+                        .map(|_| ext.clone())
+                        .or_else(|| s.app_ext.get(&ext).cloned())
+                        .unwrap_or_else(|| ext.clone());
+                    let policy = s.net.get(&owner).cloned().unwrap_or_default();
+                    (s.http.clone(), dir, ext, policy, owner)
                 };
-                match http.request(&id, &opts, cache_dir.as_deref()) {
-                    Ok(()) => String::new(),
-                    Err(e) => e,
+                match http.request(&policy_ext, &id, &opts, cache_dir.as_deref(), &policy) {
+                    Ok(line) => {
+                        // Audit trail: who asked for what, in the extension log.
+                        shared.borrow_mut().logs.push(format!("ext {ext} http: {line}"));
+                        String::new()
+                    }
+                    Err(e) => {
+                        shared
+                            .borrow_mut()
+                            .logs
+                            .push(format!("ext {ext} http: refused: {e}"));
+                        e
+                    }
                 }
             })?,
         )?;
@@ -798,6 +819,304 @@ pub(super) fn install(
             Function::new(ctx.clone(), move |id: String| {
                 let http = shared.borrow().http.clone();
                 http.release(&id);
+            })?,
+        )?;
+    }
+    // Animations: `@shrike/ui`'s animate / animateTo hand over the numbers
+    // once, then ask for the value every frame. The easing curve and the
+    // pass / loop bookkeeping run here, not in QuickJS.
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_new",
+            Function::new(
+                ctx.clone(),
+                move |from: f64,
+                      to: f64,
+                      duration: f64,
+                      delay: f64,
+                      ease: String,
+                      loops: f64,
+                      alternate: bool|
+                      -> f64 {
+                    let mut s = shared.borrow_mut();
+                    if s.anims.len() >= 1024 {
+                        s.anims.retain(|_, tw| !tw.done());
+                    }
+                    s.next_anim = s.next_anim.wrapping_add(1);
+                    let id = s.next_anim;
+                    s.anims.insert(
+                        id,
+                        crate::anim::Tween::new(from, to, duration, delay, &ease, loops, alternate),
+                    );
+                    id as f64
+                },
+            )?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_tick",
+            Function::new(ctx.clone(), move |id: f64, dt: f64| -> f64 {
+                let mut s = shared.borrow_mut();
+                let now_ms = s.clock_us() as f64 / 1000.0;
+                let Some(tw) = s.anims.get_mut(&(id as u32)) else {
+                    return 0.0;
+                };
+                if dt < 0.0 {
+                    tw.tick_clock(now_ms)
+                } else {
+                    tw.tick(dt)
+                }
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_value",
+            Function::new(ctx.clone(), move |id: f64| -> f64 {
+                shared
+                    .borrow()
+                    .anims
+                    .get(&(id as u32))
+                    .map(|tw| tw.value())
+                    .unwrap_or(0.0)
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_t",
+            Function::new(ctx.clone(), move |id: f64| -> f64 {
+                shared
+                    .borrow()
+                    .anims
+                    .get(&(id as u32))
+                    .map(|tw| tw.t())
+                    .unwrap_or(0.0)
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_done",
+            Function::new(ctx.clone(), move |id: f64| -> bool {
+                shared
+                    .borrow()
+                    .anims
+                    .get(&(id as u32))
+                    .map(|tw| tw.done())
+                    .unwrap_or(true)
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_seek",
+            Function::new(ctx.clone(), move |id: f64, t: f64| {
+                if let Some(tw) = shared.borrow_mut().anims.get_mut(&(id as u32)) {
+                    tw.seek(t);
+                }
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_restart",
+            Function::new(ctx.clone(), move |id: f64| {
+                if let Some(tw) = shared.borrow_mut().anims.get_mut(&(id as u32)) {
+                    tw.restart();
+                }
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_pause",
+            Function::new(ctx.clone(), move |id: f64, paused: bool| {
+                if let Some(tw) = shared.borrow_mut().anims.get_mut(&(id as u32)) {
+                    tw.set_paused(paused);
+                }
+            })?,
+        )?;
+    }
+    {
+        globals.set(
+            "__shrike_anim_ease",
+            Function::new(ctx.clone(), move |name: String, t: f64| -> f64 {
+                crate::anim::ease(&name, t)
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_cancel",
+            Function::new(ctx.clone(), move |id: f64| {
+                if let Some(tw) = shared.borrow_mut().anims.get_mut(&(id as u32)) {
+                    tw.cancel();
+                }
+            })?,
+        )?;
+    }
+    // Keyed transition (`shrike.anim.to`): one tween per key, retargeted from
+    // wherever it is when the target changes.
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_to",
+            Function::new(ctx.clone(), move |key: String, to: f64, opts: String| -> f64 {
+                let o = crate::anim::Opts::parse(&opts);
+                let mut s = shared.borrow_mut();
+                if let Some(&(id, target)) = s.transitions.get(&key) {
+                    if target == to {
+                        return id as f64;
+                    }
+                    let start = s.anims.get(&id).map(|tw| tw.value()).unwrap_or(o.from);
+                    if let Some(tw) = s.anims.get_mut(&id) {
+                        *tw = o.tween(start, to, o.delay);
+                    }
+                    s.transitions.insert(key, (id, to));
+                    return id as f64;
+                }
+                if s.anims.len() >= 1024 {
+                    s.anims.retain(|_, tw| !tw.done());
+                }
+                s.next_anim = s.next_anim.wrapping_add(1);
+                let id = s.next_anim;
+                s.anims.insert(id, o.tween(o.from, to, o.delay));
+                s.transitions.insert(key, (id, to));
+                id as f64
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_forget",
+            Function::new(ctx.clone(), move |key: String| {
+                let mut s = shared.borrow_mut();
+                let gone: Vec<(u32, f64)> = if key.is_empty() {
+                    s.transitions.drain().map(|(_, v)| v).collect()
+                } else {
+                    s.transitions.remove(&key).into_iter().collect()
+                };
+                for (id, _) in gone {
+                    if let Some(tw) = s.anims.get_mut(&id) {
+                        tw.cancel();
+                    }
+                }
+            })?,
+        )?;
+    }
+    // Staggered tweens (`shrike.anim.stagger`): one per item, each starting
+    // `each` ms after the one before. Returns their ids as "a,b,c".
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_stagger",
+            Function::new(
+                ctx.clone(),
+                move |from: f64, to: f64, count: f64, opts: String| -> String {
+                    let o = crate::anim::Opts::parse(&opts);
+                    let mut s = shared.borrow_mut();
+                    if s.anims.len() >= 1024 {
+                        s.anims.retain(|_, tw| !tw.done());
+                    }
+                    let n = if count.is_finite() { count.max(0.0).floor() as u32 } else { 0 };
+                    let mut ids = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        s.next_anim = s.next_anim.wrapping_add(1);
+                        let id = s.next_anim;
+                        s.anims.insert(id, o.tween(from, to, o.delay + i as f64 * o.each));
+                        ids.push(id.to_string());
+                    }
+                    ids.join(",")
+                },
+            )?,
+        )?;
+    }
+    // Timelines (`shrike.anim.sequence`): the tweens of "a,b,c" run one after
+    // another.
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_seq_new",
+            Function::new(ctx.clone(), move |ids: String| -> f64 {
+                let list: Vec<u32> = ids
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<u32>().ok())
+                    .collect();
+                let mut s = shared.borrow_mut();
+                s.next_seq = s.next_seq.wrapping_add(1);
+                let id = s.next_seq;
+                s.sequences.insert(id, crate::anim::Sequence::new(list));
+                id as f64
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_seq_tick",
+            Function::new(ctx.clone(), move |id: f64, dt: f64| {
+                let mut s = shared.borrow_mut();
+                let now_ms = s.clock_us() as f64 / 1000.0;
+                let s = &mut *s;
+                if let Some(seq) = s.sequences.get_mut(&(id as u32)) {
+                    if dt < 0.0 {
+                        seq.tick_clock(&mut s.anims, now_ms);
+                    } else {
+                        seq.tick(&mut s.anims, dt);
+                    }
+                }
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_seq_done",
+            Function::new(ctx.clone(), move |id: f64| -> bool {
+                shared
+                    .borrow()
+                    .sequences
+                    .get(&(id as u32))
+                    .map(|seq| seq.done())
+                    .unwrap_or(true)
+            })?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_anim_seq_cancel",
+            Function::new(ctx.clone(), move |id: f64| {
+                let mut s = shared.borrow_mut();
+                let s = &mut *s;
+                if let Some(seq) = s.sequences.get_mut(&(id as u32)) {
+                    seq.cancel(&mut s.anims);
+                }
+            })?,
+        )?;
+    }
+    // Run the promise jobs an extension callback queued while that extension
+    // is still the current one: a continuation that calls
+    // `shrike.http.fetch` must be attributed to its own extension, not to
+    // whichever one happened to run last.
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_jobs",
+            Function::new(ctx.clone(), move |ctx: rquickjs::Ctx<'_>| {
+                drain(&ctx, &shared);
             })?,
         )?;
     }

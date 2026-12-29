@@ -19,14 +19,64 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Host allowlist of one extension's HTTP access (the manifest's `"net"` block).
+#[derive(Clone, Debug, Default)]
+pub struct NetPolicy {
+    /// Hosts it may talk to: exact names or `*.suffix` wildcards. Empty means
+    /// no network at all.
+    pub allow: Vec<String>,
+}
+
+/// Requests an extension may start per second, and the burst it may save up.
+pub const HTTP_RATE_PER_S: f64 = 20.0;
+pub const HTTP_BURST: f64 = 40.0;
+/// Requests one extension may have in flight at the same time.
+pub const HTTP_MAX_IN_FLIGHT: usize = 8;
+/// Largest response kept in memory, and largest request body (bytes).
+pub const HTTP_MAX_BODY: u64 = 16 * 1024 * 1024;
+pub const HTTP_MAX_REQUEST: usize = 1024 * 1024;
+/// Largest response saved to disk (`save`).
+pub const HTTP_MAX_SAVE: u64 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Http {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     next: AtomicU64,
+    /// Token buckets per extension: how many requests it may still start.
+    usage: Mutex<HashMap<String, Usage>>,
+}
+
+struct Usage {
+    tokens: f64,
+    at: Instant,
+}
+
+/// True when `host` is allowed by an allowlist of exact names and `*.suffix`
+/// wildcards (`*.example.com` matches `a.example.com` but not `example.com`).
+pub fn host_allowed(host: &str, allow: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    allow.iter().any(|rule| {
+        let r = rule.trim().trim_end_matches('.').to_ascii_lowercase();
+        if r.is_empty() {
+            return false;
+        }
+        match r.strip_prefix("*.") {
+            Some(suffix) => {
+                !suffix.is_empty()
+                    && h.len() > suffix.len()
+                    && h.ends_with(suffix)
+                    && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+            }
+            None => h == r,
+        }
+    })
 }
 
 struct Slot {
+    /// The extension that started the request (its in-flight budget).
+    ext: String,
     state: Mutex<State>,
 }
 
@@ -57,17 +107,39 @@ struct Request {
     body: Vec<u8>,
     save: Option<PathBuf>,
     timeout_ms: u32,
+    /// Most response bytes this request may receive.
+    max_bytes: u64,
 }
 
 impl Http {
-    /// Start a request under `id` (`opts_json`: `{ url, method, headers, body,
-    /// save, timeoutMs }`). A previous request with the same id is dropped.
-    pub fn request(&self, id: &str, opts_json: &str, cache_dir: Option<&Path>) -> Result<(), String> {
+    /// Start a request of extension `ext` under `id` (`opts_json`: `{ url,
+    /// method, headers, body, save, timeoutMs }`). The host must be in
+    /// `policy.allow`; in-flight and rate limits apply per extension. A
+    /// previous request with the same id is dropped. Returns the request line
+    /// for the audit log (`GET https://host/path`).
+    pub fn request(
+        &self,
+        ext: &str,
+        id: &str,
+        opts_json: &str,
+        cache_dir: Option<&Path>,
+        policy: &NetPolicy,
+    ) -> Result<String, String> {
         let opts = shrike_layout::json::parse(opts_json)
             .map_err(|e| format!("bad http options: {e}"))?;
         let url = opts.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if url.is_empty() {
             return Err("no url".to_string());
+        }
+        let (host, port, path, secure) = split_url(&url)?;
+        if !host_allowed(&host, &policy.allow) {
+            return Err(if policy.allow.is_empty() {
+                format!(
+                    r#"network access is not allowed (add "net": {{"allow": ["{host}"]}} to shrike.ext.json)"#
+                )
+            } else {
+                format!("host {host:?} is not in the manifest's net.allow list")
+            });
         }
         let method = opts
             .get("method")
@@ -89,6 +161,12 @@ impl Http {
             .unwrap_or("")
             .as_bytes()
             .to_vec();
+        if body.len() > HTTP_MAX_REQUEST {
+            return Err(format!(
+                "request body too large ({} bytes, limit {HTTP_MAX_REQUEST})",
+                body.len()
+            ));
+        }
         let save = opts
             .get("save")
             .and_then(|v| v.as_str())
@@ -108,21 +186,46 @@ impl Http {
             .unwrap_or(0.0)
             .max(0.0) as u32;
 
+        let key = id.to_string();
+        let in_flight = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .values()
+                .filter(|s| {
+                    s.ext == ext
+                        && s.state.lock().unwrap_or_else(|e| e.into_inner()).phase == Phase::Pending
+                })
+                .count()
+        };
+        if in_flight >= HTTP_MAX_IN_FLIGHT {
+            return Err(format!(
+                "too many requests in flight (limit {HTTP_MAX_IN_FLIGHT})"
+            ));
+        }
+        if !self.take_token(ext, Instant::now()) {
+            return Err(format!(
+                "rate limit: at most {HTTP_RATE_PER_S:.0} requests per second"
+            ));
+        }
+
         let slot = Arc::new(Slot {
+            ext: ext.to_string(),
             state: Mutex::new(State::default()),
         });
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert(id.to_string(), slot.clone());
+            slots.insert(key, slot.clone());
         }
         self.next.fetch_add(1, Ordering::SeqCst);
+        let max_bytes = if save.is_some() { HTTP_MAX_SAVE } else { HTTP_MAX_BODY };
         let req = Request {
             url,
-            method,
+            method: method.clone(),
             headers,
             body,
             save,
             timeout_ms,
+            max_bytes,
         };
         let worker = slot.clone();
         std::thread::Builder::new()
@@ -138,7 +241,32 @@ impl Http {
                 }
             })
             .map_err(|e| format!("spawn http worker: {e}"))?;
-        Ok(())
+        let authority = if port == if secure { 443 } else { 80 } {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(format!(
+            "{method} {}://{authority}{path}",
+            if secure { "https" } else { "http" }
+        ))
+    }
+
+    /// One request from `ext`'s token bucket: false when the bucket is empty.
+    fn take_token(&self, ext: &str, now: Instant) -> bool {
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let u = usage.entry(ext.to_string()).or_insert_with(|| Usage {
+            tokens: HTTP_BURST,
+            at: now,
+        });
+        let dt = now.saturating_duration_since(u.at).as_secs_f64();
+        u.at = now;
+        u.tokens = (u.tokens + dt * HTTP_RATE_PER_S).min(HTTP_BURST);
+        if u.tokens < 1.0 {
+            return false;
+        }
+        u.tokens -= 1.0;
+        true
     }
 
     /// JSON state of `id`, or `""` when there is no such request.
@@ -428,6 +556,12 @@ fn perform(req: &Request, slot: &Slot) -> Result<(), String> {
                     let chunk = &buf[..got as usize];
                     {
                         let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.size + got as u64 > req.max_bytes {
+                            return Err(format!(
+                                "response too large (limit {} bytes)",
+                                req.max_bytes
+                            ));
+                        }
                         st.size += got as u64;
                         if let Some((_, _, _)) = &file {
                         } else {
@@ -478,6 +612,11 @@ fn perform(_req: &Request, _slot: &Slot) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allowlist the tests use for a server on 127.0.0.1.
+    fn local() -> NetPolicy {
+        NetPolicy { allow: vec!["127.0.0.1".to_string()] }
+    }
 
     #[test]
     fn splits_urls_into_host_port_path_and_scheme() {
@@ -550,7 +689,10 @@ Connection: close
         };
 
         let http = Http::default();
-        http.request("t", &format!("{{\"url\":\"http://127.0.0.1:{port}/hello\"}}"), None).unwrap();
+        let line = http
+            .request("test", "t", &format!("{{\"url\":\"http://127.0.0.1:{port}/hello\"}}"), None, &local())
+            .unwrap();
+        assert_eq!(line, format!("GET http://127.0.0.1:{port}/hello"));
         let st = wait(&http, "t");
         assert!(st.contains("\"ok\":true"), "state: {st}");
         assert!(st.contains("\"status\":200"), "state: {st}");
@@ -558,7 +700,14 @@ Connection: close
 
         let dir = std::env::temp_dir().join(format!("shrike-http-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        http.request("f", &format!("{{\"url\":\"http://127.0.0.1:{port}/song.mp3\",\"save\":\"song.mp3\"}}"), Some(&dir)).unwrap();
+        http.request(
+            "test",
+            "f",
+            &format!("{{\"url\":\"http://127.0.0.1:{port}/song.mp3\",\"save\":\"song.mp3\"}}"),
+            Some(&dir),
+            &local(),
+        )
+        .unwrap();
         let st = wait(&http, "f");
         assert!(st.contains("\"ok\":true"), "state: {st}");
         assert!(st.contains("song.mp3"), "state: {st}");
@@ -574,9 +723,11 @@ Connection: close
     fn a_live_request_returns_a_page() {
         let http = Http::default();
         http.request(
+            "test",
             "s",
             r#"{"url":"https://example.com/","headers":{"User-Agent":"Mozilla/5.0"}}"#,
             None,
+            &NetPolicy { allow: vec!["example.com".to_string()] },
         )
         .unwrap();
         let start = std::time::Instant::now();
@@ -642,9 +793,11 @@ Connection: close
         let _ = std::fs::remove_dir_all(&dir);
         let http = Http::default();
         http.request(
+            "test",
             "a",
             &format!("{{\"url\":\"http://127.0.0.1:{port}/tone.wav\",\"save\":\"tone.wav\"}}"),
             Some(&dir),
+            &local(),
         )
         .unwrap();
         let start = std::time::Instant::now();
@@ -671,7 +824,88 @@ Connection: close
     #[test]
     fn a_request_needs_a_url() {
         let http = Http::default();
-        assert!(http.request("x", "{}", None).is_err());
+        assert!(http.request("test", "x", "{}", None, &NetPolicy::default()).is_err());
         assert_eq!(http.state_json("x"), "");
+    }
+    #[test]
+    fn hosts_are_checked_against_the_allowlist() {
+        let allow = vec!["music.163.com".to_string(), "*.example.com".to_string()];
+        assert!(host_allowed("music.163.com", &allow));
+        assert!(host_allowed("MUSIC.163.com", &allow));
+        assert!(host_allowed("a.example.com", &allow));
+        assert!(host_allowed("a.b.example.com", &allow));
+        assert!(!host_allowed("example.com", &allow), "*. does not cover the apex");
+        assert!(!host_allowed("evilexample.com", &allow));
+        assert!(!host_allowed("music.163.com.evil.net", &allow));
+        assert!(!host_allowed("music.163.com", &[]), "no net block: no network");
+    }
+
+    #[test]
+    fn a_request_outside_the_allowlist_is_refused() {
+        let http = Http::default();
+        let url = r#"{"url":"https://music.163.com/api"}"#;
+        let err = http.request("ext", "1", url, None, &NetPolicy::default()).unwrap_err();
+        assert!(err.contains("network access is not allowed"), "{err}");
+        let only = NetPolicy { allow: vec!["example.com".to_string()] };
+        let err = http.request("ext", "1", url, None, &only).unwrap_err();
+        assert!(err.contains("not in the manifest's net.allow list"), "{err}");
+        assert!(http.request("ext", "1", r#"{"url":"ftp://example.com/x"}"#, None, &only).is_err());
+        let big = "x".repeat(HTTP_MAX_REQUEST + 1);
+        let err = http
+            .request("ext", "1", &format!(r#"{{"url":"https://example.com/","body":"{big}"}}"#), None, &only)
+            .unwrap_err();
+        assert!(err.contains("request body too large"), "{err}");
+    }
+
+    /// A server that accepts connections and never answers, so the requests
+    /// stay in flight.
+    #[cfg(windows)]
+    #[test]
+    fn in_flight_requests_are_capped_per_extension() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            drop(held);
+        });
+        let http = Http::default();
+        let opts = format!(r#"{{"url":"http://127.0.0.1:{port}/x"}}"#);
+        for i in 0..HTTP_MAX_IN_FLIGHT {
+            http.request("ext", &format!("r{i}"), &opts, None, &local()).unwrap();
+        }
+        let err = http.request("ext", "r9", &opts, None, &local()).unwrap_err();
+        assert!(err.contains("in flight"), "{err}");
+        // Another extension has its own budget.
+        http.request("other", "r0", &opts, None, &local()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn the_token_bucket_caps_the_rate_and_refills() {
+        let http = Http::default();
+        let t0 = Instant::now();
+        for _ in 0..HTTP_BURST as usize {
+            assert!(http.take_token("ext", t0));
+        }
+        assert!(!http.take_token("ext", t0), "the burst is spent");
+        // 200 ms later: HTTP_RATE_PER_S / 5 more tokens.
+        let later = t0 + std::time::Duration::from_millis(200);
+        let refill = (HTTP_RATE_PER_S * 0.2).floor() as usize;
+        for _ in 0..refill {
+            assert!(http.take_token("ext", later));
+        }
+        assert!(!http.take_token("ext", later));
+        // Another extension has its own bucket.
+        assert!(http.take_token("other", t0));
     }
 }

@@ -322,7 +322,8 @@ var shrike = (function () {
     http: {
       fetch: function (url, options) {
         var o = options || {};
-        var id = "fetch" + (++httpSeq);
+        // Unique across extensions (one JS context hosts all of them).
+        var id = (cur || "?") + ":fetch" + (++httpSeq);
         var body = (o.body === undefined || o.body === null) ? "" : String(o.body);
         var method = o.method ? String(o.method) : (body !== "" ? "POST" : "GET");
         var err = __shrike_http_request(id, JSON.stringify({
@@ -344,6 +345,123 @@ var shrike = (function () {
         });
       }
     },
+    // Animations: the native library of Core (`crates/shrike-core/src/anim.rs`,
+    // `__shrike_anim_*`). Curves, timing, delay / loop / alternate, keyed
+    // transitions, stagger and sequences all run there; this object only
+    // shapes the result and calls the JS callbacks. `ease` takes a curve name
+    // ("linear", "outCubic", "inOutSine", "outBack", ...).
+    anim: (function () {
+      var EASE_NAMES = "linear inQuad outQuad inOutQuad inCubic outCubic inOutCubic inQuart outQuart inOutQuart inQuint outQuint inOutQuint inSine outSine inOutSine inExpo outExpo inOutExpo inCirc outCirc inOutCirc inBack outBack inOutBack inElastic outElastic inOutElastic inBounce outBounce inOutBounce".split(" ");
+      function loopCount(loop) {
+        if (loop === true) return -1; // forever
+        if (loop === false || loop === undefined || loop === null) return 0;
+        return Math.max(0, Math.floor(Number(loop) || 0));
+      }
+      function optsJson(o) {
+        o = o || {};
+        return JSON.stringify({
+          from: Number(o.from) || 0,
+          each: o.each === undefined ? 60 : Number(o.each) || 0,
+          duration: Math.max(1, Number(o.duration) || 300),
+          delay: Math.max(0, Number(o.delay) || 0),
+          ease: typeof o.ease === "string" && o.ease ? o.ease : "outCubic",
+          loops: loopCount(o.loop),
+          alternate: !!o.alternate
+        });
+      }
+      function tween(id, opts) {
+        var o = opts || {};
+        var onUpdate = typeof o.onUpdate === "function" ? o.onUpdate : null;
+        var onComplete = typeof o.onComplete === "function" ? o.onComplete : null;
+        var prev = __shrike_anim_value(id);
+        var paused = false;
+        var tw = {
+          id: id,
+          tick: function (dtMs) {
+            if (__shrike_anim_done(id)) return __shrike_anim_value(id);
+            var v = __shrike_anim_tick(id, dtMs === undefined ? -1 : Math.max(0, dtMs));
+            var end = __shrike_anim_done(id);
+            if (v !== prev || end) {
+              prev = v;
+              if (onUpdate) onUpdate(v, __shrike_anim_t(id));
+            }
+            if (end && onComplete) {
+              var cb = onComplete;
+              onComplete = null;
+              cb();
+            }
+            return v;
+          },
+          seek: function (t) {
+            if (__shrike_anim_done(id)) return tw;
+            __shrike_anim_seek(id, Math.min(1, Math.max(0, t)));
+            prev = __shrike_anim_value(id);
+            if (onUpdate) onUpdate(prev, __shrike_anim_t(id));
+            return tw;
+          },
+          restart: function () {
+            __shrike_anim_restart(id);
+            prev = __shrike_anim_value(id);
+            return tw;
+          },
+          cancel: function () {
+            onComplete = null;
+            __shrike_anim_cancel(id);
+          }
+        };
+        Object.defineProperty(tw, "value", { get: function () { return __shrike_anim_value(id); } });
+        Object.defineProperty(tw, "t", { get: function () { return __shrike_anim_t(id); } });
+        Object.defineProperty(tw, "done", { get: function () { return __shrike_anim_done(id); } });
+        Object.defineProperty(tw, "paused", {
+          get: function () { return paused; },
+          set: function (p) { paused = !!p; __shrike_anim_pause(id, paused); }
+        });
+        return tw;
+      }
+      return {
+        animate: function (from, to, o) {
+          o = o || {};
+          var id = __shrike_anim_new(
+            Number(from) || 0, Number(to) || 0,
+            Math.max(1, o.duration === undefined ? 300 : Number(o.duration) || 0),
+            Math.max(0, Number(o.delay) || 0),
+            typeof o.ease === "string" && o.ease ? o.ease : "outCubic",
+            loopCount(o.loop), !!o.alternate);
+          return tween(id, o);
+        },
+        to: function (key, to, o) {
+          return tween(__shrike_anim_to(String(key), Number(to) || 0, optsJson(o)), o);
+        },
+        forget: function (key) {
+          __shrike_anim_forget(key === undefined || key === null ? "" : String(key));
+        },
+        stagger: function (from, to, count, o) {
+          var ids = __shrike_anim_stagger(Number(from) || 0, Number(to) || 0, Number(count) || 0, optsJson(o));
+          if (!ids) return [];
+          var parts = ids.split(",");
+          var out = [];
+          for (var i = 0; i < parts.length; i++) out.push(tween(Number(parts[i]), o));
+          return out;
+        },
+        sequence: function (tweens) {
+          var ids = [];
+          for (var i = 0; i < tweens.length; i++) ids.push(tweens[i].id);
+          var seq = __shrike_anim_seq_new(ids.join(","));
+          var tl = {
+            tick: function (dtMs) {
+              __shrike_anim_seq_tick(seq, dtMs === undefined ? -1 : Math.max(0, dtMs));
+            },
+            cancel: function () { __shrike_anim_seq_cancel(seq); }
+          };
+          Object.defineProperty(tl, "done", { get: function () { return __shrike_anim_seq_done(seq); } });
+          return tl;
+        },
+        ease: function (name, t) {
+          if (EASE_NAMES.indexOf(String(name)) < 0) throw new TypeError("unknown easing: " + name);
+          return __shrike_anim_ease(String(name), t);
+        }
+      };
+    })(),
     // The app bus: opt-in only. `publish(key, value)` keeps the latest value
     // for others to `get(key)`; `emit(key, value)` sends a one-shot event to
     // the extensions that `on(pattern, fn)` subscribed to. Only the keys the
@@ -394,6 +512,8 @@ var shrike = (function () {
         try {
           deliverBus();
           t.fn(dt);
+          // Promise continuations run while this extension is current.
+          __shrike_jobs();
         } catch (e) { __shrike_log("tick error: " + e); } finally { __shrike_ext_end(); cur = prev; }
       }
     },
@@ -421,6 +541,7 @@ var shrike = (function () {
         try {
           deliverBus();
           if (typeof a.draw === "function") a.draw(size[0], size[1], taps, opened);
+          __shrike_jobs();
         } catch (e) {
           __shrike_log("phone app " + a.id + " error: " + e);
         } finally { __shrike_ext_end(); cur = prev; }
@@ -432,7 +553,7 @@ var shrike = (function () {
     },
     _resumed: function () {
       for (var i = 0; i < resumes.length; i++) {
-        try { resumes[i](); } catch (e) { __shrike_log("onResume error: " + e); }
+        try { resumes[i](); __shrike_jobs(); } catch (e) { __shrike_log("onResume error: " + e); }
       }
     }
   };

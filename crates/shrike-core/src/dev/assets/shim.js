@@ -237,6 +237,236 @@
 				},
 			};
 		})(),
+		// Animations: the browser preview's own copy of the runtime's native
+		// `shrike.anim` (Core's anim.rs). Same API, plain JS here.
+		anim: (() => {
+			const curves = {
+				linear: (t) => t,
+				inQuad: (t) => t * t,
+				outQuad: (t) => 1 - (1 - t) * (1 - t),
+				inOutQuad: (t) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2),
+				inCubic: (t) => t ** 3,
+				outCubic: (t) => 1 - (1 - t) ** 3,
+				inOutCubic: (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2),
+				inQuart: (t) => t ** 4,
+				outQuart: (t) => 1 - (1 - t) ** 4,
+				inOutQuart: (t) => (t < 0.5 ? 8 * t ** 4 : 1 - (-2 * t + 2) ** 4 / 2),
+				inQuint: (t) => t ** 5,
+				outQuint: (t) => 1 - (1 - t) ** 5,
+				inOutQuint: (t) => (t < 0.5 ? 16 * t ** 5 : 1 - (-2 * t + 2) ** 5 / 2),
+				inSine: (t) => 1 - Math.cos((t * Math.PI) / 2),
+				outSine: (t) => Math.sin((t * Math.PI) / 2),
+				inOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
+				inExpo: (t) => (t === 0 ? 0 : 2 ** (10 * t - 10)),
+				outExpo: (t) => (t === 1 ? 1 : 1 - 2 ** (-10 * t)),
+				inOutExpo: (t) => (t === 0 ? 0 : t === 1 ? 1 : t < 0.5 ? 2 ** (20 * t - 10) / 2 : (2 - 2 ** (-20 * t + 10)) / 2),
+				inCirc: (t) => 1 - Math.sqrt(1 - t * t),
+				outCirc: (t) => Math.sqrt(1 - (t - 1) * (t - 1)),
+				inOutCirc: (t) => (t < 0.5 ? (1 - Math.sqrt(1 - (2 * t) ** 2)) / 2 : (Math.sqrt(1 - (-2 * t + 2) ** 2) + 1) / 2),
+				inBack: (t) => 2.70158 * t ** 3 - 1.70158 * t * t,
+				outBack: (t) => 1 + 2.70158 * (t - 1) ** 3 + 1.70158 * (t - 1) * (t - 1),
+				inOutBack: (t) => {
+					const c2 = 1.70158 * 1.525;
+					return t < 0.5 ? ((2 * t) ** 2 * ((c2 + 1) * 2 * t - c2)) / 2 : ((2 * t - 2) ** 2 * ((c2 + 1) * (t * 2 - 2) + c2) + 2) / 2;
+				},
+				inElastic: (t) => {
+					const c4 = (2 * Math.PI) / 3;
+					return t === 0 || t === 1 ? t : -(2 ** (10 * t - 10)) * Math.sin((t * 10 - 10.75) * c4);
+				},
+				outElastic: (t) => {
+					const c4 = (2 * Math.PI) / 3;
+					return t === 0 || t === 1 ? t : 2 ** (-10 * t) * Math.sin((t * 10 - 0.75) * c4) + 1;
+				},
+				inOutElastic: (t) => {
+					const c5 = (2 * Math.PI) / 4.5;
+					if (t === 0 || t === 1) return t;
+					return t < 0.5 ? -(2 ** (20 * t - 10) * Math.sin((20 * t - 11.125) * c5)) / 2 : (2 ** (-20 * t + 10) * Math.sin((20 * t - 11.125) * c5)) / 2 + 1;
+				},
+				outBounce: (t) => {
+					const n1 = 7.5625;
+					const d1 = 2.75;
+					if (t < 1 / d1) return n1 * t * t;
+					if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+					if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+					return n1 * (t -= 2.625 / d1) * t + 0.984375;
+				},
+				inBounce: (t) => 1 - curves.outBounce(1 - t),
+				inOutBounce: (t) => (t < 0.5 ? (1 - curves.outBounce(1 - 2 * t)) / 2 : (1 + curves.outBounce(2 * t - 1)) / 2),
+			};
+			let next = 1;
+			const transitions = new Map();
+			const clockMs = () => S.time * 1000;
+			class Tw {
+				constructor(from, to, o) {
+					this.id = 0;
+					this.from = from;
+					this.to = to;
+					this.duration = Math.max(1, o.duration ?? 300);
+					this.delay = Math.max(0, o.delay ?? 0);
+					this.ease = typeof o.ease === "function" ? o.ease : curves[o.ease] || curves.outCubic;
+					const loop = o.loop ?? false;
+					this.loops = loop === true ? Infinity : loop === false ? 0 : Math.max(0, Math.floor(loop));
+					this.alternate = !!o.alternate;
+					this.onUpdate = o.onUpdate;
+					this.onComplete = o.onComplete;
+					this.elapsed = 0;
+					this.pass = 0;
+					this.cancelled = false;
+					this.finished = false;
+					this.lastNow = 0;
+					this.cur = from;
+					this.curT = 0;
+					this.paused = false;
+				}
+				get value() {
+					return this.cur;
+				}
+				get t() {
+					return this.curT;
+				}
+				get done() {
+					return this.cancelled || this.finished;
+				}
+				at(pass, t) {
+					const reverse = this.alternate && pass % 2 === 1;
+					const eased = this.ease(t);
+					return this.from + (this.to - this.from) * (reverse ? 1 - eased : eased);
+				}
+				tick(dtMs) {
+					if (this.done) return this.cur;
+					let dt;
+					if (dtMs === undefined) {
+						const now = clockMs();
+						dt = this.lastNow === 0 ? 0 : Math.max(0, now - this.lastNow);
+						this.lastNow = now;
+					} else {
+						dt = Math.max(0, dtMs);
+					}
+					if (this.paused) return this.cur;
+					this.elapsed += dt;
+					if (this.elapsed <= this.delay) return this.cur;
+					const local = this.elapsed - this.delay;
+					const total = this.duration * (this.loops + 1);
+					const clamped = Math.min(local, total);
+					let pass = Math.floor(clamped / this.duration);
+					let within = clamped - pass * this.duration;
+					if (within === 0 && pass > 0) {
+						pass -= 1;
+						within = this.duration;
+					}
+					if (pass > this.loops) pass = this.loops;
+					const t = within / this.duration;
+					const before = this.cur;
+					this.pass = pass;
+					this.curT = t;
+					this.cur = this.at(pass, t);
+					const end = clamped >= total;
+					if (end) this.finished = true;
+					if (this.cur !== before || end) {
+						if (this.onUpdate) this.onUpdate(this.cur, this.curT);
+					}
+					if (end) {
+						const cb = this.onComplete;
+						this.onComplete = undefined;
+						if (cb) cb();
+					}
+					return this.cur;
+				}
+				seek(t) {
+					if (this.done) return this;
+					const clamped = Math.min(1, Math.max(0, t));
+					this.elapsed = this.delay + this.pass * this.duration + clamped * this.duration;
+					this.curT = clamped;
+					this.cur = this.at(this.pass, clamped);
+					if (this.onUpdate) this.onUpdate(this.cur, this.curT);
+					return this;
+				}
+				restart() {
+					if (this.cancelled) return this;
+					this.elapsed = 0;
+					this.pass = 0;
+					this.finished = false;
+					this.cur = this.from;
+					this.curT = 0;
+					this.lastNow = 0;
+					return this;
+				}
+				cancel() {
+					this.cancelled = true;
+					this.onComplete = undefined;
+				}
+			}
+			const make = (from, to, o) => {
+				const tw = new Tw(from, to, o || {});
+				tw.id = next++;
+				return tw;
+			};
+			return {
+				animate: (from, to, o) => make(from, to, o),
+				to(key, to, o) {
+					let e = transitions.get(key);
+					if (!e) {
+						e = { tw: make(o && o.from !== undefined ? o.from : 0, to, o), to };
+						transitions.set(key, e);
+						return e.tw;
+					}
+					if (e.to !== to) {
+						e.to = to;
+						e.tw = make(e.tw.value, to, o);
+					}
+					return e.tw;
+				},
+				forget(key) {
+					if (key === undefined || key === null || key === "") transitions.clear();
+					else transitions.delete(key);
+				},
+				stagger(from, to, count, o) {
+					const opts = o || {};
+					const each = opts.each !== undefined ? opts.each : 60;
+					const base = opts.delay || 0;
+					const out = [];
+					for (let i = 0; i < count; i++) out.push(make(from, to, { ...opts, delay: base + i * each }));
+					return out;
+				},
+				sequence(list) {
+					let index = 0;
+					let last = 0;
+					return {
+						get done() {
+							return index >= list.length;
+						},
+						tick(dtMs) {
+							let dt;
+							if (dtMs === undefined) {
+								const now = clockMs();
+								dt = last === 0 ? 0 : Math.max(0, now - last);
+								last = now;
+							} else {
+								dt = Math.max(0, dtMs);
+							}
+							while (index < list.length) {
+								const tw = list[index];
+								tw.tick(dt);
+								if (!tw.done) return;
+								index++;
+								dt = 0;
+								if (dt === 0) return;
+							}
+						},
+						cancel() {
+							for (const t of list) t.cancel();
+							index = list.length;
+						},
+					};
+				},
+				ease(name, t) {
+					const fn = curves[name];
+					if (!fn) throw new TypeError("unknown easing: " + name);
+					return fn(t);
+				},
+			};
+		})(),
+
 		now: () => S.time * 1000,
 		profile: (name, fn) =>
 			function (dt) {

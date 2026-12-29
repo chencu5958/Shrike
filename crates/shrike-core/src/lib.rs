@@ -3,6 +3,7 @@
 //! All game interaction goes through the [`Host`] trait (`api`); this crate has
 //! no loader-specific code.
 
+pub mod anim;
 pub mod api;
 pub mod apps;
 pub mod debug;

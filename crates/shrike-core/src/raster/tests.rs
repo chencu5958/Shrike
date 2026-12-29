@@ -223,4 +223,36 @@ fn an_outline_paints_all_four_sides() {
         assert!(lit(120, 20) && lit(120, 139), "t={t}: top/bottom sides");
         assert_eq!(px(&img, 240, 120, 80)[0], 0, "t={t}: inside stays empty");
     }
-}
+}
+
+#[test]
+fn a_circle_outline_is_round_on_every_side() {
+    // The dial button's ring: a circle outline must light its top and bottom
+    // arcs exactly like the left and right sides (no flat cut at the poles).
+    for t in [1.0f32, 2.0, 4.0] {
+        let cmds = vec![DrawCmd::RectOutline {
+            x: 20.0,
+            y: 20.0,
+            w: 160.0,
+            h: 160.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            rounding: 999.0,
+            thickness: t,
+        }];
+        let img = render(&cmds, &[], 200, 200);
+        let a = |x: u32, y: u32| px(&img, 200, x, y)[0] as u32;
+        let top = a(100, 20) + a(100, 21);
+        let bottom = a(100, 179) + a(100, 178);
+        let left = a(20, 100) + a(21, 100);
+        let right = a(179, 100) + a(178, 100);
+        assert!(
+            top > 120 && bottom > 120 && left > 120 && right > 120,
+            "t={t}: top={top} bottom={bottom} left={left} right={right}"
+        );
+        assert_eq!(top, left, "t={t}: the top pole is as solid as the left one");
+        assert_eq!(bottom, right, "t={t}: the bottom pole is as solid as the right one");
+        assert_eq!(a(100, 100), 0, "t={t}: the hole stays empty");
+        assert!(a(156, 156) > 120, "t={t}: the diagonal of the ring is drawn");
+    }
+}
+

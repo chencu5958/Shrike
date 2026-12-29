@@ -89,11 +89,27 @@ struct Shared {
     ext_dir: Option<std::path::PathBuf>,
     /// HTTP requests started by `shrike.http.fetch` (`net.rs`).
     http: std::sync::Arc<crate::net::Http>,
+    /// Host allowlists from the manifests' `"net"` blocks, by extension id.
+    /// An extension without an entry has no network access.
+    net: std::collections::HashMap<String, crate::net::NetPolicy>,
+    /// Phone app id -> the extension that registered it (`shrike.phone.app`).
+    app_ext: std::collections::HashMap<String, String>,
     /// Fingerprint of the file last decoded into each `shrike.ui.picture` id.
     pictures: std::collections::HashMap<String, PictureStamp>,
     /// The game's language as Core last read it from the host
     /// (`shrike.game.language()`).
     language: String,
+    /// When the runtime was created: the clock `shrike.now()` and the
+    /// animations read (microseconds since).
+    origin: Option<Instant>,
+    /// Tweens of `shrike.anim` (`__shrike_anim_*`).
+    anims: std::collections::HashMap<u32, crate::anim::Tween>,
+    next_anim: u32,
+    /// Keyed transitions of `shrike.anim.to`: key -> (tween id, target).
+    transitions: std::collections::HashMap<String, (u32, f64)>,
+    /// Timelines of `shrike.anim.sequence`.
+    sequences: std::collections::HashMap<u32, crate::anim::Sequence>,
+    next_seq: u32,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -117,6 +133,11 @@ fn drain(ctx: &rquickjs::Ctx<'_>, shared: &std::rc::Rc<std::cell::RefCell<Shared
 }
 
 impl Shared {
+    /// Microseconds since the runtime was created (the clock of `shrike.now()`).
+    fn clock_us(&self) -> u64 {
+        self.origin.map(|o| o.elapsed().as_micros() as u64).unwrap_or(0)
+    }
+
     /// Microseconds since the current entry into JS started.
     fn now_us(&self) -> u64 {
         self.started
@@ -191,6 +212,7 @@ impl ExtRuntime {
         let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
         let shared = Rc::new(RefCell::new(Shared {
             language: language.tag.clone(),
+            origin: Some(Instant::now()),
             ..Shared::default()
         }));
         {
@@ -393,6 +415,23 @@ impl ExtRuntime {
 
     /// Remember the package's `extensions/` folder so extensions can open
     /// `assets/` files (`shrike.phone.video`).
+    /// The hosts extension `id` may talk to (`"net": { "allow": [...] }` in
+    /// its manifest); replaces any earlier policy.
+    pub fn set_net_policy(&self, id: &str, allow: Vec<String>) {
+        self.shared
+            .borrow_mut()
+            .net
+            .insert(id.to_string(), crate::net::NetPolicy { allow });
+    }
+
+    /// Forget every extension's network policy (called when the extensions
+    /// are reloaded, before the manifests are parsed again).
+    pub fn clear_net_policies(&self) {
+        let mut s = self.shared.borrow_mut();
+        s.net.clear();
+        s.app_ext.clear();
+    }
+
     pub fn set_extensions_dir(&self, dir: &std::path::Path) {
         self.shared.borrow_mut().ext_dir = Some(dir.to_path_buf());
     }

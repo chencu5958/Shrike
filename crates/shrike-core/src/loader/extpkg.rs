@@ -47,6 +47,9 @@ pub struct ExtensionManifest {
     pub bus_subscribe: Vec<String>,
     /// `bus.expose`: extra patterns the outside world (the host side) may read.
     pub bus_expose: Vec<String>,
+    /// `"net": { "allow": ["host", "*.suffix"] }`: the hosts the extension may
+    /// reach with `shrike.http.fetch`. Empty: no network at all.
+    pub net_allow: Vec<String>,
 }
 
 /// Parse and validate a manifest. `folder` is the extension folder name, which
@@ -101,6 +104,7 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
 
     let background = optional_str_list(&root, "background", &["audio", "video", "tick", "net"])?;
     let (bus_publish, bus_subscribe, bus_expose) = parse_bus(&id, root.get("bus"))?;
+    let net_allow = parse_net(root.get("net"))?;
 
     Ok(ExtensionManifest {
         id,
@@ -114,7 +118,35 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
         bus_publish,
         bus_subscribe,
         bus_expose: bus_expose,
+        net_allow,
     })
+}
+
+/// `"net"`: the hosts the extension may reach (`"allow": ["music.163.com",
+/// "*.example.com"]`). Host names only: no scheme, port, path or space; a
+/// wildcard is only a leading `*.`.
+fn parse_net(net: Option<&Json>) -> Result<Vec<String>, String> {
+    let Some(net) = net else {
+        return Ok(Vec::new());
+    };
+    if !matches!(net, Json::Object(_)) {
+        return Err("\"net\" must be an object like {\"allow\": [\"host\"]}".to_string());
+    }
+    let allow = optional_str_list(net, "allow", &[])?;
+    for host in &allow {
+        let bad = host.contains('/')
+            || host.contains(':')
+            || host.contains(' ')
+            || host.contains('@')
+            || (host.contains('*') && !host.starts_with("*."))
+            || host.trim_start_matches("*.").is_empty();
+        if bad {
+            return Err(format!(
+                "\"net.allow\" entry \"{host}\" must be a host name (\"example.com\" or \"*.example.com\")"
+            ));
+        }
+    }
+    Ok(allow)
 }
 
 /// `"bus"`: the keys the extension may publish and subscribe to. Every

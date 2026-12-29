@@ -78,14 +78,64 @@ fn http_fetch_rejects_a_bad_url() {
     for _ in 0..400 {
         ext.tick(0.01);
         logs = ext.take_logs();
-        if !logs.is_empty() {
+        if logs.iter().any(|l| l.starts_with("rejected:")) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(logs.len(), 1, "{logs:?}");
-    assert!(logs[0].starts_with("rejected: unsupported url"), "{logs:?}");
-    assert!(logs[0].ends_with("(status 0)"), "{logs:?}");
+    // The refused request is in the audit log, the rejection in the script.
+    assert!(logs[0].starts_with("ext h http: refused:"), "{logs:?}");
+    let msg = logs.iter().find(|l| l.starts_with("rejected:")).expect("a rejection");
+    assert!(msg.starts_with("rejected: unsupported url"), "{logs:?}");
+    assert!(msg.ends_with("(status 0)"), "{logs:?}");
+}
+
+#[test]
+fn http_needs_a_host_allowlist_in_the_manifest() {
+    let ext = new_test_runtime();
+    ext.load(
+        "h",
+        r#"
+        shrike.http.fetch("https://music.163.com/api/search").then(
+          function () { shrike.log("resolved"); },
+          function (e) { shrike.log("rejected: " + e.message); }
+        );
+        "#,
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..100 {
+        ext.tick(0.01);
+        logs = ext.take_logs();
+        if logs.iter().any(|l| l.starts_with("rejected:")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        logs[0].starts_with("ext h http: refused: network access is not allowed"),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("rejected: network access is not allowed")),
+        "{logs:?}"
+    );
+    // With the host allowed the request starts (it cannot reach the internet
+    // from a unit test, so it fails on the network, not on the policy).
+    ext.set_net_policy("h2", vec!["*.163.com".to_string()]);
+    ext.load(
+        "h2",
+        r#"
+        shrike.http.fetch("https://music.163.com/api/search").then(
+          function () { shrike.log("resolved"); },
+          function (e) { shrike.log("rejected: " + e.message); }
+        );
+        "#,
+    )
+    .unwrap();
+    let logs = ext.take_logs();
+    assert!(logs[0].starts_with("ext h2 http: GET https://music.163.com/api/search"), "{logs:?}");
+    assert!(!logs[0].contains("refused"), "{logs:?}");
 }
 
 #[test]
@@ -94,18 +144,33 @@ fn http_fetch_resolves_with_the_response_on_a_later_tick() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = s.read(&mut buf);
-        let body = "{\"ok\":true}";
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = s.write_all(head.as_bytes());
-        let _ = s.write_all(body.as_bytes());
+        listener.set_nonblocking(true).ok();
+        let start = std::time::Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let body = "{\"ok\":true}";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                    break;
+                }
+                Err(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
     });
     let ext = new_test_runtime();
+    // `"net": { "allow": ["127.0.0.1"] }` in the manifest.
+    ext.set_net_policy("h", vec!["127.0.0.1".to_string()]);
     ext.load(
         "h",
         &format!(
@@ -121,14 +186,19 @@ fn http_fetch_resolves_with_the_response_on_a_later_tick() {
     let mut logs = Vec::new();
     for _ in 0..400 {
         ext.tick(0.01);
-        logs = ext.take_logs();
-        if !logs.is_empty() {
+        logs.extend(ext.take_logs());
+        if logs.iter().any(|l| l.starts_with("got ") || l.starts_with("failed")) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     server.join().unwrap();
-    assert_eq!(logs, vec!["got true 200 true application/json".to_string()]);
+    assert!(
+        logs.iter().any(|l| l.starts_with(&format!("ext h http: GET http://127.0.0.1:{port}/x"))),
+        "audit line: {logs:?}"
+    );
+    let got = logs.iter().find(|l| l.starts_with("got ") || l.starts_with("failed"));
+    assert_eq!(got.map(String::as_str), Some("got true 200 true application/json"));
 }
 
 #[test]
@@ -236,4 +306,95 @@ fn resolves_big_media_from_the_packages_textures_dir() {
     assert_eq!(resolve_asset(&shared, "small.txt"), Some(own.join("small.txt")));
     assert_eq!(resolve_asset(&shared, "nope.bin"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn animations_are_evaluated_in_core() {
+    let ext = new_test_runtime();
+    ext.load(
+        "anim",
+        r#"
+        var tw = __shrike_anim_new(0, 100, 100, 0, "linear", 0, false);
+        shrike.log("v1 " + __shrike_anim_tick(tw, 50));
+        shrike.log("v2 " + __shrike_anim_tick(tw, 50) + " done " + __shrike_anim_done(tw));
+        var e = __shrike_anim_new(0, 1, 100, 0, "outCubic", 0, false);
+        shrike.log("e " + __shrike_anim_tick(e, 50));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(ext.take_logs(), vec!["v1 50", "v2 100 done true", "e 0.875"]);
+}
+
+#[test]
+fn a_promise_job_is_attributed_to_its_own_extension() {
+    // A continuation queued by extension "a" runs while "a" is current, even
+    // though "b" runs after it in the same tick: its HTTP request must be
+    // logged under "a", not under whoever ran last.
+    let ext = new_test_runtime();
+    ext.load(
+        "a",
+        r#"
+        shrike.onTick(function () {
+          Promise.resolve().then(function () {
+            __shrike_http_request("j1", '{"url":"ftp://example.com/x"}');
+          });
+        });
+        "#,
+    )
+    .unwrap();
+    ext.load("b", r#"shrike.onTick(function () { shrike.log("b tick"); });"#).unwrap();
+    ext.tick(0.016);
+    let logs = ext.take_logs();
+    assert!(
+        logs.iter().any(|l| l.starts_with("ext a http: refused")),
+        "{logs:?}"
+    );
+    assert!(!logs.iter().any(|l| l.starts_with("ext b http:")), "{logs:?}");
+}
+
+#[test]
+fn shrike_anim_is_the_native_animation_api() {
+    let ext = new_test_runtime();
+    ext.load(
+        "animapi",
+        r#"
+        var t = shrike.anim.animate(0, 100, { duration: 100, ease: "linear" });
+        shrike.log("a1 " + t.tick(50));
+        shrike.log("a2 " + t.tick(50) + " done " + t.done);
+        var g = shrike.anim.to("row", 1, { from: 0, duration: 100, ease: "linear" });
+        g.tick(50);
+        shrike.log("to " + g.value);
+        var h = shrike.anim.to("row", 0, { duration: 100, ease: "linear" });
+        h.tick(50);
+        shrike.log("back " + h.value);
+        var list = shrike.anim.stagger(0, 1, 3, { duration: 100, ease: "linear", each: 40, delay: 10 });
+        for (var i = 0; i < list.length; i++) list[i].tick(50);
+        shrike.log("stagger " + list[0].value + " " + list[1].value + " " + list[2].value);
+        var a = shrike.anim.animate(0, 1, { duration: 100, ease: "linear" });
+        var b = shrike.anim.animate(0, 1, { duration: 100, ease: "linear" });
+        var seq = shrike.anim.sequence([a, b]);
+        seq.tick(100);
+        shrike.log("seq1 " + a.done + " " + b.value);
+        seq.tick(100);
+        shrike.log("seq2 " + b.done + " " + seq.done);
+        shrike.log("ease " + shrike.anim.ease("outCubic", 0.5));
+        shrike.anim.forget("row");
+        shrike.log("forgotten " + shrike.anim.to("row", 1, { from: 0, duration: 100, ease: "linear" }).value);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        ext.take_logs(),
+        vec![
+            "a1 50",
+            "a2 100 done true",
+            "to 0.5",
+            "back 0.25",
+            "stagger 0.4 0 0",
+            "seq1 true 0",
+            "seq2 true true",
+            "ease 0.875",
+            "forgotten 0",
+        ]
+    );
 }

@@ -118,6 +118,9 @@ impl<H: Host> Engine<H> {
         self.ext_failures = 0;
         self.telemetry.clear_extensions();
         self.apps.clear_caps();
+        if let Some(ext) = &self.ext {
+            ext.clear_net_policies();
+        }
         let deny = read_cap_denies(dir.parent().map(|p| p.join("shrike.ini")).as_deref());
         match ext::ExtRuntime::new(
             self.ui.clone(),
@@ -207,6 +210,9 @@ impl<H: Host> Engine<H> {
                         caps.bg_net = false;
                     }
                     self.apps.set_caps(&manifest.id, caps);
+                    if let Some(ext) = &self.ext {
+                        ext.set_net_policy(&manifest.id, manifest.net_allow.clone());
+                    }
                     let entry = folder.join(&manifest.entry);
                     pkg.path = std::path::absolute(&entry).unwrap_or(entry.clone());
                     match std::fs::read_to_string(&entry) {
