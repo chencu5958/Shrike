@@ -1,136 +1,20 @@
-//! Software rasterizer: draws a Core draw list ([`DrawCmd`]) into an RGBA8
-//! image on the CPU.
-//!
-//! The phone display path needs one image per frame, not one sprite per glyph:
-//! the game allows 400 script sprites a frame across every script. The host
-//! adapter rasterizes the phone display's frame with this and uploads the
-//! pixels as a single game picture (`picture_rgba`), then draws that picture
-//! as one sprite - the sprite budget no longer depends on how much UI there is.
-//!
-//! The image is opaque black before the first command (the phone glass shows
-//! black, not the game's home screen, under a transparent UI).
-//!
-//! Coverage is analytic (signed distance for rectangles, circles, outlines and
-//! lines; bilinear sampling for scaled glyphs and images), source-over blending
-//! in sRGB space, straight alpha out.
+//! The pixel pusher behind [`render_into`](super::render_into): one
+//! `Raster` pass over the draw list (rects, rounded corners, gradients,
+//! lines, clipped glyphs and images, source-over blending).
 
-use crate::ui::{ALIGN_CENTER, ALIGN_RIGHT, Color, DrawCmd, ImageUpload};
-use super::font;
+use super::*;
 
-/// Rasterize `cmds` into a `w` x `h` RGBA8 image (row-major, straight alpha).
-pub fn render(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    render_into(cmds, images, w, h, &mut out);
-    out
-}
-
-/// Like [`render`], but reuses `out` (the caller's buffer) - one less 3 MB
-/// allocation per frame.
-pub fn render_into(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32, out: &mut Vec<u8>) {
-    out.clear();
-    out.resize((w as usize) * (h as usize) * 4, 0);
-    // Opaque black before the first command, in one pass.
-    for p in out.chunks_exact_mut(4) {
-        p[3] = 255;
-    }
-    let mut r = Raster {
-        w: w as i32,
-        h: h as i32,
-        px: std::mem::take(out),
-        cmds,
-        images,
-        clip: Vec::new(),
-    };
-    r.run();
-    *out = r.px;
-}
-
-/// Cheap content hash of a draw list: an unchanged frame is not rasterized
-/// again (a static screen costs nothing per frame).
-fn hash_color(h: &mut std::collections::hash_map::DefaultHasher, c: Color) {
-    use std::hash::Hasher;
-    for v in [c.r, c.g, c.b, c.a] {
-        h.write_u32(v.to_bits());
-    }
-}
-
-pub fn frame_hash(cmds: &[DrawCmd]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    cmds.len().hash(&mut h);
-    for cmd in cmds {
-        match cmd {
-            DrawCmd::Rect { x, y, w, h: hh, color, rounding } => {
-                1u8.hash(&mut h);
-                for v in [x, y, w, hh, rounding] {
-                    v.to_bits().hash(&mut h);
-                }
-                hash_color(&mut h, *color);
-            }
-            DrawCmd::RectOutline { x, y, w, h: hh, color, rounding, thickness } => {
-                2u8.hash(&mut h);
-                for v in [x, y, w, hh, rounding, thickness] {
-                    v.to_bits().hash(&mut h);
-                }
-                hash_color(&mut h, *color);
-            }
-            DrawCmd::Line { x1, y1, x2, y2, color, thickness } => {
-                3u8.hash(&mut h);
-                for v in [x1, y1, x2, y2, thickness] {
-                    v.to_bits().hash(&mut h);
-                }
-                hash_color(&mut h, *color);
-            }
-            DrawCmd::GradientRect { x, y, w, h: hh, from, to, direction } => {
-                4u8.hash(&mut h);
-                for v in [x, y, w, hh] {
-                    v.to_bits().hash(&mut h);
-                }
-                hash_color(&mut h, *from);
-                hash_color(&mut h, *to);
-                direction.hash(&mut h);
-            }
-            DrawCmd::Text { x, y, text, size_px, color, align, weight, max_width } => {
-                5u8.hash(&mut h);
-                for v in [x, y, size_px, max_width] {
-                    v.to_bits().hash(&mut h);
-                }
-                text.hash(&mut h);
-                hash_color(&mut h, *color);
-                align.hash(&mut h);
-                weight.hash(&mut h);
-            }
-            DrawCmd::PushClip { x, y, w, h: hh } => {
-                6u8.hash(&mut h);
-                for v in [x, y, w, hh] {
-                    v.to_bits().hash(&mut h);
-                }
-            }
-            DrawCmd::PopClip => 7u8.hash(&mut h),
-            DrawCmd::Image { id, x, y, w, h: hh, color } => {
-                8u8.hash(&mut h);
-                id.hash(&mut h);
-                for v in [x, y, w, hh] {
-                    v.to_bits().hash(&mut h);
-                }
-                hash_color(&mut h, *color);
-            }
-        }
-    }
-    h.finish()
-}
-
-struct Raster<'a> {
-    w: i32,
-    h: i32,
-    px: Vec<u8>,
-    cmds: &'a [DrawCmd],
-    images: &'a [ImageUpload],
-    clip: Vec<[f32; 4]>,
+pub(super) struct Raster<'a> {
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) px: Vec<u8>,
+    pub(super) cmds: &'a [DrawCmd],
+    pub(super) images: &'a [ImageUpload],
+    pub(super) clip: Vec<[f32; 4]>,
 }
 
 impl<'a> Raster<'a> {
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         for cmd in self.cmds {
             match cmd {
                 DrawCmd::Rect {
@@ -166,7 +50,8 @@ impl<'a> Raster<'a> {
                     from,
                     to,
                     direction,
-                } => self.gradient(*x, *y, *w, *h, *from, *to, *direction),
+                    rounding,
+                } => self.gradient(*x, *y, *w, *h, *from, *to, *direction, *rounding),
                 DrawCmd::Text {
                     x,
                     y,
@@ -433,7 +318,7 @@ impl<'a> Raster<'a> {
         }
     }
 
-    fn gradient(&mut self, x: f32, y: f32, w: f32, h: f32, from: Color, to: Color, dir: i32) {
+    fn gradient(&mut self, x: f32, y: f32, w: f32, h: f32, from: Color, to: Color, dir: i32, rounding: f32) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -445,6 +330,22 @@ impl<'a> Raster<'a> {
                 from.a + (to.a - from.a) * t,
             )
         };
+        let r = rounding.min(w * 0.5).min(h * 0.5).max(0.0);
+        if r >= 0.5 {
+            // Rounded corners: signed-distance coverage, the colour follows the
+            // gradient at the pixel centre.
+            let vertical = dir == crate::ui::GRADIENT_VERTICAL;
+            self.pixels(x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0, |px, py| {
+                let d = sdf_round_rect(px, py, x, y, w, h, r);
+                let t = if vertical {
+                    ((py - y) / h).clamp(0.0, 1.0)
+                } else {
+                    ((px - x) / w).clamp(0.0, 1.0)
+                };
+                (lerp(t), (0.5 - d).clamp(0.0, 1.0))
+            });
+            return;
+        }
         // Axis-aligned rectangle: one colour per row (vertical) or per column
         // (horizontal) inside, exact area coverage on the border pixels only.
         let c = self.clip_box();
@@ -651,183 +552,4 @@ fn sdf_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::{GRADIENT_HORIZONTAL, GRADIENT_VERTICAL};
-
-    fn px(img: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * w + x) * 4) as usize;
-        [img[i], img[i + 1], img[i + 2], img[i + 3]]
-    }
-
-    #[test]
-    fn fills_rectangles_rounding_and_gradients() {
-        let cmds = vec![
-            DrawCmd::Rect {
-                x: 2.0,
-                y: 2.0,
-                w: 10.0,
-                h: 10.0,
-                color: Color::rgba(1.0, 0.0, 0.0, 1.0),
-                rounding: 0.0,
-            },
-            DrawCmd::Rect {
-                x: 20.0,
-                y: 0.0,
-                w: 20.0,
-                h: 20.0,
-                color: Color::rgba(0.0, 1.0, 0.0, 1.0),
-                rounding: 10.0,
-            },
-            DrawCmd::GradientRect {
-                x: 0.0,
-                y: 30.0,
-                w: 20.0,
-                h: 10.0,
-                from: Color::rgba(0.0, 0.0, 0.0, 1.0),
-                to: Color::rgba(1.0, 1.0, 1.0, 1.0),
-                direction: GRADIENT_HORIZONTAL,
-            },
-            DrawCmd::GradientRect {
-                x: 30.0,
-                y: 30.0,
-                w: 10.0,
-                h: 20.0,
-                from: Color::rgba(0.0, 0.0, 1.0, 1.0),
-                to: Color::rgba(1.0, 1.0, 0.0, 1.0),
-                direction: GRADIENT_VERTICAL,
-            },
-        ];
-        let img = render(&cmds, &[], 64, 64);
-        // Opaque black before the first command.
-        assert_eq!(px(&img, 64, 60, 60), [0, 0, 0, 255]);
-        // Plain rectangle, interior and outside.
-        assert_eq!(px(&img, 64, 6, 6), [255, 0, 0, 255]);
-        assert_eq!(px(&img, 64, 1, 6), [0, 0, 0, 255]);
-        // The rounded square: centre filled, corner empty, edge anti-aliased.
-        assert_eq!(px(&img, 64, 30, 10), [0, 255, 0, 255]);
-        assert_eq!(px(&img, 64, 20, 0), [0, 0, 0, 255]);
-        // Horizontal gradient: black at the left, white at the right.
-        assert!(px(&img, 64, 0, 35)[0] <= 8);
-        assert!(px(&img, 64, 10, 35)[0] > 110 && px(&img, 64, 10, 35)[0] < 145);
-        assert!(px(&img, 64, 19, 35)[0] >= 247);
-        // Vertical gradient: blue at the top, yellow at the bottom.
-        let top = px(&img, 64, 35, 30);
-        assert!(top[2] >= 247 && top[0] <= 8 && top[1] <= 8, "{top:?}");
-        let bottom = px(&img, 64, 35, 49);
-        assert!(bottom[0] >= 247 && bottom[1] >= 247 && bottom[2] <= 8, "{bottom:?}");
-    }
-
-    #[test]
-    fn clips_to_the_clip_rectangle() {
-        let cmds = vec![
-            DrawCmd::PushClip { x: 4.0, y: 4.0, w: 8.0, h: 8.0 },
-            DrawCmd::Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 20.0,
-                h: 20.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-                rounding: 0.0,
-            },
-            DrawCmd::PopClip,
-            DrawCmd::Rect {
-                x: 30.0,
-                y: 0.0,
-                w: 5.0,
-                h: 5.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-                rounding: 0.0,
-            },
-        ];
-        let img = render(&cmds, &[], 40, 20);
-        assert_eq!(px(&img, 40, 6, 6), [255, 255, 255, 255]);
-        assert_eq!(px(&img, 40, 2, 6), [0, 0, 0, 255]);
-        assert_eq!(px(&img, 40, 15, 6), [0, 0, 0, 255]);
-        assert_eq!(px(&img, 40, 32, 2), [255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn text_is_drawn_with_the_baked_font_at_the_pen_position() {
-        let cmds = vec![
-            DrawCmd::Text {
-                x: 2.0,
-                y: 2.0,
-                text: "II".into(),
-                size_px: 30.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-                align: 0,
-                weight: 0,
-                max_width: 0.0,
-            },
-            DrawCmd::Text {
-                x: 60.0,
-                y: 2.0,
-                text: "II".into(),
-                size_px: 30.0,
-                color: Color::rgba(1.0, 0.0, 0.0, 1.0),
-                align: ALIGN_CENTER,
-                weight: 0,
-                max_width: 0.0,
-            },
-        ];
-        let img = render(&cmds, &[], 120, 48);
-        // Ink somewhere in the left text, none to its left or right of the
-        // centred copy's centre.
-        let lit = |x0: u32, x1: u32| (x0..x1).any(|x| (0..40).any(|y| px(&img, 120, x, y)[0] > 0));
-        assert!(lit(0, 40), "the left text drew something");
-        assert!(lit(40, 80), "the centred text drew something");
-        assert!(!lit(80, 120), "nothing past the centred text");
-        // The second copy is red: only red channel lit there.
-        let red = (40..80).any(|x| (0..40).any(|y| {
-            let p = px(&img, 120, x, y);
-            p[0] > 0 && p[1] == 0 && p[2] == 0
-        }));
-        assert!(red);
-    }
-
-    #[test]
-    fn images_are_tinted_and_clipped() {
-        let images = vec![ImageUpload {
-            id: 7,
-            width: 2,
-            height: 1,
-            rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
-        }];
-        let cmds = vec![
-            DrawCmd::Image {
-                id: 7,
-                x: 0.0,
-                y: 0.0,
-                w: 20.0,
-                h: 10.0,
-                color: Color::rgba(1.0, 0.5, 0.0, 1.0),
-            },
-            DrawCmd::Image {
-                id: 7,
-                x: 30.0,
-                y: 0.0,
-                w: 10.0,
-                h: 10.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-            },
-            DrawCmd::Image {
-                id: 99,
-                x: 42.0,
-                y: 0.0,
-                w: 8.0,
-                h: 10.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-            },
-        ];
-        let img = render(&cmds, &images, 50, 12);
-        assert_eq!(px(&img, 50, 3, 5), [255, 128, 0, 255], "white texel, orange tint");
-        assert_eq!(px(&img, 50, 15, 5), [0, 0, 0, 255], "blue texel times a zero blue tint");
-        assert_eq!(px(&img, 50, 33, 5), [255, 255, 255, 255]);
-        assert_eq!(px(&img, 50, 38, 5), [0, 0, 255, 255]);
-        assert_eq!(px(&img, 50, 46, 5), [0, 0, 0, 255], "unknown image id draws nothing");
-    }
 }

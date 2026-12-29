@@ -1,0 +1,405 @@
+//! QuickJS extension runtime: the Extend layer described in DESIGN §5.1.
+//!
+//! Extensions are JavaScript (TypeScript compiled to a bundle) running in an
+//! embedded QuickJS context. They can only observe Core through the `shrike`
+//! global - they never see an entity handle or call a native directly:
+//!
+//! ```js
+//! shrike.log("hello from QuickJS");
+//! shrike.emit("shrike.hello", { text: "Hello World" });
+//! shrike.onTick(function (dt) { ... });
+//! shrike.command({ kind: "stand_down" });
+//! shrike.ui.rect(x, y, w, h, r, g, b, a, rounding);
+//! shrike.ui.text(x, y, "Hello", 20, r, g, b, a, 0, 1);
+//! shrike.ui.viewport();     // [w, h]
+//! shrike.phone.open();      // Core: the phone tile was tapped (app screen)
+//! shrike.phone.isOpen();    // host: the game phone is open
+//! shrike.phone.screenPixels(); // [x, y, w, h] of the phone screen in overlay px
+//! shrike.toast("saved");    // bottom-right toast ("info" | "success" | "warning" | "error")
+//! shrike.now();             // microseconds since the runtime started
+//! shrike.profile("work", fn)();  // timed span in the DebugUI flame view
+//! shrike.debug.metric("phone", "frames", 12, "f");  // DebugUI Custom page
+//! shrike.ui.rectOutline / line / gradient / clip / unclip / textMax  // drawing primitives
+//! ```
+//!
+//! Every entry into JS (load, tick) runs under a wall-clock budget: a runaway
+//! extension is interrupted and logged instead of freezing the game tick.
+
+use crate::debug::{Metric, Note, Span};
+use crate::phone::PhoneShared;
+use crate::ui::{Color, SharedUi};
+use rquickjs::{Context, Function, Runtime, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+mod assets;
+mod bindings;
+#[cfg(test)]
+mod tests;
+
+/// The shim: the JavaScript `shrike` object the extensions see. It calls the
+/// `__shrike_*` globals installed in [`bindings`].
+const SHIM: &str = include_str!("shim.js");
+
+
+/// Wall-clock budget for one entry into JS (load or tick).
+pub const BUDGET_MS: u64 = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtError {
+    Engine(String),
+    Load { name: String, message: String },
+}
+
+impl std::fmt::Display for ExtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Engine(msg) => write!(f, "extension engine error: {msg}"),
+            Self::Load { name, message } => write!(f, "extension '{name}' failed to load: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ExtError {}
+
+#[derive(Default)]
+struct Shared {
+    logs: Vec<String>,
+    emitted: Vec<(String, String)>,
+    commands: Vec<String>,
+    /// `shrike.toast(text, kind)` calls waiting for Core's tick.
+    toasts: Vec<(String, String)>,
+    /// `shrike.debug.metric` / `shrike.debug.note` calls of the current tick.
+    metrics: Vec<Metric>,
+    notes: Vec<Note>,
+    deadline: Option<Instant>,
+    interrupted: bool,
+    /// When the current entry into JS (load or tick) started.
+    started: Option<Instant>,
+    /// Open `profile` / `spanBegin` / extension ticks, with their start in
+    /// microseconds since `started`.
+    span_stack: Vec<(String, u64)>,
+    /// Spans completed during the current tick.
+    spans: Vec<Span>,
+    /// The extension whose code is running (its bundle id; `phone:<app>`
+    /// while a phone app draws).
+    cur_ext: String,
+    /// The package's `extensions/` folder, for resolving `assets/` files.
+    ext_dir: Option<std::path::PathBuf>,
+    /// HTTP requests started with `shrike.http.request` (`net.rs`).
+    http: std::sync::Arc<crate::net::Http>,
+    /// Fingerprint of the file last decoded into each `shrike.ui.picture` id.
+    pictures: std::collections::HashMap<String, PictureStamp>,
+}
+
+/// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
+#[derive(Clone, PartialEq)]
+struct PictureStamp {
+    path: String,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+
+/// Run the microtasks a call queued (Vue schedules its re-render as a promise
+/// job). Errors are logged instead of breaking the tick.
+fn drain(ctx: &rquickjs::Ctx<'_>, shared: &std::rc::Rc<std::cell::RefCell<Shared>>) {
+    if let Err(e) = ctx.drain_jobs() {
+        shared
+            .borrow_mut()
+            .logs
+            .push(format!("extension job error: {e}"));
+    }
+}
+
+impl Shared {
+    /// Microseconds since the current entry into JS started.
+    fn now_us(&self) -> u64 {
+        self.started
+            .map(|t| t.elapsed().as_micros() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Open a timed span (a `profile` wrapper, `spanBegin` or an extension tick).
+    fn span_begin(&mut self, name: String) {
+        let start = self.now_us();
+        self.span_stack.push((name, start));
+    }
+
+    /// Close the innermost span and record it; its depth is the number of
+    /// spans still open around it.
+    fn span_end(&mut self) {
+        let end = self.now_us();
+        if let Some((name, start)) = self.span_stack.pop() {
+            let depth = self.span_stack.len() as u8;
+            self.spans.push(Span {
+                name,
+                start_us: start.min(u32::MAX as u64) as u32,
+                dur_us: end.saturating_sub(start).min(u32::MAX as u64) as u32,
+                depth,
+            });
+        }
+    }
+}
+
+/// What one [`ExtRuntime::tick`] produced for the telemetry.
+pub struct TickOutcome {
+    /// Spans of the tick, sorted by `(depth, start_us)`: the `ext:<name>` tick
+    /// spans first, then any `profile` spans nested inside them.
+    pub spans: Vec<Span>,
+    /// True when the tick hit the wall-clock budget and was interrupted.
+    pub interrupted: bool,
+}
+
+
+/// Quote a string as a JavaScript string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A QuickJS runtime holding all loaded extensions.
+pub struct ExtRuntime {
+    _rt: Runtime,
+    ctx: Context,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl ExtRuntime {
+    pub fn new(
+        ui: SharedUi,
+        phone: Arc<PhoneShared>,
+        apps: Arc<crate::apps::Apps>,
+    ) -> Result<Self, ExtError> {
+        let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        {
+            let s = shared.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                let mut s = s.borrow_mut();
+                let over = s.deadline.map(|d| Instant::now() > d).unwrap_or(false);
+                if over {
+                    s.interrupted = true;
+                }
+                over
+            })));
+        }
+        let ctx = Context::full(&rt).map_err(|e| ExtError::Engine(e.to_string()))?;
+        let install = ctx.with(|ctx| bindings::install(&ctx, &shared, &ui, &phone, &apps));
+        install.map_err(|e| ExtError::Engine(e.to_string()))?;
+
+        let _ = &apps;
+        Ok(Self {
+            _rt: rt,
+            ctx,
+            shared,
+        })
+    }
+
+    fn begin(&self) {
+        let mut s = self.shared.borrow_mut();
+        s.interrupted = false;
+        let now = Instant::now();
+        s.deadline = Some(now + Duration::from_millis(BUDGET_MS));
+        s.started = Some(now);
+        s.span_stack.clear();
+        s.spans.clear();
+    }
+
+    fn end(&self) {
+        let mut s = self.shared.borrow_mut();
+        s.deadline = None;
+        s.started = None;
+    }
+
+    /// Evaluate an extension bundle. Errors are returned, not thrown.
+    pub fn load(&self, name: &str, source: &str) -> Result<(), ExtError> {
+        self.begin();
+        self.shared.borrow_mut().cur_ext = name.to_string();
+        let result = self.ctx.with(|ctx| {
+            // Tell the shim which bundle is loading, so its `onTick`
+            // callbacks are attributed to this extension.
+            let _ = ctx.eval::<Value, _>(format!("shrike._enter({})", js_string(name)));
+            let result = ctx.eval::<Value, _>(source).map(|_| ());
+            drain(&ctx, &self.shared);
+            result
+        });
+        let interrupted = self.shared.borrow().interrupted;
+        self.end();
+        match result {
+            Ok(_) => {
+                if interrupted {
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(ExtError::Load {
+                name: name.to_string(),
+                message: if interrupted {
+                    format!("interrupted after {BUDGET_MS} ms (runaway extension?)")
+                } else {
+                    e.to_string()
+                },
+            }),
+        }
+    }
+
+    /// Run every registered `onTick` callback once. Each callback is timed
+    /// (span `ext:<name>`) and `shrike.profile` spans nested inside it are
+    /// recorded as well.
+    pub fn tick(&self, dt: f64) -> TickOutcome {
+        self.begin();
+        let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
+            let tick: Function = shrike.get("_tick")?;
+            tick.call::<_, ()>((dt,))?;
+            drain(&ctx, &self.shared);
+            Ok(())
+        });
+        let (interrupted, mut spans) = {
+            let mut s = self.shared.borrow_mut();
+            if s.interrupted {
+                s.logs
+                    .push(format!("extension tick interrupted after {BUDGET_MS} ms"));
+            }
+            (s.interrupted, std::mem::take(&mut s.spans))
+        };
+        self.end();
+        spans.sort_by_key(|s| (s.depth, s.start_us));
+        TickOutcome { spans, interrupted }
+    }
+
+    /// Run every `shrike.phone.app` draw callback once. While this runs the
+    /// ui ops of the extensions go to the phone display's frame. Returns true
+    /// when the call went through.
+    pub fn phone_tick(&self) -> bool {
+        self.begin();
+        let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
+            let tick: Function = shrike.get("_phoneTick")?;
+            tick.call::<_, ()>(())?;
+            drain(&ctx, &self.shared);
+            Ok(())
+        });
+        let interrupted = self.shared.borrow().interrupted;
+        if let Err(e) = &result {
+            // A draw that throws (or runs past the budget: QuickJS raises an
+            // uncatchable exception) must not vanish: without this line the
+            // app screen simply stays blank and nothing says why.
+            let line = if interrupted {
+                format!("phone screen: draw interrupted after {BUDGET_MS} ms")
+            } else {
+                format!("phone screen: draw failed: {e}")
+            };
+            self.shared.borrow_mut().logs.push(line);
+        }
+        self.end();
+        result.is_ok()
+    }
+
+    /// Run the `shrike.onResume` callbacks (the pause menu closed).
+    pub fn fire_resumed(&self) {
+        self.begin();
+        let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
+            let f: Function = shrike.get("_resumed")?;
+            f.call::<_, ()>(())?;
+            drain(&ctx, &self.shared);
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.shared
+                .borrow_mut()
+                .logs
+                .push(format!("onResume failed: {e}"));
+        }
+        self.end();
+    }
+
+    /// Lines extensions asked to log.
+    pub fn take_logs(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.borrow_mut().logs)
+    }
+
+    /// Events extensions emitted (`shrike.emit`), as (name, JSON payload).
+    pub fn take_emitted(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.shared.borrow_mut().emitted)
+    }
+
+    /// Commands extensions sent (`shrike.command`), as JSON.
+    pub fn take_commands(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.borrow_mut().commands)
+    }
+
+    /// Toast requests (`shrike.toast`), as (text, kind).
+    pub fn take_toasts(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.shared.borrow_mut().toasts)
+    }
+
+    /// Metrics published with `shrike.debug.metric` since the last call.
+    pub fn take_metrics(&self) -> Vec<Metric> {
+        std::mem::take(&mut self.shared.borrow_mut().metrics)
+    }
+
+    /// Notes published with `shrike.debug.note` since the last call.
+    pub fn take_notes(&self) -> Vec<Note> {
+        std::mem::take(&mut self.shared.borrow_mut().notes)
+    }
+
+    /// Evaluate `code` in the extension context (the dev server's console) and
+    /// return the JSON text of its value, or `error: ...`.
+    pub fn eval(&self, code: &str) -> String {
+        self.begin();
+        let result = self.ctx.with(|ctx| -> rquickjs::Result<String> {
+            let value: Value = ctx.eval(code)?;
+            drain(&ctx, &self.shared);
+            match ctx.json_stringify(value)? {
+                Some(json) => json.get::<String>(),
+                None => Ok("undefined".to_string()),
+            }
+        });
+        self.end();
+        match result {
+            Ok(text) => text,
+            Err(err) => format!("error: {err}"),
+        }
+    }
+
+    /// Number of live extensions that registered at least one tick callback.
+    pub fn tick_listeners(&self) -> usize {
+        self.ctx
+            .with(|ctx| -> rquickjs::Result<usize> {
+                ctx.eval::<usize, _>("shrike._count()")
+            })
+            .unwrap_or(0)
+    }
+
+    /// Remember the package's `extensions/` folder so extensions can open
+    /// `assets/` files (`shrike.phone.video`).
+    pub fn set_extensions_dir(&self, dir: &std::path::Path) {
+        self.shared.borrow_mut().ext_dir = Some(dir.to_path_buf());
+    }
+}
+
+impl std::fmt::Debug for ExtRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtRuntime").finish_non_exhaustive()
+    }
+}
+

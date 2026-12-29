@@ -31,12 +31,12 @@ pub const DEFAULT_PORT: u16 = 3927;
 /// Environment variable that overrides the port (`0` disables the server).
 pub const PORT_ENV: &str = "SHRIKE_DEV_PORT";
 
-const PAGE: &str = include_str!("dev_assets/page.html");
-const SHIM: &str = include_str!("dev_assets/shim.js");
-const DEV_JS: &str = include_str!("dev_assets/dev.js");
+const PAGE: &str = include_str!("assets/page.html");
+const SHIM: &str = include_str!("assets/shim.js");
+const DEV_JS: &str = include_str!("assets/dev.js");
 /// The layout crate compiled to wasm32-unknown-unknown, so the page lays out
 /// with the same Taffy + font metrics as the game.
-const LAYOUT_WASM: &[u8] = include_bytes!("dev_assets/shrike_layout.wasm");
+const LAYOUT_WASM: &[u8] = include_bytes!("assets/shrike_layout.wasm");
 
 /// The port the dev server should listen on (`SHRIKE_DEV_PORT`, default
 /// [`DEFAULT_PORT`]; `0` = do not start).
@@ -414,8 +414,9 @@ fn ops_json(frame: &UiFrame) -> String {
                 from,
                 to,
                 direction,
+                rounding,
             } => out.push_str(&format!(
-                "{{\"op\":\"gradient\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r0\":{},\"g0\":{},\"b0\":{},\"a0\":{},\"r1\":{},\"g1\":{},\"b1\":{},\"a1\":{},\"dir\":{direction}}}",
+                "{{\"op\":\"gradient\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r0\":{},\"g0\":{},\"b0\":{},\"a0\":{},\"r1\":{},\"g1\":{},\"b1\":{},\"a1\":{},\"dir\":{direction},\"rad\":{rounding}}}",
                 from.r, from.g, from.b, from.a, to.r, to.g, to.b, to.a
             )),
             DrawCmd::Text {

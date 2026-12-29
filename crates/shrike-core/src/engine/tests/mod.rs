@@ -1,0 +1,198 @@
+use super::*;
+
+/// Minimal host stub for the tests: one wanted level and police units that
+/// drive from a spawn point to their target at a fixed speed.
+struct TestHost {
+    player_pos: Vec3,
+    wanted_level: u32,
+    los: bool,
+    units: Vec<(EntityId, PoliceRole, Vec3, Vec3)>,
+    next_id: u64,
+    spawned: u32,
+    phone: PhoneState,
+    /// Phone tiles the host accepted: name, label.
+    tiles: Vec<(String, String)>,
+    /// Launches waiting to be polled, by tile name.
+    taps: Vec<(String, u32)>,
+}
+
+impl TestHost {
+    fn new() -> Self {
+        Self {
+            player_pos: Vec3::default(),
+            wanted_level: 0,
+            los: true,
+            units: Vec::new(),
+            next_id: 1,
+            spawned: 0,
+            phone: PhoneState::default(),
+            tiles: Vec::new(),
+            taps: Vec::new(),
+        }
+    }
+
+    /// The phone home opened the tile `name` once.
+    fn tap_tile(&mut self, name: &str) {
+        match self.taps.iter_mut().find(|(n, _)| n == name) {
+            Some((_, n)) => *n += 1,
+            None => self.taps.push((name.to_string(), 1)),
+        }
+    }
+
+    fn tile_labels(&self) -> Vec<String> {
+        self.tiles.iter().map(|(_, l)| l.clone()).collect()
+    }
+
+    fn set_phone(&mut self, open: bool, rect: [f32; 4]) {
+        self.phone = PhoneState { open, rect };
+    }
+
+    fn move_player(&mut self, pos: Vec3) {
+        self.player_pos = pos;
+    }
+
+    fn set_los(&mut self, los: bool) {
+        self.los = los;
+    }
+
+    fn force_wanted(&mut self, level: u32) {
+        self.wanted_level = level;
+    }
+
+    fn spawn_count(&self) -> u32 {
+        self.spawned
+    }
+
+    fn live_unit_count(&self) -> usize {
+        self.units.len()
+    }
+
+    fn unit_roles(&self) -> Vec<PoliceRole> {
+        self.units.iter().map(|u| u.1).collect()
+    }
+
+    fn advance(&mut self, dt: f32) {
+        for (_, _, pos, target) in &mut self.units {
+            let remaining = pos.distance(*target);
+            if remaining <= f32::EPSILON {
+                continue;
+            }
+            let step = (30.0 * dt).min(remaining);
+            let t = step / remaining;
+            pos.x += (target.x - pos.x) * t;
+            pos.y += (target.y - pos.y) * t;
+            pos.z += (target.z - pos.z) * t;
+        }
+    }
+}
+
+impl Host for TestHost {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            native_invoke: true,
+            storage: true,
+            ..Default::default()
+        }
+    }
+
+    fn player(&self) -> PlayerState {
+        PlayerState {
+            pos: self.player_pos,
+            wanted_level: self.wanted_level,
+        }
+    }
+
+    fn set_wanted(&mut self, level: u32) -> Result<(), HostError> {
+        self.wanted_level = level;
+        Ok(())
+    }
+
+    fn spawn_police(&mut self, role: PoliceRole, target: Vec3) -> Result<EntityId, HostError> {
+        let id = EntityId(self.next_id);
+        self.next_id += 1;
+        self.spawned += 1;
+        self.units
+            .push((id, role, Vec3::new(target.x + 80.0, target.y, target.z), target));
+        Ok(id)
+    }
+
+    fn despawn(&mut self, id: EntityId) {
+        self.units.retain(|u| u.0 != id);
+    }
+
+    fn unit_position(&self, id: EntityId) -> Option<Vec3> {
+        self.units.iter().find(|u| u.0 == id).map(|u| u.2)
+    }
+
+    fn officer_has_los(&self, id: EntityId, at: Vec3) -> bool {
+        if !self.los {
+            return false;
+        }
+        self.units
+            .iter()
+            .find(|u| u.0 == id)
+            .map(|u| u.2.distance(at) <= 140.0)
+            .unwrap_or(false)
+    }
+
+    fn phone_state(&self) -> PhoneState {
+        self.phone
+    }
+
+    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+        if !self.tiles.iter().any(|(n, _)| n == name) {
+            self.tiles.push((name.to_string(), label.to_string()));
+        }
+        true
+    }
+
+    fn phone_tile_poll(&mut self, name: &str) -> u32 {
+        match self.taps.iter_mut().find(|(n, _)| n == name) {
+            Some((_, n)) => std::mem::take(n),
+            None => 0,
+        }
+    }
+}
+
+/// Give the draw frame a viewport so the toast has somewhere to anchor.
+fn set_viewport(engine: &Engine<TestHost>) {
+    let frame = engine.ui_frame();
+    let mut f = frame.lock().unwrap();
+    f.width = 1920.0;
+    f.height = 1080.0;
+}
+
+/// Text strings in the current draw frame.
+fn frame_texts(engine: &Engine<TestHost>) -> Vec<String> {
+    let frame = engine.ui_frame();
+    let f = frame.lock().unwrap();
+    f.cmds
+        .iter()
+        .filter_map(|c| match c {
+            ui::DrawCmd::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Write an extension package `dir/<id>/` (manifest + bundle).
+fn write_package(dir: &std::path::Path, id: &str, source: &str) -> std::path::PathBuf {
+    let folder = dir.join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("shrike.ext.json"),
+        format!(
+            r#"{{"schema":"shrike.ext.v1","id":"{id}","name":"{id}","version":"0.1.0","entry":"{id}.js","api":1}}"#
+        ),
+    )
+    .unwrap();
+    let bundle = folder.join(format!("{id}.js"));
+    std::fs::write(&bundle, source).unwrap();
+    bundle
+}
+
+mod debug_dev;
+mod dispatch;
+mod extensions;
+mod pause_bus;
+mod phone;

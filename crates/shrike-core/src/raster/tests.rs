@@ -1,0 +1,204 @@
+use super::*;
+use crate::ui::{GRADIENT_HORIZONTAL, GRADIENT_VERTICAL};
+
+fn px(img: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    [img[i], img[i + 1], img[i + 2], img[i + 3]]
+}
+
+#[test]
+fn fills_rectangles_rounding_and_gradients() {
+    let cmds = vec![
+        DrawCmd::Rect {
+            x: 2.0,
+            y: 2.0,
+            w: 10.0,
+            h: 10.0,
+            color: Color::rgba(1.0, 0.0, 0.0, 1.0),
+            rounding: 0.0,
+        },
+        DrawCmd::Rect {
+            x: 20.0,
+            y: 0.0,
+            w: 20.0,
+            h: 20.0,
+            color: Color::rgba(0.0, 1.0, 0.0, 1.0),
+            rounding: 10.0,
+        },
+        DrawCmd::GradientRect {
+            x: 0.0,
+            y: 30.0,
+            w: 20.0,
+            h: 10.0,
+            from: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            to: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            direction: GRADIENT_HORIZONTAL,
+            rounding: 0.0,
+        },
+        DrawCmd::GradientRect {
+            x: 30.0,
+            y: 30.0,
+            w: 10.0,
+            h: 20.0,
+            from: Color::rgba(0.0, 0.0, 1.0, 1.0),
+            to: Color::rgba(1.0, 1.0, 0.0, 1.0),
+            direction: GRADIENT_VERTICAL,
+            rounding: 0.0,
+        },
+    ];
+    let img = render(&cmds, &[], 64, 64);
+    // Opaque black before the first command.
+    assert_eq!(px(&img, 64, 60, 60), [0, 0, 0, 255]);
+    // Plain rectangle, interior and outside.
+    assert_eq!(px(&img, 64, 6, 6), [255, 0, 0, 255]);
+    assert_eq!(px(&img, 64, 1, 6), [0, 0, 0, 255]);
+    // The rounded square: centre filled, corner empty, edge anti-aliased.
+    assert_eq!(px(&img, 64, 30, 10), [0, 255, 0, 255]);
+    assert_eq!(px(&img, 64, 20, 0), [0, 0, 0, 255]);
+    // Horizontal gradient: black at the left, white at the right.
+    assert!(px(&img, 64, 0, 35)[0] <= 8);
+    assert!(px(&img, 64, 10, 35)[0] > 110 && px(&img, 64, 10, 35)[0] < 145);
+    assert!(px(&img, 64, 19, 35)[0] >= 247);
+    // Vertical gradient: blue at the top, yellow at the bottom.
+    let top = px(&img, 64, 35, 30);
+    assert!(top[2] >= 247 && top[0] <= 8 && top[1] <= 8, "{top:?}");
+    let bottom = px(&img, 64, 35, 49);
+    assert!(bottom[0] >= 247 && bottom[1] >= 247 && bottom[2] <= 8, "{bottom:?}");
+}
+
+#[test]
+fn a_rounded_gradient_has_empty_corners_and_follows_the_gradient() {
+    let cmds = vec![DrawCmd::GradientRect {
+        x: 10.0,
+        y: 10.0,
+        w: 40.0,
+        h: 40.0,
+        from: Color::rgba(0.0, 0.0, 1.0, 1.0),
+        to: Color::rgba(1.0, 1.0, 0.0, 1.0),
+        direction: GRADIENT_VERTICAL,
+        rounding: 12.0,
+    }];
+    let img = render(&cmds, &[], 64, 64);
+    // The four corner pixels are outside the arc: the background stays.
+    for (x, y) in [(10, 10), (49, 10), (10, 49), (49, 49)] {
+        assert_eq!(px(&img, 64, x, y), [0, 0, 0, 255], "corner ({x}, {y})");
+    }
+    // The centre carries the gradient colour at that height.
+    let mid = px(&img, 64, 30, 30);
+    assert!(mid[2] > 80 && mid[2] < 175 && mid[0] > 80 && mid[0] < 175, "{mid:?}");
+    // Inside the arc the top is the top colour, the bottom the bottom one.
+    let top = px(&img, 64, 30, 12);
+    assert!(top[2] > 220 && top[0] < 40, "{top:?}");
+    let bottom = px(&img, 64, 30, 47);
+    assert!(bottom[0] > 220 && bottom[2] < 40, "{bottom:?}");
+}
+
+#[test]
+fn clips_to_the_clip_rectangle() {
+    let cmds = vec![
+        DrawCmd::PushClip { x: 4.0, y: 4.0, w: 8.0, h: 8.0 },
+        DrawCmd::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 20.0,
+            h: 20.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            rounding: 0.0,
+        },
+        DrawCmd::PopClip,
+        DrawCmd::Rect {
+            x: 30.0,
+            y: 0.0,
+            w: 5.0,
+            h: 5.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            rounding: 0.0,
+        },
+    ];
+    let img = render(&cmds, &[], 40, 20);
+    assert_eq!(px(&img, 40, 6, 6), [255, 255, 255, 255]);
+    assert_eq!(px(&img, 40, 2, 6), [0, 0, 0, 255]);
+    assert_eq!(px(&img, 40, 15, 6), [0, 0, 0, 255]);
+    assert_eq!(px(&img, 40, 32, 2), [255, 255, 255, 255]);
+}
+
+#[test]
+fn text_is_drawn_with_the_baked_font_at_the_pen_position() {
+    let cmds = vec![
+        DrawCmd::Text {
+            x: 2.0,
+            y: 2.0,
+            text: "II".into(),
+            size_px: 30.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            align: 0,
+            weight: 0,
+            max_width: 0.0,
+        },
+        DrawCmd::Text {
+            x: 60.0,
+            y: 2.0,
+            text: "II".into(),
+            size_px: 30.0,
+            color: Color::rgba(1.0, 0.0, 0.0, 1.0),
+            align: ALIGN_CENTER,
+            weight: 0,
+            max_width: 0.0,
+        },
+    ];
+    let img = render(&cmds, &[], 120, 48);
+    // Ink somewhere in the left text, none to its left or right of the
+    // centred copy's centre.
+    let lit = |x0: u32, x1: u32| (x0..x1).any(|x| (0..40).any(|y| px(&img, 120, x, y)[0] > 0));
+    assert!(lit(0, 40), "the left text drew something");
+    assert!(lit(40, 80), "the centred text drew something");
+    assert!(!lit(80, 120), "nothing past the centred text");
+    // The second copy is red: only red channel lit there.
+    let red = (40..80).any(|x| (0..40).any(|y| {
+        let p = px(&img, 120, x, y);
+        p[0] > 0 && p[1] == 0 && p[2] == 0
+    }));
+    assert!(red);
+}
+
+#[test]
+fn images_are_tinted_and_clipped() {
+    let images = vec![ImageUpload {
+        id: 7,
+        width: 2,
+        height: 1,
+        rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
+    }];
+    let cmds = vec![
+        DrawCmd::Image {
+            id: 7,
+            x: 0.0,
+            y: 0.0,
+            w: 20.0,
+            h: 10.0,
+            color: Color::rgba(1.0, 0.5, 0.0, 1.0),
+        },
+        DrawCmd::Image {
+            id: 7,
+            x: 30.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+        },
+        DrawCmd::Image {
+            id: 99,
+            x: 42.0,
+            y: 0.0,
+            w: 8.0,
+            h: 10.0,
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+        },
+    ];
+    let img = render(&cmds, &images, 50, 12);
+    assert_eq!(px(&img, 50, 3, 5), [255, 128, 0, 255], "white texel, orange tint");
+    assert_eq!(px(&img, 50, 15, 5), [0, 0, 0, 255], "blue texel times a zero blue tint");
+    assert_eq!(px(&img, 50, 33, 5), [255, 255, 255, 255]);
+    assert_eq!(px(&img, 50, 38, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&img, 50, 46, 5), [0, 0, 0, 255], "unknown image id draws nothing");
+}

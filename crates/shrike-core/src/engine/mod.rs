@@ -1,0 +1,543 @@
+//! The Core runtime: [`Engine`] and its tick pipeline.
+//!
+//! The struct and `tick` live here; the rest of the methods are spread over
+//! sibling modules as `impl<H: Host> Engine<H>` blocks:
+//!
+//! - [`dispatch`] - incidents, 911 calls and the wanted/evade loop.
+//! - `pause` - the game's pause menu (ESC) and the `background` capability.
+//! - `bus_sync` - Core's own `shrike.menu` / `shrike.phone.focus` topics.
+//! - `phone` - phone apps, keys, text focus and the glass frame.
+//! - `extensions` - loading / hot reload / eval of the extension bundles.
+//! - `debug_dev` - telemetry, DebugUI toggles and the local dev server.
+
+use crate::api::*;
+use crate::apps;
+use crate::debug;
+use crate::dev;
+use crate::ext;
+use crate::loader::extpkg;
+use crate::phone;
+use crate::ui;
+
+use dispatch::{ARRIVE_M, EVADE_M, EVADE_S, WAVE_GAP_S, desired_units, reinforcement_role};
+use extensions::ExtDirState;
+
+mod bus_sync;
+mod debug_dev;
+pub mod dispatch;
+mod extensions;
+mod pause;
+mod phone_apps;
+#[cfg(test)]
+mod tests;
+
+pub use dispatch::{Incident, Unit, UnitState};
+
+/// One toast on screen: text, severity, when it appeared and when it ends.
+#[derive(Clone)]
+struct Toast {
+    text: String,
+    kind: ui::ToastKind,
+    /// Optional badge image (an id registered with `Engine::upload_image`).
+    icon: Option<u64>,
+    start: f64,
+    until: f64,
+}
+
+/// Core runtime. The host calls `tick` from its script/frame callback.
+pub struct Engine<H: Host> {
+    host: H,
+    now: f64,
+    incidents: Vec<Incident>,
+    next_incident_id: u64,
+    events: Vec<String>,
+    ext: Option<ext::ExtRuntime>,
+    ext_events: Vec<(String, String)>,
+    ext_commands: Vec<String>,
+    ui: ui::SharedUi,
+    phone: std::sync::Arc<phone::PhoneShared>,
+    toast: Option<Toast>,
+    phone_until: f64,
+    ext_dir: Option<ExtDirState>,
+    ext_check_at: f64,
+    ext_failures: usize,
+    telemetry: debug::Telemetry,
+    debug_view: debug::DebugView,
+    dev: Option<dev::DevServer>,
+    /// Extension packages as the dev server serves them (id, version, bundle).
+    ext_packages: Vec<dev::DevExt>,
+    /// Capability grants, the pause flag and the app data bus (`apps/`).
+    apps: std::sync::Arc<apps::Apps>,
+    /// The game's pause menu is open: everything without a `background`
+    /// capability is stopped (the phone glass keeps its last frame).
+    paused: bool,
+    /// Draw list of the phone glass when the menu opened, put back on every
+    /// paused tick (the frame buffer is rebuilt from scratch each tick).
+    paused_glass: Vec<ui::DrawCmd>,
+    /// Audio / videos paused for the menu, resumed when it closes.
+    resume_audio: bool,
+    paused_videos: Vec<String>,
+    /// Last published `shrike.menu` + `shrike.phone.focus` signature.
+    state_sig: String,
+}
+
+impl<H: Host> Engine<H> {
+    pub fn new(host: H) -> Self {
+        Self {
+            host,
+            now: 0.0,
+            incidents: Vec::new(),
+            next_incident_id: 1,
+            events: Vec::new(),
+            ext: None,
+            ext_events: Vec::new(),
+            ext_commands: Vec::new(),
+            ui: ui::shared(),
+            phone: std::sync::Arc::new(phone::PhoneShared::new()),
+            toast: None,
+            phone_until: 0.0,
+            ext_dir: None,
+            ext_check_at: 0.0,
+            ext_failures: 0,
+            telemetry: debug::Telemetry::default(),
+            debug_view: debug::DebugView::default(),
+            dev: None,
+            ext_packages: Vec::new(),
+            apps: std::sync::Arc::new(apps::Apps::new()),
+            paused: false,
+            paused_glass: Vec::new(),
+            resume_audio: false,
+            paused_videos: Vec::new(),
+            state_sig: String::new(),
+        }
+    }
+
+    /// The draw frame the host overlay callback replays every frame.
+    pub fn ui_frame(&self) -> ui::SharedUi {
+        self.ui.clone()
+    }
+
+    /// Show a bottom-right success toast for `seconds` (rebuilt every tick).
+    pub fn toast(&mut self, text: &str, seconds: f64) {
+        self.toast_kind(ui::ToastKind::Success, text, seconds);
+    }
+
+    /// Show a bottom-right toast with an explicit kind (accent colour and
+    /// badge glyph). A newer toast replaces the one on screen.
+    pub fn toast_kind(&mut self, kind: ui::ToastKind, text: &str, seconds: f64) {
+        self.toast_kind_icon(kind, text, seconds, None);
+    }
+
+    /// Like [`Engine::toast_kind`], but the badge shows the image `icon`
+    /// (registered with [`Engine::upload_image`]) instead of the glyph.
+    pub fn toast_kind_icon(
+        &mut self,
+        kind: ui::ToastKind,
+        text: &str,
+        seconds: f64,
+        icon: Option<u64>,
+    ) {
+        self.toast = Some(Toast {
+            text: text.to_string(),
+            kind,
+            icon,
+            start: self.now,
+            until: self.now + seconds,
+        });
+    }
+
+    /// Register (or replace) an RGBA8 image under `id`; a toast can show it in
+    /// its badge.
+    pub fn upload_image(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>) {
+        let mut frame = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+        frame.upload_image(id, width, height, rgba);
+    }
+
+    /// Extensions that failed to load on the last [`Engine::load_extensions_dir`].
+    pub fn ext_failures(&self) -> usize {
+        self.ext_failures
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    pub fn now(&self) -> f64 {
+        self.now
+    }
+
+    pub fn events(&self) -> &[String] {
+        &self.events
+    }
+
+    pub fn incidents(&self) -> &[Incident] {
+        &self.incidents
+    }
+
+    fn log(&mut self, message: String) {
+        self.telemetry
+            .log(self.now, log_level(&message), message.clone());
+        self.events.push(format!("[t={:.1}] {message}", self.now));
+    }
+
+    pub fn tick(&mut self, dt: f64) {
+        let tick_start = std::time::Instant::now();
+        let elapsed_us =
+            |t: &std::time::Instant| t.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.now += dt;
+
+        if self.now >= self.phone_until {
+            self.phone
+                .tapped
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        // Host-reported phone state: open flag + normalized screen rect.
+        let phone_state = self.host.phone_state();
+        self.phone.set(phone_state);
+        // Rebuild the draw frame: Core's own toast first, extensions append after.
+        {
+            let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+            frame.clear();
+        }
+        {
+            let mut frame = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            frame.clear();
+            let toast = self.toast.clone();
+            if let Some(t) = toast {
+                if self.now < t.until {
+                    let age = (self.now - t.start) as f32;
+                    let total = (t.until - t.start) as f32;
+                    ui::bottom_right_toast(&mut frame, &t.text, t.kind, t.icon, age, total);
+                } else {
+                    self.toast = None;
+                }
+            }
+        }
+
+        let ui_us = elapsed_us(&tick_start);
+
+        let player = self.host.player();
+        if player.wanted_level > 0 && self.player_live_units() == 0 {
+            self.auto_dispatch();
+        }
+
+        let mut new_events: Vec<String> = Vec::new();
+        let mut to_despawn: Vec<EntityId> = Vec::new();
+        let mut finished: Vec<u64> = Vec::new();
+        let mut clear_wanted = false;
+
+        for incident in &mut self.incidents {
+            // 1) Arrival checks.
+            for unit in &mut incident.units {
+                if unit.state == UnitState::Driving {
+                    if let Some(pos) = self.host.unit_position(unit.entity) {
+                        if pos.distance(player.pos) <= ARRIVE_M {
+                            unit.state = UnitState::OnScene;
+                            new_events.push(format!(
+                                "[t={:.1}] {:?} unit on scene",
+                                self.now, unit.role
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 2) Minimal director: scale ground units with wanted level, paced by WAVE_GAP_S.
+            let desired = desired_units(player.wanted_level);
+            let live = incident.live_units();
+            if live < desired && self.now - incident.last_wave_at >= WAVE_GAP_S {
+                let role = reinforcement_role(player.wanted_level, live);
+                match self.host.spawn_police(role, player.pos) {
+                    Ok(entity) => {
+                        incident.units.push(Unit {
+                            entity,
+                            role,
+                            state: UnitState::Driving,
+                        });
+                        incident.last_wave_at = self.now;
+                        new_events.push(format!(
+                            "[t={:.1}] heavy wave dispatched ({role:?}, wanted {})",
+                            self.now, player.wanted_level
+                        ));
+                    }
+                    Err(err) => new_events.push(format!(
+                        "[t={:.1}] reinforcement dispatch failed: {err}",
+                        self.now
+                    )),
+                }
+            }
+
+            // 3) Break-contact evade loop.
+            if player.wanted_level > 0 && !incident.units.is_empty() {
+                let mut any_close = false;
+                let mut any_los = false;
+                for unit in &incident.units {
+                    if let Some(pos) = self.host.unit_position(unit.entity) {
+                        if pos.distance(player.pos) <= EVADE_M {
+                            any_close = true;
+                        }
+                        if self.host.officer_has_los(unit.entity, player.pos) {
+                            any_los = true;
+                        }
+                    }
+                }
+
+                if !any_close && !any_los {
+                    if incident.evading_since.is_none() {
+                        incident.evading_since = Some(self.now);
+                        new_events.push(format!(
+                            "[t={:.1}] out of the cordon - {:.0} s to lose them",
+                            self.now, EVADE_S
+                        ));
+                    } else if self.now - incident.evading_since.unwrap_or(self.now) >= EVADE_S {
+                        clear_wanted = true;
+                        for unit in &incident.units {
+                            to_despawn.push(unit.entity);
+                        }
+                        new_events.push(format!(
+                            "[t={:.1}] the suspect got away - wanted cleared, {} unit(s) withdrawn",
+                            self.now,
+                            incident.units.len()
+                        ));
+                        finished.push(incident.id);
+                    }
+                } else if incident.evading_since.take().is_some() {
+                    new_events.push(format!(
+                        "[t={:.1}] contact re-established - evade cancelled",
+                        self.now
+                    ));
+                }
+            } else {
+                incident.evading_since = None;
+            }
+        }
+
+        for entity in to_despawn {
+            self.host.despawn(entity);
+        }
+        if clear_wanted {
+            if let Err(err) = self.host.set_wanted(0) {
+                new_events.push(format!("wanted clear failed: {err}"));
+            }
+        }
+        self.incidents.retain(|i| !finished.contains(&i.id));
+        self.events.extend(new_events);
+
+        let logic_us = elapsed_us(&tick_start).saturating_sub(ui_us);
+
+        // Phone apps: register missing tiles and collect their launches before
+        // the extensions tick, so a tap is answered in the same tick.
+        self.poll_phone_apps();
+
+        // Extend layer: run JavaScript tick callbacks, then fold what they
+        // logged/emitted back into Core's event stream.
+        let ext_start_us = ui_us + logic_us;
+        let mut ext_spans = Vec::new();
+        let mut interrupted = false;
+        let phone_start_us = elapsed_us(&tick_start);
+        let (logs, emitted, commands, toasts, metrics, notes) = match self.ext.as_ref() {
+            Some(runtime) => {
+                let outcome = runtime.tick(dt);
+                ext_spans = outcome.spans;
+                interrupted = outcome.interrupted;
+                // The apps' screens: their draw callbacks fill the phone
+                // display's frame while `drawing` is set.
+                self.phone
+                    .drawing
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                runtime.phone_tick();
+                self.phone
+                    .drawing
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                // Paused: an app that did not keep drawing (no background
+                // capability) leaves the frame empty; put the frame from the
+                // moment the menu opened back so the glass does not go black.
+                if self.paused && !self.paused_glass.is_empty() {
+                    let mut frame = self
+                        .phone
+                        .glass
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if frame.cmds.is_empty() {
+                        frame.cmds = self.paused_glass.clone();
+                    }
+                }
+                (
+                    runtime.take_logs(),
+                    runtime.take_emitted(),
+                    runtime.take_commands(),
+                    runtime.take_toasts(),
+                    runtime.take_metrics(),
+                    runtime.take_notes(),
+                )
+            }
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        let ext_end_us = elapsed_us(&tick_start);
+        let ext_us = ext_end_us.saturating_sub(ext_start_us);
+        let phone_us = ext_end_us.saturating_sub(phone_start_us);
+        let glass_live = {
+            let glass = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+            !glass.cmds.is_empty()
+        };
+        self.phone
+            .live
+            .store(glass_live, std::sync::atomic::Ordering::SeqCst);
+        let mut tick_error = false;
+        for line in logs {
+            if line.starts_with("tick error") {
+                tick_error = true;
+            }
+            self.log(format!("ext: {line}"));
+        }
+        if tick_error
+            && self
+                .toast
+                .as_ref()
+                .is_none_or(|t| t.kind != ui::ToastKind::Error)
+        {
+            self.toast_kind(ui::ToastKind::Error, "Extension tick error (see log)", 4.0);
+        }
+        for (text, kind) in toasts {
+            let kind = match kind.to_ascii_lowercase().as_str() {
+                "success" | "ok" => ui::ToastKind::Success,
+                "warning" | "warn" => ui::ToastKind::Warning,
+                "error" => ui::ToastKind::Error,
+                _ => ui::ToastKind::Info,
+            };
+            self.toast_kind(kind, &text, 5.0);
+        }
+        let n_events = emitted.len() as u64;
+        let n_commands = commands.len() as u64;
+        for (name, payload) in emitted {
+            self.log(format!("ext event {name} {payload}"));
+            self.ext_events.push((name, payload));
+        }
+        self.ext_commands.extend(commands);
+        let fold_us = elapsed_us(&tick_start).saturating_sub(ext_end_us);
+
+        self.sync_state_topics();
+        self.poll_extension_changes();
+        let total_us = elapsed_us(&tick_start);
+
+        // Telemetry: one sample per tick plus the spans of the flame view.
+        let mut spans = Vec::with_capacity(6 + ext_spans.len());
+        spans.push(debug::Span {
+            name: "tick".into(),
+            start_us: 0,
+            dur_us: total_us,
+            depth: 0,
+        });
+        spans.push(debug::Span {
+            name: "ui".into(),
+            start_us: 0,
+            dur_us: ui_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "logic".into(),
+            start_us: ui_us,
+            dur_us: logic_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "ext.tick".into(),
+            start_us: ext_start_us,
+            dur_us: ext_us,
+            depth: 1,
+        });
+        for span in ext_spans {
+            spans.push(debug::Span {
+                depth: span.depth + 2,
+                ..span
+            });
+        }
+        spans.push(debug::Span {
+            name: "phone".into(),
+            start_us: phone_start_us,
+            dur_us: phone_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "fold".into(),
+            start_us: ext_end_us,
+            dur_us: fold_us,
+            depth: 1,
+        });
+        self.telemetry.ext_events += n_events;
+        self.telemetry.commands += n_commands;
+        for metric in metrics {
+            self.telemetry.upsert_metric(metric);
+        }
+        for note in notes {
+            self.telemetry.push_note(note);
+        }
+        if let Some(runtime) = self.ext.as_ref() {
+            self.telemetry.listeners = runtime.tick_listeners();
+        }
+        self.telemetry.record(debug::TickSample {
+            seq: 0,
+            dt,
+            total_us,
+            ui_us,
+            logic_us,
+            ext_us,
+            fold_us,
+            interrupted,
+            spans,
+        });
+
+        // DebugUI: drawn last so it sits on top of the toast and extensions.
+        if self.debug_view.open {
+            let draw_start = std::time::Instant::now();
+            {
+                let mut frame = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+                debug::draw(&mut frame, &self.telemetry, &self.debug_view);
+            }
+            let draw_us = elapsed_us(&draw_start);
+            if let Some(sample) = self.telemetry.samples.back_mut() {
+                sample.spans.push(debug::Span {
+                    name: "debug".into(),
+                    start_us: total_us,
+                    dur_us: draw_us,
+                    depth: 1,
+                });
+            }
+        }
+
+        // Dev server: publish the snapshot, answer queued /eval requests.
+        if let Some(server) = &self.dev {
+            server.sync(&self.telemetry, &self.ext_packages);
+        }
+        let pending = self
+            .dev
+            .as_ref()
+            .map(|server| server.take_evals())
+            .unwrap_or_default();
+        for (code, reply) in pending {
+            let answer = self.eval(&code);
+            let _ = reply.send(answer);
+        }
+    }
+}
+
+fn log_level(message: &str) -> debug::LogLevel {
+    if message.contains("error") || message.contains("failed") || message.contains("not readable") {
+        debug::LogLevel::Error
+    } else if message.contains("interrupted") {
+        debug::LogLevel::Warn
+    } else {
+        debug::LogLevel::Info
+    }
+}

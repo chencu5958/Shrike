@@ -36,6 +36,17 @@ pub struct ExtensionManifest {
     pub description: String,
     /// Extension API the bundle was written against.
     pub api: u32,
+    /// `"background": [...]`: what may keep running while the game's pause
+    /// menu is open ("audio", "video", "tick", "net"). Empty: everything
+    /// stops for as long as the menu is up.
+    pub background: Vec<String>,
+    /// `"bus": {"namespace": "music", "publish": [...], "subscribe": [...]}`:
+    /// the app bus keys it may write (publish/emit) and the patterns it may
+    /// read / receive events for (`music.nowPlaying` or `music.*`).
+    pub bus_publish: Vec<String>,
+    pub bus_subscribe: Vec<String>,
+    /// `bus.expose`: extra patterns the outside world (VISE side) may read.
+    pub bus_expose: Vec<String>,
 }
 
 /// Parse and validate a manifest. `folder` is the extension folder name, which
@@ -88,6 +99,9 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
         ));
     }
 
+    let background = optional_str_list(&root, "background", &["audio", "video", "tick", "net"])?;
+    let (bus_publish, bus_subscribe, bus_expose) = parse_bus(&id, root.get("bus"))?;
+
     Ok(ExtensionManifest {
         id,
         name: optional_str(&root, "name"),
@@ -96,7 +110,100 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
         author: optional_str(&root, "author"),
         description: optional_str(&root, "description"),
         api,
+        background,
+        bus_publish,
+        bus_subscribe,
+        bus_expose: bus_expose,
     })
+}
+
+/// `"bus"`: the keys the extension may publish and subscribe to. Every
+/// publish key must sit under the namespace (`"namespace"` in the manifest,
+/// default: the extension id), so no extension can write into another's keys.
+fn parse_bus(id: &str, bus: Option<&Json>) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+    let Some(bus) = bus else {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    };
+    if !matches!(bus, Json::Object(_)) {
+        return Err("\"bus\" must be an object".to_string());
+    }
+    let namespace = match bus.get("namespace") {
+        None | Some(Json::Null) => id.to_string(),
+        Some(v) => match v.as_str() {
+            Some(n) if valid_key(n) && !n.contains('.') => n.to_string(),
+            _ => return Err("\"bus.namespace\" must be one word (letters, digits, '_' or '-')".to_string()),
+        },
+    };
+    let publish = optional_str_list(bus, "publish", &[])?;
+    for key in &publish {
+        if !valid_key(key) {
+            return Err(format!("\"bus.publish\" key \"{key}\" is not a bus key"));
+        }
+        if !key.starts_with(&format!("{namespace}.")) {
+            return Err(format!(
+                "\"bus.publish\" key \"{key}\" must start with \"{namespace}.\" (its namespace)"
+            ));
+        }
+    }
+    let subscribe = optional_str_list(bus, "subscribe", &[])?;
+    for pattern in &subscribe {
+        let base = pattern.strip_suffix(".*").unwrap_or(pattern);
+        if !valid_key(base) {
+            return Err(format!(
+                "\"bus.subscribe\" pattern \"{pattern}\" is not a bus key or \"prefix.*\""
+            ));
+        }
+    }
+    let expose = optional_str_list(bus, "expose", &[])?;
+    for pattern in &expose {
+        let base = pattern.strip_suffix(".*").unwrap_or(pattern);
+        if !valid_key(base) {
+            return Err(format!(
+                "\"bus.expose\" pattern \"{pattern}\" is not a bus key or \"prefix.*\""
+            ));
+        }
+    }
+    Ok((publish, subscribe, expose))
+}
+
+/// An optional array of strings; every entry must be one of `allowed`
+/// (empty `allowed`: any non-empty word).
+fn optional_str_list(root: &Json, key: &str, allowed: &[&str]) -> Result<Vec<String>, String> {
+    let Some(v) = root.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Json::Array(items) = v else {
+        return Err(format!("\"{key}\" must be an array of strings"));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err(format!("\"{key}\" must be an array of strings"));
+        };
+        if !allowed.is_empty() && !allowed.contains(&text) {
+            return Err(format!(
+                "\"{key}\": \"{text}\" is not one of {}",
+                allowed.join(", ")
+            ));
+        }
+        if text.is_empty() {
+            return Err(format!("\"{key}\": entries must not be empty"));
+        }
+        if !out.iter().any(|t| t == text) {
+            out.push(text.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// A bus key: letters, digits, `_`, `-` and `.` (not at either end).
+fn valid_key(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 fn required_str(root: &Json, key: &str) -> Result<String, String> {
@@ -200,5 +307,37 @@ mod tests {
         assert!(parse_manifest("phone", "not json").is_err());
         assert!(parse_manifest("phone", r#"{"schema": 1}"#).is_err());
         assert!(parse_manifest("phone", r#"{"schema":"shrike.ext.v1","id":"phone","version":"0.1.0","entry":"p.js","api":"1"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_background_capabilities_and_bus_declarations() {
+        let m = parse_manifest(
+            "phone-music",
+            r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js",
+                "background": ["audio", "net"],
+                "bus": {"namespace": "music", "publish": ["music.nowPlaying", "music.play"], "subscribe": ["music.*", "clock.time"], "expose": ["music.nowPlaying"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.background, vec!["audio".to_string(), "net".to_string()]);
+        assert_eq!(m.bus_publish, vec!["music.nowPlaying".to_string(), "music.play".to_string()]);
+        assert_eq!(m.bus_subscribe, vec!["music.*".to_string(), "clock.time".to_string()]);
+        assert_eq!(m.bus_expose, vec!["music.nowPlaying".to_string()]);
+
+        // Defaults: nothing runs while paused, no bus keys.
+        let m = parse_manifest("phone", GOOD).unwrap();
+        assert!(m.background.is_empty());
+        assert!(m.bus_publish.is_empty());
+        assert!(m.bus_subscribe.is_empty());
+
+        // Unknown capability, non-array, key outside the namespace, bad pattern.
+        let bad = |text: &str| parse_manifest("phone-music", text).unwrap_err();
+        assert!(bad(r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","background":["gpu"]}"#).contains("not one of"));
+        assert!(bad(r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","background":"audio"}"#).contains("array"));
+        assert!(bad(r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","bus":{"namespace":"music","publish":["other.key"]}}"#).contains("namespace"));
+        assert!(bad(r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","bus":{"namespace":"music","publish":["music.a b"]}}"#).contains("not a bus key"));
+        assert!(bad(r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","bus":{"namespace":"music","subscribe":["music.*.x"]}}"#).contains("subscribe"));
+        // Without a namespace, publish keys sit under the extension id.
+        let m = parse_manifest("phone-music", r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","bus":{"publish":["phone-music.nowPlaying"]}}"#).unwrap();
+        assert_eq!(m.bus_publish, vec!["phone-music.nowPlaying".to_string()]);
     }
 }

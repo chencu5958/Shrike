@@ -16,6 +16,9 @@
 //! - [`gameui`] - the `vise_gameui_api_v1` table (`vise_core_get_gameui_api`).
 //! - [`phone`] - the built-in phone tile (Core's own app).
 //! - [`native`] - `invoke_native`: calling game natives by hash (ABI 1.1).
+//! - [`bus_abi`] - the `shrike_bus_*` C exports: the external bridge surface
+//!   of the app bus for VISE plugins / Luau (whitelisted reads, `vise.*`
+//!   writes, cursor-polled events, generation-checked lifetime).
 //! - [`glass`] - drawing an app screen on the player's phone display: its
 //!   render target, bound to the phone entity in the player's hand.
 //! - [`paths`] - where the plugin was loaded from and where its extensions are.
@@ -26,6 +29,7 @@
 //! talks to VISE directly.
 
 pub mod abi;
+pub mod bus_abi;
 pub mod build;
 pub mod entry;
 pub mod gameui;

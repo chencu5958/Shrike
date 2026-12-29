@@ -38,6 +38,11 @@ impl PhoneTile {
         }
     }
 
+    /// The host's id of the tile once `phone_app_add` accepted it.
+    pub fn tile_id(&self) -> Option<u32> {
+        self.tile_id
+    }
+
     /// Advance the module clock by `dt` seconds, register the tile if needed
     /// and poll it. Returns how many times the tile was opened since the last
     /// poll (0 when nothing was opened or the tile is not registered yet).

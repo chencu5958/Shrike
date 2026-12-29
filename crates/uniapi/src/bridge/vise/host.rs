@@ -171,6 +171,16 @@ impl ViseHost {
         }
     }
 
+    /// True when the game's pause menu (ESC) is open; None when the host
+    /// does not answer (older VISE without `is_menu_open`).
+    pub fn menu_open(&self) -> Option<bool> {
+        let h = unsafe { &*self.host };
+        let f = h.is_menu_open?;
+        let mut open: i32 = 0;
+        let status = unsafe { f(h.ctx, &mut open) };
+        (status == VISE_OK).then_some(open != 0)
+    }
+
     /// Ask the host whether a capability is live.
     pub fn capability(&self, name: &str) -> bool {
         has_capability(unsafe { &*self.host }, name)

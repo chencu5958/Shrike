@@ -9,12 +9,18 @@
 use super::gameui::generated_icon;
 use super::glass::{PhoneDebug, PhoneDisplay};
 use super::hud;
+use super::native::{self, NativeCall};
 use super::paths;
 use super::phone::PhoneTile;
-use super::{ViseHost, VisePlugin, VISE_KEY_MOD_REPEAT, VISE_LOG_INFO, VISE_OK};
+use super::{
+    ViseHost, VisePlugin, VISE_KEY_MOD_REPEAT, VISE_KEY_MOD_SHIFT, VISE_LOG_INFO, VISE_LOG_WARN,
+    VISE_OK,
+};
 use shrike_core::Engine;
 use shrike_core::ui::ToastKind;
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Host events the plugin answers.
@@ -39,9 +45,104 @@ static DEBUG_PAGE: AtomicBool = AtomicBool::new(false);
 /// Keys currently held (bit 0 = F3, bit 1 = F4), to drop auto-repeat.
 static KEYS_DOWN: AtomicU32 = AtomicU32::new(0);
 
+/// Raw key presses from the game window, one bit per Win32 VK code (0..255).
+/// The plugin does not decide what the app screen takes: `tick` hands the
+/// codes to Core, which maps them with the active app's key map and says
+/// whether the game's own phone navigation is overridden.
+static RAW_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// Characters typed on the game window keyboard (US layout: letters, digits,
+/// punctuation, space, Backspace as `\u{8}`, and a lone Shift tap as
+/// [`TYPED_MODE_SWITCH`]) since the last tick: handed to Core for
+/// `shrike.phone.text()`. Written on the game window thread.
+static TYPED: Mutex<String> = Mutex::new(String::new());
+
+/// A Shift key pressed and released without any other key in between goes
+/// into the typed text as this control character: the app's pinyin IME uses
+/// it to switch between Chinese and English input (Shift + letter still
+/// types the capital letter, never a switch).
+pub const TYPED_MODE_SWITCH: char = '\u{1}';
+
+/// Left/right Shift held, and whether another key went down meanwhile.
+static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static SHIFT_USED: AtomicBool = AtomicBool::new(false);
+
+/// VK_SHIFT, VK_LSHIFT, VK_RSHIFT.
+fn is_shift(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+/// The character a key press types in a plain ASCII field (`None` for keys
+/// that type nothing: arrows, Enter, F-keys...). Shift picks capitals and
+/// the shifted symbol row of a US keyboard.
+fn typed_char(vk: u32, modifiers: u32) -> Option<char> {
+    let shift = modifiers & VISE_KEY_MOD_SHIFT != 0;
+    let c = match vk {
+        0x08 => '\u{8}', // Backspace: the app drops its last character
+        0x20 => ' ',
+        0x30..=0x39 => {
+            let d = (vk - 0x30) as usize;
+            if shift {
+                b")!@#$%^&*("[d] as char
+            } else {
+                (b'0' + d as u8) as char
+            }
+        }
+        0x41..=0x5A => (if shift { b'A' } else { b'a' } + (vk - 0x41) as u8) as char,
+        0xBA => if shift { ':' } else { ';' },
+        0xBB => if shift { '+' } else { '=' },
+        0xBC => if shift { '<' } else { ',' },
+        0xBD => if shift { '_' } else { '-' },
+        0xBE => if shift { '>' } else { '.' },
+        0xBF => if shift { '?' } else { '/' },
+        0xC0 => if shift { '~' } else { '`' },
+        0xDB => if shift { '{' } else { '[' },
+        0xDC => if shift { '|' } else { '\\' },
+        0xDD => if shift { '}' } else { ']' },
+        0xDE => if shift { '"' } else { '\'' },
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// The game's phone navigation actions (up, down, left, right, accept in the
+/// game-menu, script-pad and frontend families: `ui_kit_game.luau`). Switched
+/// off every tick while an app screen is on the glass, as the 2.x phone UI
+/// did, so the phone home under the screen does not move with the arrow keys.
+pub const PHONE_NAV_BLOCK: [u32; 15] = [
+    0x911CB09E, 0x0DC15ADD, 0x6319DB71, // up
+    0x4403F97F, 0xB1DA5574, 0x05CA7C52, // down
+    0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4, // left
+    0x65F9EC5B, 0x82A9B758, 0xDEB34313, // right
+    0x43DBF61F, 0x37933367, 0xC7B5340A, // accept
+];
+
 /// Record one key transition from the game window thread. Auto-repeat events
 /// are ignored, so holding F3 does not flicker the panel.
 pub fn key_event(vk: u32, down: bool, modifiers: u32) {
+    if is_shift(vk) {
+        if down && modifiers & VISE_KEY_MOD_REPEAT == 0 {
+            SHIFT_DOWN.store(true, Ordering::SeqCst);
+            SHIFT_USED.store(false, Ordering::SeqCst);
+        } else if !down && SHIFT_DOWN.swap(false, Ordering::SeqCst) {
+            // Released: a tap (nothing else went down meanwhile) switches
+            // the input mode; Shift used with another key was just a modifier.
+            if !SHIFT_USED.swap(false, Ordering::SeqCst) {
+                TYPED.lock().unwrap_or_else(|e| e.into_inner()).push(TYPED_MODE_SWITCH);
+            }
+        }
+        return;
+    }
+    // Every press goes to Core as a raw VK code: one press, no auto-repeat.
+    if down && modifiers & VISE_KEY_MOD_REPEAT == 0 && vk < 256 {
+        if SHIFT_DOWN.load(Ordering::SeqCst) {
+            SHIFT_USED.store(true, Ordering::SeqCst);
+        }
+        RAW_KEYS[(vk / 32) as usize].fetch_or(1 << (vk % 32), Ordering::SeqCst);
+        if let Some(ch) = typed_char(vk, modifiers) {
+            TYPED.lock().unwrap_or_else(|e| e.into_inner()).push(ch);
+        }
+    }
     let bit = match vk {
         DEBUG_KEY_TOGGLE => 1u32,
         DEBUG_KEY_NEXT => 2u32,
@@ -66,6 +167,24 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk: u32, down: i32, modifiers: u
     key_event(vk, down != 0, modifiers);
 }
 
+/// The typed characters since the last call, cleared.
+fn take_typed() -> String {
+    std::mem::take(&mut *TYPED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The raw key presses since the last call, cleared.
+fn take_raw_keys() -> Vec<u32> {
+    let mut out = Vec::new();
+    for (i, word) in RAW_KEYS.iter().enumerate() {
+        let mut bits = word.swap(0, Ordering::SeqCst);
+        while bits != 0 {
+            out.push(i as u32 * 32 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+    out
+}
+
 pub struct ShrikePlugin {
     engine: Engine<ViseHost>,
     phone: PhoneTile,
@@ -80,6 +199,9 @@ pub struct ShrikePlugin {
     overlay_token: u32,
     /// Logged once when the phone shell's APIs are missing or refused.
     shell_told: bool,
+    /// True while an app screen has the phone's navigation keys (the game's
+    /// own phone controls are off).
+    nav_blocked: bool,
 }
 
 // VISE serialises tick / event / init calls (all on the script tick thread),
@@ -102,6 +224,60 @@ impl VisePlugin for ShrikePlugin {
         }
         if DEBUG_PAGE.swap(false, Ordering::SeqCst) {
             self.engine.debug_next_page();
+        }
+        // The game's pause menu (ESC): Shrike pauses with it. Everything stops
+        // except what an extension declared under "background" in its
+        // manifest (audio / video / tick / net) and the last frame on the
+        // phone glass; closing the menu resumes what this paused.
+        let menu_open = host.menu_open().unwrap_or(false);
+        if menu_open != self.engine.paused() {
+            self.engine.set_paused(menu_open);
+            host.log(
+                VISE_LOG_INFO,
+                if menu_open {
+                    "pause menu open: paused (only background capabilities keep running)"
+                } else {
+                    "pause menu closed: resumed"
+                },
+            );
+        }
+        // The app screen owns the phone's navigation while it is on the glass
+        // and the app's key mode takes it (`shrike.phone.app` options.keys):
+        // Core maps the raw keys with that app's key map and says whether the
+        // game's own phone controls are overridden. While they are, they are
+        // switched off every tick so the home grid under the screen stays
+        // still.
+        let on_glass = self.display.is_on_glass();
+        let paused = self.engine.paused();
+        let vks = take_raw_keys();
+        let typed = take_typed();
+        if !paused {
+            self.engine
+                .phone_raw_keys(if on_glass { &vks } else { &[] });
+            self.engine.phone_typed(if on_glass { &typed } else { "" });
+        }
+        let override_nav = self.engine.phone_nav_override();
+        // While the menu is open its own keys belong to the game: do not
+        // switch the phone's navigation controls off then.
+        if override_nav && !paused {
+            for hash in PHONE_NAV_BLOCK {
+                let _ = native::call(
+                    host,
+                    native::DISABLE_CONTROL_ACTION,
+                    NativeCall::new().i32(0).i32(hash as i32).bool(false),
+                );
+            }
+        }
+        if override_nav != self.nav_blocked {
+            self.nav_blocked = override_nav;
+            host.log(
+                VISE_LOG_INFO,
+                if override_nav {
+                    "phone display: the app owns the phone's navigation keys (phone home controls off)"
+                } else {
+                    "phone display: the phone's navigation keys are the phone home's again"
+                },
+            );
         }
         self.engine.tick(dt);
 
@@ -151,6 +327,49 @@ impl VisePlugin for ShrikePlugin {
     }
 }
 
+/// The CJK fallback font shipped in the package asset tier
+/// (`textures/media/fonts/`). Prefers the canonical `HarmonyOS_Sans_SC.ttf`;
+/// otherwise takes the first `.ttf`/`.otf` by name, so a renamed subset
+/// (for example `HarmonyOS_Sans_SC_sub.ttf`) still loads.
+fn cjk_font_in(dir: &std::path::Path) -> Option<PathBuf> {
+    let canonical = dir.join("HarmonyOS_Sans_SC.ttf");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut names: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+#[test]
+fn the_cjk_font_is_found_under_its_canonical_or_any_shipped_name() {
+    let dir = std::env::temp_dir().join(format!("shrike-cjk-font-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(cjk_font_in(&dir), None, "empty folder: nothing to load");
+    std::fs::write(dir.join("README.md"), "x").unwrap();
+    assert_eq!(cjk_font_in(&dir), None, "other files are ignored");
+    std::fs::write(dir.join("HarmonyOS_Sans_SC_sub.ttf"), "b").unwrap();
+    assert_eq!(cjk_font_in(&dir), Some(dir.join("HarmonyOS_Sans_SC_sub.ttf")));
+    std::fs::write(dir.join("HarmonyOS_Sans_SC.ttf"), "a").unwrap();
+    assert_eq!(
+        cjk_font_in(&dir),
+        Some(dir.join("HarmonyOS_Sans_SC.ttf")),
+        "the canonical name wins when both are present"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Build the plugin: one `Engine`, the extensions, the init toast and the HUD.
 pub fn create(host: ViseHost) -> ShrikePlugin {
     let mut engine = Engine::new(host);
@@ -158,6 +377,33 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
     // Package layout: <pkg>/plugins/<asi> -> <pkg>/extensions/*.js.
     // Flat layout: <plugins>/<asi> -> <plugins>/extensions/*.js.
     if let Some(dir) = paths::extensions_dir() {
+        // The embedded face carries ASCII only; the CJK glyphs come from a
+        // subset the package ships in its asset tier (textures/media/fonts),
+        // which VISE does not count against the 32 MiB core payload. Loaded
+        // before the extensions so the first measure already has it.
+        if let Some(pkg) = dir.parent() {
+            let fonts = pkg.join("textures").join("media").join("fonts");
+            match cjk_font_in(&fonts) {
+                Some(font) if shrike_core::load_cjk_font(&font) => {
+                    engine.host().log(
+                        VISE_LOG_INFO,
+                        &format!(
+                            "cjk font: {} ({} KB)",
+                            font.display(),
+                            std::fs::metadata(&font).map(|m| m.len() / 1024).unwrap_or(0)
+                        ),
+                    );
+                }
+                Some(font) => engine.host().log(
+                    VISE_LOG_WARN,
+                    &format!("cjk font: {} could not be parsed — Chinese text will be blank", font.display()),
+                ),
+                None => engine.host().log(
+                    VISE_LOG_WARN,
+                    &format!("cjk font: no .ttf/.otf in {} — Chinese text will be blank", fonts.display()),
+                ),
+            }
+        }
         let count = engine.load_extensions_dir(&dir);
         engine.host().log(
             VISE_LOG_INFO,
@@ -226,6 +472,10 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
         }
     }
 
+    // The external bridge surface (`shrike_bus_*` exports) now points at this
+    // plugin's bus, with a fresh generation: cursors handed out before a
+    // reload go stale, and unloading the plugin takes the bridge offline.
+    super::bus_abi::install(engine.apps());
     ShrikePlugin {
         engine,
         phone: PhoneTile::new(TILE_NAME, TILE_LABEL, TILE_ICON),
@@ -234,12 +484,28 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
         exit_watch: false,
         overlay_token: 0,
         shell_told: false,
+        nav_blocked: false,
+    }
+}
+
+impl Drop for ShrikePlugin {
+    fn drop(&mut self) {
+        super::bus_abi::uninstall(&self.engine.apps());
     }
 }
 
 /// The phone's Back (exit) event: its parameter on the phone channel is the
 /// TEMP_EXIT_SCREEN hash (VISE's `phone_event_exit`).
 const PHONE_BACK_HASH: u32 = 0xDE4D_21CB;
+
+/// The host token of the tile `name`: Core's own tile is registered by this
+/// plugin's [`PhoneTile`] (so its id is not in the extensions' tile list).
+fn tile_token(name: &str, core: Option<u32>, tiles: &[(String, u32)]) -> Option<u32> {
+    if name == shrike_core::phone::CORE_APP {
+        return core;
+    }
+    tiles.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
+}
 
 impl ShrikePlugin {
     /// The phone shell around our app screens: while one is up, claim overlay
@@ -252,14 +518,20 @@ impl ShrikePlugin {
             return;
         };
         let active = self.engine.phone_active();
-        let tile = active.as_deref().and_then(|id| {
-            let (name, label) = self.engine.phone_tile(id)?;
-            let token = super::host::tile_ids()
-                .into_iter()
-                .find(|(n, _)| *n == name)?
-                .1;
-            Some((token, label))
-        });
+        // Only an app that takes the phone's navigation keys gets the shell:
+        // the overlay claim and the Back watch belong to the override. An app
+        // on the phone's own navigation (`keys: "game"`) leaves the home grid
+        // and its Back alone.
+        let tile = if self.engine.phone_nav_override() {
+            let tiles = super::host::tile_ids();
+            active.as_deref().and_then(|id| {
+                let (name, label) = self.engine.phone_tile(id)?;
+                let token = tile_token(&name, self.phone.tile_id(), &tiles)?;
+                Some((token, label))
+            })
+        } else {
+            None
+        };
         match tile {
             Some((token, label)) => {
                 let claim = ui.phone_overlay_set(token, true, &label);
@@ -285,11 +557,16 @@ impl ShrikePlugin {
                 if self.exit_watch
                     && ui.phone_select_poll(PHONE_BACK_HASH).unwrap_or(0) > 0
                 {
-                    self.engine.phone_close_app();
-                    host.log(
-                        VISE_LOG_INFO,
-                        "phone display: back closes the app screen (home grid next)",
-                    );
+                    // A focused text field keeps Backspace for itself
+                    // (`shrike.phone.textFocus`): the key deletes a character
+                    // instead of leaving the app.
+                    if !self.engine.phone_text_focused() && !self.engine.paused() {
+                        self.engine.phone_close_app();
+                        host.log(
+                            VISE_LOG_INFO,
+                            "phone display: back closes the app screen (home grid next)",
+                        );
+                    }
                 }
                 self.overlay_token = token;
             }
@@ -338,5 +615,77 @@ mod tests {
         key_event(DEBUG_KEY_NEXT, false, 0);
         key_event(DEBUG_KEY_NEXT, true, 0);
         assert!(DEBUG_PAGE.swap(false, Ordering::SeqCst));
+    }
+
+    #[test]
+    fn every_press_reaches_core_as_a_raw_key_once_per_press() {
+        for word in RAW_KEYS.iter() {
+            word.store(0, Ordering::SeqCst);
+        }
+        key_event(0x57, true, 0); // W
+        key_event(0x57, true, VISE_KEY_MOD_REPEAT); // held down: no auto-repeat
+        key_event(0x57, false, 0); // release: nothing queued
+        key_event(0x1B, true, 0); // Esc
+        key_event(0x41, true, 0); // A
+        key_event(0x100, true, 0); // not a VK code: ignored
+        let raw = take_raw_keys();
+        assert!(raw.contains(&0x57), "{raw:?}");
+        assert!(raw.contains(&0x1B), "{raw:?}");
+        assert!(raw.contains(&0x41), "{raw:?}");
+        assert!(!raw.contains(&0x100), "{raw:?}");
+        assert_eq!(
+            raw.iter().filter(|vk| **vk == 0x57).count(),
+            1,
+            "one press, one code: {raw:?}"
+        );
+        assert!(take_raw_keys().is_empty(), "taken once: {raw:?}");
+    }
+
+    #[test]
+    fn typed_text_goes_to_core_and_never_includes_navigation_keys() {
+        let _ = take_typed();
+        let _ = take_raw_keys();
+        key_event(0x48, true, 0); // h
+        key_event(0x49, true, VISE_KEY_MOD_SHIFT); // I
+        key_event(0x20, true, 0); // space
+        key_event(0x08, true, 0); // Backspace -> \u{8}
+        key_event(0x26, true, 0); // up arrow: not text (phone navigation)
+        key_event(0x0D, true, 0); // Enter: not text (the accept key)
+        key_event(0x31, true, VISE_KEY_MOD_SHIFT); // '!'
+        key_event(0x48, true, VISE_KEY_MOD_REPEAT); // held: no auto-repeat
+        let typed = take_typed();
+        assert_eq!(typed, "hI \u{8}!");
+        assert!(take_typed().is_empty(), "taken once");
+
+        // A lone Shift tap (pressed and released, nothing else in between)
+        // is the input-mode switch...
+        key_event(0xA0, true, VISE_KEY_MOD_SHIFT);
+        key_event(0xA0, false, 0);
+        assert_eq!(take_typed(), "\u{1}", "a Shift tap switches the input mode");
+        // ...repeat of the held Shift is not a new press...
+        key_event(0xA1, true, VISE_KEY_MOD_SHIFT);
+        key_event(0xA1, true, VISE_KEY_MOD_SHIFT | VISE_KEY_MOD_REPEAT);
+        key_event(0xA1, false, 0);
+        assert_eq!(take_typed(), "\u{1}");
+        // ...and Shift used with another key only types the capital letter.
+        key_event(0xA0, true, VISE_KEY_MOD_SHIFT);
+        key_event(0x49, true, VISE_KEY_MOD_SHIFT);
+        key_event(0x49, false, VISE_KEY_MOD_SHIFT);
+        key_event(0xA0, false, 0);
+        assert_eq!(take_typed(), "I", "Shift + I is a capital, not a switch");
+        let _ = take_raw_keys();
+    }
+
+    #[test]
+    fn the_core_tile_token_comes_from_the_plugins_own_tile() {
+        let tiles = vec![("shrike_phone_test".to_string(), 7u32)];
+        // Core's own tile is registered by PhoneTile, not by the extensions'
+        // tile list (that list has only shrike_phone_test).
+        assert_eq!(tile_token("shrike_core", Some(5), &tiles), Some(5));
+        assert_eq!(tile_token("shrike_core", None, &tiles), None);
+        // An extension's app comes from the tile list.
+        assert_eq!(tile_token("shrike_phone_test", Some(5), &tiles), Some(7));
+        // An app whose tile is neither has no token.
+        assert_eq!(tile_token("shrike_other", Some(5), &tiles), None);
     }
 }

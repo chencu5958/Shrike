@@ -1,0 +1,598 @@
+//! Drawing an app screen on the player's own phone glass.
+//!
+//! The Luau 2.x call screen did this, and it is the only way to be 1:1 with
+//! the phone: the game renders the phone as a 3D prop held in the character's
+//! hand, so a 2D overlay rectangle never lines up with it. VISE's
+//! `docs/re-deep/phone-3d-apps-1.0.2.1.md` (Path B) documents the mechanism:
+//! the phone entity carries a render target id, and the entity shader samples
+//! that target for the glass. A script may allocate its own target, draw
+//! into it and bind it to the entity:
+//!
+//!  1. find the phone entity: `PLAYER::PLAYER_PED_ID`, then
+//!     `MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED` and the entity attached to the
+//!     ped's right (then left) hand, matched by `ENTITY::GET_ENTITY_MODEL`;
+//!  2. allocate a 690x1206 target (`GRAPHICS::_ALLOCATE_RENDER_TARGET`), the
+//!     size the game's own phone apps use;
+//!  3. draw the frame into it for a few frames first (`HUD::SET_TEXT_RENDER_ID`
+//!     + `GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV`), so the phone never shows an
+//!     empty display;
+//!  4. bind it to the entity (`GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY`).
+//!
+//! While the screen is up the binding is checked once a second and put back if
+//! the game moved the entity to another target. When the screen closes the old
+//! target is restored and ours is freed (leaving a freed target bound is what
+//! makes the phone show nothing afterwards).
+//!
+//! Pixels come from VISE's own UI kit atlas (`game_atlas`: the game's font
+//! glyphs and shapes packed into one picture with a dictionary key and a
+//! texture hash), drawn one sprite per rectangle piece or glyph. The game
+//! allows 400 script sprites a frame across every script, so the renderer
+//! stops at [`SPRITE_BUDGET`] and counts what it dropped.
+//!
+//! Everything here runs on the script tick thread (`invoke_native` rejects any
+//! other thread).
+
+use std::time::{Duration, Instant};
+
+use super::abi::VISE_LOG_INFO;
+use super::gameui::{AtlasPoll, GameAtlas};
+use super::host::{ViseHost, gameui};
+use shrike_core::Host;
+use shrike_core::raster;
+use super::native::{self, Handle, NativeCall};
+use shrike_core::ui::{
+    ALIGN_CENTER, ALIGN_RIGHT, Color, DrawCmd, SharedUi, WEIGHT_BOLD, WEIGHT_SEMIBOLD,
+};
+
+/// The phone display's pixel size: the size the game's own phone apps use.
+pub const GLASS_W: u32 = 690;
+pub const GLASS_H: u32 = 1206;
+/// Frames drawn into the target before it is bound to the phone.
+const WARM_FRAMES: u32 = 3;
+/// Script sprites a frame may use (the game's list holds 400 for every script).
+pub const SPRITE_BUDGET: u32 = 360;
+/// Seconds between binding re-checks while the screen is up.
+const RECHECK_S: f64 = 1.0;
+/// Seconds between tile registration attempts.
+const TILE_RETRY_S: f64 = 2.0;
+/// The game's default script draw order (above the HUD).
+const DRAW_ORDER: i32 = 4;
+/// The picture name the screen image is uploaded under (its texture hash is
+/// `joaat` of this name).
+const GLASS_PICTURE: &str = "shrike_phone_glass";
+/// Seconds between "N screen upload(s)" log lines (only when N > 0).
+const UPLOAD_LOG_S: f64 = 5.0;
+/// A rasterized frame that takes longer than this keeps the previous good
+/// picture instead of uploading (VISE's own `raster_frame` uses 8 ms).
+const RASTER_BUDGET: Duration = Duration::from_millis(8);
+/// After this many frames in a row went over the raster budget the next one
+/// is uploaded anyway: a slow raster is better than a screen that never moves.
+const MAX_BUDGET_SKIPS: u32 = 3;
+/// Tile grid for partial uploads: 4 x 6 tiles (172/173 x 201 pixels).
+const TILE_COLS: usize = 4;
+const TILE_ROWS: usize = 6;
+const TILE_COUNT: usize = TILE_COLS * TILE_ROWS;
+/// Frames in a row with only a few dirty tiles before a full picture switches
+/// to tile uploads (a 30 fps video never has six small frames in a row).
+const TILE_ENTER_FRAMES: u32 = 6;
+/// At most this many dirty tiles in a frame use tile uploads; a frame that
+/// changes more than this is uploaded as one full picture instead.
+const TILE_DIRTY_MAX: usize = 6;
+
+/// Counts of the last frame drawn on the glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlassStats {
+    pub sprites: u32,
+    pub dropped: u32,
+}
+
+/// State of the phone display target on the script thread.
+pub struct PhoneDisplay {
+    /// Render target id, -1 when none is allocated.
+    rt: i32,
+    /// The phone entity the target belongs to.
+    ent: Handle,
+    /// True once the target is bound to `ent`.
+    bound: bool,
+    /// The target `ent` had before we bound ours (restored on detach).
+    was: i32,
+    /// Frames drawn before binding.
+    warm: u32,
+    /// Time of the last binding re-check.
+    checked_at: f64,
+    /// Failed attaches so far (stop trying after a few).
+    fails: u32,
+    /// UI kit atlas; fetched lazily, retried while VISE is still building it.
+    atlas: Option<GameAtlas>,
+    atlas_next: f64,
+    atlas_logged: bool,
+    /// Last frame's sprite counts.
+    pub stats: GlassStats,
+    /// Whether the last tick had the screen on the glass.
+    pub on_glass: bool,
+    /// Dropped sprites of the previous frame (to log the first drop only).
+    last_dropped: u32,
+    /// Logged that the host has no native bridge.
+    told_no_natives: bool,
+    /// The screen image (GLASS_W x GLASS_H RGBA8) and the hash of the frame
+    /// it was rasterized from.
+    pixels: Vec<u8>,
+    frame_hash: u64,
+    /// A copy of the last uploaded screen image: a frame whose pixels are
+    /// identical is not uploaded again.
+    uploaded: Vec<u8>,
+    /// Screen uploads since the last "N upload(s)" log line and its time.
+    uploads: u32,
+    uploads_at: f64,
+    /// Picture key of the uploaded screen image.
+    picture_key: Option<u64>,
+    /// Per-tile picture keys (tile mode). All `Some` while tile mode is on.
+    tile_keys: [Option<u64>; TILE_COUNT],
+    /// True while the screen is uploaded as tiles instead of one picture.
+    tile_mode: bool,
+    /// Small-dirty frames in a row (full mode waits before switching to tiles).
+    small_run: u32,
+    /// True when the host refused a screen picture: the atlas sprites remain.
+    picture_failed: bool,
+    told_picture: bool,
+    /// Draw ops of the screen the picture log line was written for.
+    told_ops: usize,
+    /// A frame may take this long to rasterize; past it the previous good
+    /// picture stays (tests shorten it).
+    raster_budget: Duration,
+    /// Frames kept back because rasterizing took longer than the budget.
+    pub budget_skips: u32,
+    /// Skipped frames in a row (reset when a frame goes up).
+    over_budget_run: u32,
+    /// Logged that a frame went over the raster budget.
+    told_budget: bool,
+    /// Logged that script sprites reached the warning level (atlas path).
+    told_sprites: bool,
+    /// Uploads the screen image (`picture_rgba` by default; tests substitute).
+    picture_upload: Option<Box<dyn Fn(&[u8]) -> Option<u64>>>,
+}
+
+impl Default for PhoneDisplay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhoneDisplay {
+    pub fn new() -> Self {
+        Self {
+            rt: -1,
+            ent: Handle::default(),
+            bound: false,
+            was: -1,
+            warm: 0,
+            checked_at: 0.0,
+            fails: 0,
+            atlas: None,
+            atlas_next: 0.0,
+            atlas_logged: false,
+            stats: GlassStats::default(),
+            on_glass: false,
+            last_dropped: 0,
+            told_no_natives: false,
+            pixels: Vec::new(),
+            frame_hash: u64::MAX,
+            uploaded: Vec::new(),
+            uploads: 0,
+            uploads_at: 0.0,
+            picture_key: None,
+            tile_keys: [None; TILE_COUNT],
+            tile_mode: false,
+            small_run: 0,
+            picture_failed: false,
+            told_picture: false,
+            told_ops: 0,
+            raster_budget: RASTER_BUDGET,
+            budget_skips: 0,
+            over_budget_run: 0,
+            told_budget: false,
+            told_sprites: false,
+            picture_upload: None,
+        }
+    }
+
+    /// True while our target is bound to the phone.
+    pub fn is_on_glass(&self) -> bool {
+        self.bound
+    }
+
+    /// Use `upload` instead of `picture_rgba` for the screen image (tests).
+    pub fn with_picture(mut self, upload: impl Fn(&[u8]) -> Option<u64> + 'static) -> Self {
+        self.picture_upload = Some(Box::new(upload));
+        self
+    }
+
+    /// Use `budget` as the raster time limit (tests).
+    pub fn with_raster_budget(mut self, budget: Duration) -> Self {
+        self.raster_budget = budget;
+        self
+    }
+
+    /// Change the raster time limit.
+    pub fn set_raster_budget(&mut self, budget: Duration) {
+        self.raster_budget = budget;
+    }
+
+    /// Pre-seed the atlas (tests: there is no VISE host to ask).
+    pub fn with_atlas(mut self, atlas: GameAtlas) -> Self {
+        self.atlas = Some(atlas);
+        self
+    }
+
+    /// One tick: `live` is true when an extension drew a screen this tick.
+    /// `frame` is the phone glass draw list (coordinates in display pixels,
+    /// `GLASS_W` x `GLASS_H`). Returns true when the screen is on the glass.
+    pub fn tick(&mut self, host: &ViseHost, now: f64, live: bool, frame: &SharedUi) -> bool {
+        if !live {
+            self.detach(host, now);
+            self.on_glass = false;
+            return false;
+        }
+        let (cmds, images, images_generation) = {
+            let f = frame.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                f.cmds.clone(),
+                if f.images.is_empty() { Vec::new() } else { f.images.clone() },
+                f.images_generation,
+            )
+        };
+        if cmds.is_empty() {
+            self.detach(host, now);
+            self.on_glass = false;
+            return false;
+        }
+        if !host.capabilities().native_invoke {
+            if !self.told_no_natives {
+                self.told_no_natives = true;
+                host.log(
+                    VISE_LOG_INFO,
+                    "phone display: the host has no native bridge (query_capability(\"natives\") is 0): no phone screen",
+                );
+            }
+            return false;
+        }
+        // Picture path (one sprite a frame, no sprite budget): rasterize the
+        // frame on the CPU, upload it as a game picture (`picture_rgba`
+        // replaces the picture of that name in place) and draw that picture
+        // full screen into the phone's target. Frames where only a few tiles
+        // change upload those tiles instead of the whole 3.3 MB image.
+        let mut picture: Option<GlassStats> = None;
+        if !self.picture_failed {
+            // The image list is part of the frame: a video frame replaces its
+            // image in place, so the generation has to change the hash too.
+            let hash = raster::frame_hash(&cmds)
+                ^ images_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if hash != self.frame_hash || self.picture_key.is_none() {
+                let started = Instant::now();
+                raster::render_into(&cmds, &images, GLASS_W, GLASS_H, &mut self.pixels);
+                let took = started.elapsed();
+                // Over the raster budget: keep the previous good picture and
+                // leave the hash alone so the frame is tried again next tick.
+                // A run of skipped frames ends: a screen that never moves is
+                // worse than one slow frame.
+                let over = took > self.raster_budget && self.picture_key.is_some();
+                let keep_previous = over && self.over_budget_run < MAX_BUDGET_SKIPS;
+                if keep_previous {
+                    self.budget_skips = self.budget_skips.saturating_add(1);
+                    self.over_budget_run = self.over_budget_run.saturating_add(1);
+                    if !self.told_budget {
+                        self.told_budget = true;
+                        host.log(
+                            VISE_LOG_INFO,
+                            &format!(
+                                "phone display: raster took {} ms (budget {} ms): keeping the previous picture",
+                                took.as_millis(),
+                                self.raster_budget.as_millis()
+                            ),
+                        );
+                    }
+                } else if over && !self.told_budget {
+                    self.told_budget = true;
+                    host.log(
+                        VISE_LOG_INFO,
+                        &format!(
+                            "phone display: raster took {} ms (budget {} ms) {MAX_BUDGET_SKIPS} frames in a row: uploading anyway",
+                            took.as_millis(),
+                            self.raster_budget.as_millis()
+                        ),
+                    );
+                }
+                if !keep_previous {
+                    self.frame_hash = hash;
+                    self.upload_changed_frame(host);
+                }
+            }
+            picture = self.draw_current(host, now, cmds.len());
+        }
+        let drawn = match picture {
+            Some(stats) => stats,
+            None => {
+                // Fallback: the UI kit atlas, one script sprite per piece.
+                if self.atlas.is_none() && now >= self.atlas_next {
+                    self.atlas_next = now + 0.5;
+                    match gameui().map(|ui| ui.game_atlas()) {
+                        Some(AtlasPoll::Ready(atlas)) => {
+                            host.log(
+                                VISE_LOG_INFO,
+                                &format!(
+                                    "phone display: UI kit atlas ready ({}x{}, {} font(s), {} shape(s))",
+                                    atlas.width,
+                                    atlas.height,
+                                    atlas.fonts.len(),
+                                    atlas.shapes.len()
+                                ),
+                            );
+                            self.atlas = Some(*atlas);
+                        }
+                        Some(AtlasPoll::Failed(why)) | Some(AtlasPoll::Unsupported(why)) => {
+                            if !self.atlas_logged {
+                                self.atlas_logged = true;
+                                host.log(
+                                    VISE_LOG_INFO,
+                                    &format!("phone display: no UI kit atlas yet ({why})"),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if self.atlas.is_none() {
+                    return false;
+                }
+                if !self.ensure(host, now) {
+                    return false;
+                }
+                let Some(atlas) = self.atlas.as_ref() else {
+                    return false;
+                };
+                draw(host, atlas, self.rt, &cmds)
+            }
+        };
+        self.stats = drawn;
+        if drawn.dropped > 0 && self.last_dropped == 0 {
+            host.log(
+                VISE_LOG_INFO,
+                &format!(
+                    "phone display: {} sprite(s) drawn, {} dropped (limit {SPRITE_BUDGET})",
+                    drawn.sprites, drawn.dropped
+                ),
+            );
+        }
+        self.last_dropped = drawn.dropped;
+        // VISE's own script-sprite counter (ABI 1.11): how close this frame is
+        // to the game's 400 and how many of them are not ours. Only the atlas
+        // path draws many sprites.
+        if picture.is_none() {
+            if let Some(b) = gameui().and_then(|ui| ui.sprite_budget()) {
+                if b.current >= b.warn_at && !self.told_sprites {
+                    self.told_sprites = true;
+                    host.log(
+                        VISE_LOG_INFO,
+                        &format!(
+                            "phone display: script sprites {}/{} this frame (warn {}): ours {}, other scripts {}, other sprite calls {}",
+                            b.current,
+                            b.cap,
+                            b.warn_at,
+                            drawn.sprites,
+                            b.current.saturating_sub(drawn.sprites),
+                            b.other
+                        ),
+                    );
+                }
+            }
+        }
+        if !self.bound {
+            self.warm += 1;
+            if self.warm >= WARM_FRAMES {
+                self.bind(host, now);
+            }
+        }
+        // How often the screen image is sent: a static screen uploads once,
+        // an animated one once per changed frame.
+        if now - self.uploads_at >= UPLOAD_LOG_S {
+            if self.uploads > 0 {
+                host.log(
+                    VISE_LOG_INFO,
+                    &format!(
+                        "phone display: {} screen upload(s) in the last {:.0} s",
+                        self.uploads, UPLOAD_LOG_S
+                    ),
+                );
+            }
+            self.uploads = 0;
+            self.uploads_at = now;
+        }
+        self.on_glass = true;
+        true
+    }
+}
+
+impl PhoneDisplay {
+    /// Free the target and give the phone its old one back.
+    pub fn detach(&mut self, host: &ViseHost, now: f64) {
+        if self.bound && !self.ent.is_null() {
+            let exists = native::call(
+                host,
+                native::DOES_ENTITY_EXIST,
+                NativeCall::new().handle(self.ent),
+            )
+            .map(|r| r.bool())
+            .unwrap_or(false);
+            if exists {
+                let back = if self.was > 0 { self.was } else { 0 };
+                let _ = native::call(
+                    host,
+                    native::UPDATE_RENDER_TARGET_ON_ENTITY,
+                    NativeCall::new().handle(self.ent).i32(0).i32(back),
+                );
+            }
+            host.log(VISE_LOG_INFO, "phone display: screen closed, phone target restored");
+        }
+        if self.rt >= 0 {
+            let _ = native::call(
+                host,
+                native::DEALLOCATE_RENDER_TARGET,
+                NativeCall::new().i32(self.rt),
+            );
+        }
+        if self.bound {
+            self.checked_at = now;
+        }
+        self.rt = -1;
+        self.fails = 0;
+        // The next screen is rasterized again, even if it looks the same.
+        self.frame_hash = u64::MAX;
+        self.tile_keys = [None; TILE_COUNT];
+        self.tile_mode = false;
+        self.small_run = 0;
+        self.picture_failed = false;
+        self.ent = Handle::default();
+        self.bound = false;
+        self.was = -1;
+        self.warm = 0;
+        self.stats = GlassStats::default();
+    }
+
+    /// Make sure a target exists and the phone entity is known; returns false
+    /// when the phone in the hand cannot be found or the target cannot be
+    /// allocated (a few tries, then give up for the session).
+    fn ensure(&mut self, host: &ViseHost, now: f64) -> bool {
+        if self.rt >= 0 && !self.ent.is_null() {
+            if self.bound && now - self.checked_at >= RECHECK_S {
+                // The phone object outlives the screen: closing and opening
+                // the phone again can leave the entity on another target while
+                // our state still says "bound". Check and put ours back.
+                self.checked_at = now;
+                if let Some(r) = native::call(
+                    host,
+                    native::GET_ENTITY_RENDER_TARGET_ID,
+                    NativeCall::new().handle(self.ent).i32(0),
+                ) {
+                    let current = r.i32();
+                    if current != self.rt {
+                        if current > 0 {
+                            self.was = current;
+                        }
+                        let _ = native::call(
+                            host,
+                            native::UPDATE_RENDER_TARGET_ON_ENTITY,
+                            NativeCall::new().handle(self.ent).i32(0).i32(self.rt),
+                        );
+                        host.log(
+                            VISE_LOG_INFO,
+                            &format!("phone display: the phone was on target {current}, put ours back"),
+                        );
+                    }
+                }
+            }
+            return true;
+        }
+        // The phone prop takes a few frames to come to hand after the phone
+        // opens: try for about half a second, then leave it for this opening.
+        if self.fails >= 30 {
+            return false;
+        }
+        let ent = find_phone(host);
+        let Some(ent) = ent else {
+            self.fails += 1;
+            if self.fails == 1 {
+                host.log(
+                    VISE_LOG_INFO,
+                    "phone display: the phone in the hand was not found (no glass screen)",
+                );
+            }
+            return false;
+        };
+        if self.rt < 0 {
+            let id = native::call(
+                host,
+                native::ALLOCATE_RENDER_TARGET,
+                NativeCall::new()
+                    .i32(GLASS_W as i32)
+                    .i32(GLASS_H as i32)
+                    .i32(28)
+                    .bool(false),
+            )
+            .map(|r| r.i32())
+            .unwrap_or(-1);
+            if id < 0 {
+                self.fails += 1;
+                host.log(
+                    VISE_LOG_INFO,
+                    &format!("phone display: no render target for the phone ({id})"),
+                );
+                return false;
+            }
+            self.rt = id;
+        }
+        self.ent = ent;
+        true
+    }
+
+    /// Bind our target to the phone entity.
+    fn bind(&mut self, host: &ViseHost, now: f64) {
+        let was = native::call(
+            host,
+            native::GET_ENTITY_RENDER_TARGET_ID,
+            NativeCall::new().handle(self.ent).i32(0),
+        )
+        .map(|r| r.i32())
+        .unwrap_or(-1);
+        self.was = if was != self.rt { was } else { -1 };
+        let status = native::call(
+            host,
+            native::UPDATE_RENDER_TARGET_ON_ENTITY,
+            NativeCall::new().handle(self.ent).i32(0).i32(self.rt),
+        );
+        self.checked_at = now;
+        self.bound = status.is_some();
+        if self.bound {
+            host.log(
+                VISE_LOG_INFO,
+                &format!(
+                    "phone display: drawing on the phone glass (render target {})",
+                    self.rt
+                ),
+            );
+        } else {
+            host.log(
+                VISE_LOG_INFO,
+                &format!("phone display: binding render target {} failed", self.rt),
+            );
+        }
+    }
+}
+
+/// Jenkins One-At-A-Time (RAGE `joaat`), lower-cased first: the texture hash
+/// of a picture inserted under a name.
+pub fn joaat(text: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for b in text.bytes() {
+        hash = hash.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+mod debug;
+mod draw;
+mod painter;
+mod tiles;
+mod upload;
+#[cfg(test)]
+mod tests;
+
+use draw::find_phone;
+use painter::draw;
+
+pub use debug::PhoneDebug;
+pub use tiles::Tiles;

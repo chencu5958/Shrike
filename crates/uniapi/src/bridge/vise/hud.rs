@@ -158,7 +158,10 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApiV1) {
                 from,
                 to,
                 direction,
+                rounding: _,
             } => {
+                // The host's gradient has no rounding: a rounded gradient is
+                // drawn square here (the phone display rasterizes it round).
                 if !has_110 {
                     continue;
                 }
@@ -474,7 +477,7 @@ mod tests {
             f.rect(1.0, 2.0, 3.0, 4.0, white, 5.0);
             f.rect_outline(1.0, 2.0, 3.0, 4.0, white, 2.0, 1.5);
             f.line(0.0, 0.0, 10.0, 20.0, white, 2.0);
-            f.gradient_rect(0.0, 0.0, 10.0, 10.0, white, white, GRADIENT_VERTICAL);
+            f.gradient_rect(0.0, 0.0, 10.0, 10.0, white, white, GRADIENT_VERTICAL, 0.0);
             f.text(5.0, 6.0, "hi", 14.0, white, ALIGN_LEFT, WEIGHT_REGULAR);
             f.text_max(5.0, 6.0, "abcdef", 14.0, white, ALIGN_LEFT, WEIGHT_REGULAR, 45.0);
             f.push_clip(0.0, 0.0, 100.0, 50.0);

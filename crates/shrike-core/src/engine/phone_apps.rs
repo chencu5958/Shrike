@@ -1,0 +1,143 @@
+//! The phone side of the runtime: the active app, keys, typed text, text
+//! focus, app tiles and the glass frame the apps draw into.
+
+use super::*;
+
+impl<H: Host> Engine<H> {
+    /// True while Core's own app screen is considered open (set by a phone tap).
+    pub fn phone_open(&self) -> bool {
+        self.phone.tapped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What the host last reported for the game phone (open flag + rect).
+    pub fn phone_state(&self) -> PhoneState {
+        PhoneState {
+            open: self.phone.is_open(),
+            rect: self.phone.rect(),
+        }
+    }
+
+    /// The phone tile was tapped: open the app screen for a few seconds.
+    pub fn phone_tapped(&mut self) {
+        self.phone_until = self.now + 6.0;
+        self.phone
+            .tapped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.phone.set_active(phone::CORE_APP);
+        self.phone.add_taps(phone::CORE_APP, 1);
+    }
+
+    /// The app whose screen is up on the phone (`None`: the home is showing).
+    pub fn phone_active(&self) -> Option<String> {
+        self.phone.active()
+    }
+
+    /// Close the app screen and return to the phone home (the phone stays
+    /// open). The host calls this when the phone's Back is pressed.
+    pub fn phone_close_app(&mut self) {
+        self.phone.clear_active();
+    }
+
+    /// (host tile name, label) of the app `id`, for the host's phone shell.
+    pub fn phone_tile(&self, id: &str) -> Option<(String, String)> {
+        self.phone.tile_of(id)
+    }
+
+    /// The phone display's draw list (filled by the apps' draw callbacks).
+    pub fn phone_glass(&self) -> ui::SharedUi {
+        self.phone.glass_frame()
+    }
+
+    /// True when the last tick drew a screen on the phone display.
+    pub fn phone_glass_live(&self) -> bool {
+        self.phone.is_live()
+    }
+
+    /// Raw keys pressed since the last tick (Win32 VK codes) for the app
+    /// screen. Core owns the key policy: it maps the keys with the active
+    /// app's [`phone::AppKeys`] and records whether that app takes the phone's
+    /// navigation keys (the host then switches the game's own phone controls
+    /// off). An app on [`phone::AppKeys::Game`] (or no app screen) leaves the
+    /// phone's own navigation alone and gets no keys.
+    pub fn phone_raw_keys(&mut self, vks: &[u32]) {
+        let mode = self
+            .phone
+            .active()
+            .map(|id| self.phone.app_keys(&id).unwrap_or_default())
+            .unwrap_or(phone::AppKeys::Game);
+        match mode {
+            phone::AppKeys::Game => {
+                self.phone.set_nav_override(false);
+                let _ = self.phone.take_keys();
+            }
+            phone::AppKeys::App(map) => {
+                self.phone.set_nav_override(true);
+                let mut mask = 0u32;
+                for vk in vks {
+                    if let Some(bit) = map.action(*vk) {
+                        mask |= bit;
+                    }
+                }
+                if mask != 0 {
+                    self.phone.push_keys(mask);
+                }
+            }
+        }
+    }
+
+    /// Characters typed on the host keyboard for the phone apps
+    /// (`shrike.phone.text()`).
+    pub fn phone_typed(&mut self, text: &str) {
+        self.phone.push_typed(text);
+    }
+
+    /// True while the active app takes the phone's navigation keys (the host
+    /// switches the game's own phone controls off every tick).
+    pub fn phone_nav_override(&self) -> bool {
+        self.phone.nav_override()
+    }
+
+    /// The active app has a text field focused (`shrike.phone.textFocus`):
+    /// the host keeps Backspace for the field instead of closing the screen.
+    pub fn phone_text_focus(&mut self, on: bool) {
+        self.phone.set_text_focus(on);
+    }
+
+    /// True while the active app has a text field focused.
+    pub fn phone_text_focused(&self) -> bool {
+        self.phone.text_focused()
+    }
+
+    /// Advance Core by `dt` seconds. The host advances the game world separately.
+    /// Phone apps: register the tiles the host does not have yet and take the
+    /// launches of the registered ones into the app's tap counter.
+    pub(super) fn poll_phone_apps(&mut self) {
+        let pending: Vec<(String, String, String, bool)> = {
+            let apps = self.phone.apps.lock().unwrap_or_else(|e| e.into_inner());
+            apps.iter()
+                .filter(|a| a.name != phone::CORE_APP)
+                .map(|a| (a.id.clone(), a.name.clone(), a.label.clone(), !a.tile))
+                .collect()
+        };
+        for (id, name, label, needs_tile) in pending {
+            if needs_tile {
+                if !self.host.phone_tile_add(&name, &label) {
+                    continue;
+                }
+                {
+                    let mut apps = self.phone.apps.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(app) = apps.iter_mut().find(|a| a.id == id) {
+                        app.tile = true;
+                    }
+                }
+                self.log(format!("phone app tile added: {label}"));
+            }
+            let taps = self.host.phone_tile_poll(&name);
+            if taps > 0 {
+                // A launch puts this app's screen up (switching from any other).
+                self.phone.set_active(&id);
+                self.phone.add_taps(&id, taps);
+            }
+        }
+    }
+}

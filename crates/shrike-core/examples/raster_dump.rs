@@ -70,6 +70,7 @@ fn main() {
                 from: Color::rgba(f(op, "r0", 0.0), f(op, "g0", 0.0), f(op, "b0", 0.0), f(op, "a0", 1.0)),
                 to: Color::rgba(f(op, "r1", 0.0), f(op, "g1", 0.0), f(op, "b1", 0.0), f(op, "a1", 1.0)),
                 direction: f(op, "dir", 0.0) as i32,
+                rounding: f(op, "rad", 0.0),
             }),
             "text" => cmds.push(DrawCmd::Text {
                 x: f(op, "x", 0.0),

@@ -1,0 +1,348 @@
+var shrike = (function () {
+  var ticks = [];
+  var apps = [];
+  var cur = "";
+  var lastActive = "";
+  // shrike.onResume callbacks and the bus subscriptions: ext -> pattern -> [fn].
+  var resumes = [];
+  var busSubs = {};
+  function busMatch(pattern, key) {
+    if (pattern === key) return true;
+    if (pattern.slice(-2) === ".*") {
+      var prefix = pattern.slice(0, -1);
+      return key.length > prefix.length && key.indexOf(prefix) === 0;
+    }
+    return false;
+  }
+  // Hand this extension its waiting bus events (called inside its tick / draw).
+  function deliverBus() {
+    var raw = __shrike_bus_take(cur);
+    if (!raw || raw === "[]") return;
+    var mine = busSubs[cur];
+    if (!mine) return;
+    var evs = JSON.parse(raw);
+    for (var i = 0; i < evs.length; i++) {
+      var ev = evs[i];
+      for (var p in mine) {
+        if (!busMatch(p, ev.key)) continue;
+        var list = mine[p];
+        for (var j = 0; j < list.length; j++) {
+          try { list[j](ev.key, ev.value, ev.from); } catch (e) { __shrike_log("bus handler error: " + e); }
+        }
+      }
+    }
+  }
+  // Phone app keys: `shrike.phone.app(id, label, draw, options)`.
+  // options.keys: omitted / true / "app" -> the app takes the phone's
+  // navigation keys (arrows + Enter by default); false / "game" -> the phone's
+  // own navigation is left alone (null here); an object replaces individual
+  // bindings ({ up: "w", down: "s", ... }, a VK code, a key name, or false).
+  var VK_BY_NAME = {
+    up: 38, arrowup: 38, down: 40, arrowdown: 40, left: 37, arrowleft: 37,
+    right: 39, arrowright: 39, enter: 13, return: 13, space: 32, spacebar: 32,
+    esc: 27, escape: 27, backspace: 8, tab: 9, shift: 16, ctrl: 17, control: 17,
+    alt: 18, backquote: 192, minus: 189, equal: 187, bracketleft: 219,
+    bracketright: 221, backslash: 220, semicolon: 186, quote: 222, comma: 188,
+    period: 190, slash: 191
+  };
+  for (var fk = 1; fk <= 12; fk++) VK_BY_NAME["f" + fk] = 111 + fk;
+  var KEY_ACTIONS = ["up", "down", "left", "right", "accept", "back"];
+  var DEFAULT_KEYS = [38, 40, 37, 39, 13, 0];
+
+  function keyCode(spec) {
+    if (spec === false || spec === null || spec === undefined) return 0;
+    if (typeof spec === "number") {
+      var n = Math.floor(spec);
+      return (n > 0 && n < 256) ? n : 0;
+    }
+    var name = String(spec).toLowerCase();
+    var hit = VK_BY_NAME[name];
+    if (typeof hit === "number") return hit;
+    if (name.length === 1) {
+      var c = name.charCodeAt(0);
+      if (c >= 97 && c <= 122) return c - 32;
+      if (c >= 48 && c <= 57) return c;
+    }
+    return 0;
+  }
+
+  // null: leave the phone's own navigation alone ("game"); an array of six
+  // Win32 VK codes: take the phone's navigation keys with that map.
+  function phoneKeyMap(options) {
+    var spec = (options && typeof options === "object") ? options.keys : undefined;
+    if (spec === false || spec === "game" || spec === "none") return null;
+    var map = DEFAULT_KEYS.slice();
+    if (spec && typeof spec === "object") {
+      for (var i = 0; i < KEY_ACTIONS.length; i++) {
+        if (spec[KEY_ACTIONS[i]] !== undefined) map[i] = keyCode(spec[KEY_ACTIONS[i]]);
+      }
+    }
+    return map;
+  }
+  return {
+    log: function (m) { __shrike_log(String(m)); },
+    emit: function (n, p) { __shrike_emit(String(n), JSON.stringify(p === undefined ? null : p)); },
+    command: function (c) { __shrike_command(JSON.stringify(c)); },
+    toast: function (m, kind) {
+      __shrike_toast(String(m), (kind === undefined || kind === null) ? "" : String(kind));
+    },
+    onTick: function (f) { ticks.push({ name: cur, fn: f }); },
+    // True while the game's pause menu (ESC) is open and this extension is
+    // paused with it (no `background` capability granted for what it does).
+    paused: function () { return __shrike_paused(); },
+    // Called when the pause menu closes and the extension is running again.
+    onResume: function (f) { if (typeof f === "function") resumes.push(f); },
+    now: function () { return __shrike_now(); },
+    profile: function (name, fn) {
+      return function (dt) {
+        __shrike_span_begin(String(name));
+        try { return fn.call(this, dt); } finally { __shrike_span_end(); }
+      };
+    },
+    spanBegin: function (name) { __shrike_span_begin(String(name)); },
+    spanEnd: function () { __shrike_span_end(); },
+    debug: {
+      metric: function (section, name, value, unit) {
+        __shrike_debug_metric(
+          String(section),
+          String(name),
+          Number(value),
+          (unit === undefined || unit === null) ? "" : String(unit)
+        );
+      },
+      note: function (section, text) {
+        __shrike_debug_note(String(section), String(text));
+      }
+    },
+    ui: {
+      rect: function (x, y, w, h, r, g, b, a, rounding) {
+        __shrike_ui_rect([x, y, w, h, r, g, b, a, rounding || 0]);
+      },
+      rectOutline: function (x, y, w, h, r, g, b, a, rounding, thickness) {
+        __shrike_ui_outline([x, y, w, h, r, g, b, a, rounding || 0, thickness || 1]);
+      },
+      line: function (x1, y1, x2, y2, r, g, b, a, thickness) {
+        __shrike_ui_line([x1, y1, x2, y2, r, g, b, a, thickness || 1]);
+      },
+      gradient: function (x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, dir, rounding) {
+        __shrike_ui_gradient([x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, dir || 0, rounding || 0]);
+      },
+      clip: function (x, y, w, h) {
+        __shrike_ui_clip([x, y, w, h]);
+      },
+      unclip: function () { __shrike_ui_unclip(); },
+      text: function (x, y, t, size, r, g, b, a, align, weight) {
+        __shrike_ui_text([x, y, size, r, g, b, a, align || 0, weight || 0], String(t));
+      },
+      textMax: function (x, y, t, size, r, g, b, a, align, weight, maxWidth) {
+        __shrike_ui_text_max([x, y, size, r, g, b, a, align || 0, weight || 0, maxWidth || 0], String(t));
+      },
+      viewport: function () { return __shrike_ui_viewport(); },
+      // A video frame (shrike.phone.video): the frame for the current time is
+      // uploaded to the display only when it changes.
+      image: function (id, x, y, w, h, a) {
+        __shrike_ui_image(String(id), x, y, w, h, (a === undefined || a === null) ? 1 : a);
+      },
+      // A picture file (png/jpg/... — an absolute path, a name in this
+      // extension's assets, or a file in the package's textures/media): decoded
+      // once per file change into the display's image list under `id`, then
+      // drawn like a video frame. `maxSide` caps the decoded size (512 default).
+      picture: function (id, file, x, y, w, h, a, maxSide) {
+        __shrike_ui_picture(String(id), String(file), [x, y, w, h,
+          (a === undefined || a === null) ? 1 : a, Number(maxSide) || 0]);
+      },
+      layout: function (json) { return __shrike_ui_layout(String(json)); },
+      measureText: function (t, size, weight) { return __shrike_ui_measure(String(t), Number(size), Number(weight) || 0); }
+    },
+    phone: {
+      open: function () { return __shrike_phone_open(); },
+      isOpen: function () { return __shrike_phone_live(); },
+      screenRect: function () { return __shrike_phone_rect(); },
+      screenPixels: function () {
+        var r = __shrike_phone_rect();
+        var v = __shrike_ui_viewport();
+        return [
+          Math.round(r[0] * v[0]),
+          Math.round(r[1] * v[1]),
+          Math.round(r[2] * v[0]),
+          Math.round(r[3] * v[1])
+        ];
+      },
+      // The phone display's size in pixels (the drawing area of `app`).
+      size: function () { return __shrike_phone_size(); },
+      // Navigation keys pressed since the last tick, as names ("up", "down",
+      // "left", "right", "accept", "back"). The host takes these from the
+      // game's own phone navigation while an app screen is up.
+      keys: function () { return __shrike_phone_keys(); },
+      // Characters typed on the keyboard since the last call: printable ASCII
+      // (Shift gives capitals and symbols) plus "\b" for Backspace. Letters and
+      // digits never steal the phone's navigation keys (those are arrows +
+      // Enter), so an app can read both.
+      text: function () { return __shrike_phone_text(); },
+      // The app has a text field focused: Backspace edits it and the phone's
+      // Back event no longer closes the app screen (the app leaves the field
+      // itself, e.g. with the left key). Call it every draw while focused.
+      textFocus: function (on) { __shrike_phone_text_focus(!!on); },
+      // Video: a 1-bit frame file from this extension's assets folder
+      // (`assets/<file>`). Playback starts at once, looping.
+      video: function (id, file) {
+        var text = __shrike_phone_video(cur, String(id), String(file));
+        return text ? JSON.parse(text) : null;
+      },
+      videoState: function (id) {
+        var text = __shrike_phone_video_state(String(id));
+        return text ? JSON.parse(text) : null;
+      },
+      videoControl: function (id, action, value) {
+        __shrike_phone_video_control(String(id), String(action), Number(value) || 0);
+      },
+      // Audio: an mp3/wav file from this extension's assets folder, played
+      // through the default output device.
+      audio: function (id, file) {
+        var text = __shrike_phone_audio(cur, String(id), String(file));
+        return text ? JSON.parse(text) : null;
+      },
+      audioState: function (id) {
+        var text = __shrike_phone_audio_state(String(id));
+        return text ? JSON.parse(text) : null;
+      },
+      // Spectrum bands (0..1) of the open file, for audio visualizers.
+      audioBands: function (id, count) {
+        var text = __shrike_phone_audio_bands(String(id), Number(count) || 16);
+        return text ? JSON.parse(text) : [];
+      },
+      audioControl: function (id, action, value) {
+        __shrike_phone_audio_control(String(id), String(action), Number(value) || 0);
+      },
+      // Register an app: a tile `label` on the phone home grid plus `draw(w, h, taps)`,
+      // called every tick with the display size and the tile launches since the last
+      // tick. Inside `draw` the ordinary shrike.ui.* calls go to the phone display
+      // instead of the overlay. Returning without drawing closes the screen.
+      // Close the active app's screen: back to the phone home.
+      close: function () { __shrike_phone_close(); },
+      app: function (id, label, draw, options) {
+        var sid = String(id);
+        var text = (label === undefined || label === null) ? "" : String(label);
+        apps.push({ id: sid, label: text, draw: draw, ext: cur });
+        __shrike_phone_app(sid, text, phoneKeyMap(options));
+      }
+    },
+    // HTTP: requests run on their own thread (WinHTTP) and are polled from the
+    // ticks. `request(id, { url, method, headers, body, save })` starts one,
+    // replacing an earlier request with the same id; `save: "name"` streams
+    // the body to <package>/textures/media/cache/<name> and `state().path`
+    // reports where it went. `state(id)` is null or
+    // { state: "pending"|"done"|"error", ok, status, size, path, type, error }.
+    http: {
+      request: function (id, opts) {
+        var o = opts || {};
+        var body = (o.body === undefined || o.body === null) ? "" : String(o.body);
+        var method = o.method ? String(o.method) : (body !== "" ? "POST" : "GET");
+        return __shrike_http_request(String(id), JSON.stringify({
+          url: String(o.url || ""),
+          method: method,
+          headers: o.headers || {},
+          body: body,
+          save: o.save ? String(o.save) : "",
+          timeoutMs: Number(o.timeoutMs) || 0
+        }));
+      },
+      state: function (id) {
+        var text = __shrike_http_state(String(id));
+        return text ? JSON.parse(text) : null;
+      },
+      text: function (id) { return __shrike_http_text(String(id)); },
+      release: function (id) { __shrike_http_release(String(id)); }
+    },
+    // The app bus: opt-in only. `publish(key, value)` keeps the latest value
+    // for others to `get(key)`; `emit(key, value)` sends a one-shot event to
+    // the extensions that `on(pattern, fn)` subscribed to. Only the keys the
+    // manifest lists under "bus" are allowed (publish keys under the
+    // extension's own namespace); a value nobody publishes simply is not there.
+    bus: {
+      publish: function (key, value) {
+        var err = __shrike_bus_publish(cur, String(key), JSON.stringify(value === undefined ? null : value));
+        if (err) { __shrike_log("bus: " + err); return false; }
+        return true;
+      },
+      emit: function (key, value) {
+        var err = __shrike_bus_emit(cur, String(key), JSON.stringify(value === undefined ? null : value));
+        if (err) { __shrike_log("bus: " + err); return false; }
+        return true;
+      },
+      get: function (key) {
+        var text = __shrike_bus_get(cur, String(key));
+        return text ? JSON.parse(text) : null;
+      },
+      on: function (pattern, fn) {
+        if (typeof fn !== "function") return function () {};
+        var p = String(pattern);
+        var err = __shrike_bus_subscribe(cur, p);
+        if (err) { __shrike_log("bus: " + err); return function () {}; }
+        var mine = busSubs[cur] || (busSubs[cur] = {});
+        (mine[p] || (mine[p] = [])).push(fn);
+        return function () {
+          var list = mine[p];
+          if (!list) return;
+          var i = list.indexOf(fn);
+          if (i >= 0) list.splice(i, 1);
+          if (!list.length) { delete mine[p]; __shrike_bus_unsubscribe(cur, p); }
+        };
+      }
+    },
+    _enter: function (name) { cur = name; },
+    _count: function () { return ticks.length; },
+    _tick: function (dt) {
+      for (var i = 0; i < ticks.length; i++) {
+        var t = ticks[i];
+        // Paused with the game's menu open and no background capability: idle.
+        if (!__shrike_ext_runs(t.name)) continue;
+        var prev = cur;
+        cur = t.name;
+        __shrike_ext_begin(t.name);
+        try {
+          deliverBus();
+          t.fn(dt);
+        } catch (e) { __shrike_log("tick error: " + e); } finally { __shrike_ext_end(); cur = prev; }
+      }
+    },
+    _phoneTick: function () {
+      // Only the app whose screen is up draws (the phone's active app). Its
+      // callback gets the launches since the last tick and `opened` (true on
+      // the first tick of this opening). Drawing nothing closes the screen
+      // and returns to the phone home.
+      var size = __shrike_phone_size();
+      var active = __shrike_phone_active();
+      if (active === "") { lastActive = ""; return; }
+      var opened = active !== lastActive;
+      lastActive = active;
+      for (var i = 0; i < apps.length; i++) {
+        var a = apps[i];
+        if (a.id !== active) continue;
+        // Paused with the menu open: keep the last frame on the glass and do
+        // not call draw (so the screen stays "live" as it was).
+        if (!__shrike_ext_runs(a.ext || "")) return;
+        var taps = __shrike_phone_taps(a.id);
+        var before = __shrike_phone_ops();
+        var prev = cur;
+        cur = a.ext || prev;
+        __shrike_ext_begin("phone:" + a.id);
+        try {
+          deliverBus();
+          if (typeof a.draw === "function") a.draw(size[0], size[1], taps, opened);
+        } catch (e) {
+          __shrike_log("phone app " + a.id + " error: " + e);
+        } finally { __shrike_ext_end(); cur = prev; }
+        if (__shrike_phone_ops() === before) {
+          __shrike_phone_done(a.id);
+          lastActive = "";
+        }
+      }
+    },
+    _resumed: function () {
+      for (var i = 0; i < resumes.length; i++) {
+        try { resumes[i](); } catch (e) { __shrike_log("onResume error: " + e); }
+      }
+    }
+  };
+})();

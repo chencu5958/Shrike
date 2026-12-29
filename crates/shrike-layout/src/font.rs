@@ -16,7 +16,51 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 
 /// The font file (HarmonyOS Sans, variable; see `assets/fonts/README.md`).
-pub static FONT_BYTES: &[u8] = include_bytes!("../../shrike-core/assets/fonts/HarmonyOS_Sans.ttf");
+/// It only carries the ASCII face (342 KB): the plugin binary and the wasm
+/// preview stay small.
+pub static FONT_BYTES: &[u8] = include_bytes!("../../shrike-common/assets/fonts/HarmonyOS_Sans.ttf");
+
+/// The optional CJK face, loaded at run time by [`load_fallback`]: a
+/// HarmonyOS Sans SC subset (GB2312 + punctuation, ~4.4 MB) that the package
+/// ships in its asset tier (`textures/media/fonts/`, which VISE does not count
+/// against the 32 MiB core payload). Without it, glyphs missing from the
+/// embedded face draw nothing (the browser preview stays ASCII only).
+static FALLBACK: OnceLock<Option<[FontRef<'static>; 3]>> = OnceLock::new();
+
+/// Load the CJK fallback face from `path` (a TrueType file). Returns true when
+/// the file was read and parsed; the faces are installed once per process.
+pub fn load_fallback(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let Ok(faces) = faces_from(Box::leak(bytes.into_boxed_slice())) else { return false };
+    FALLBACK.set(Some(faces)).is_ok()
+}
+
+/// Whether a CJK fallback face is installed (for diagnostics / tests).
+pub fn has_fallback() -> bool {
+    matches!(FALLBACK.get(), Some(Some(_)))
+}
+
+/// One variable face as the three styles, or an error when it is not a font.
+fn faces_from(bytes: &'static [u8]) -> Result<[FontRef<'static>; 3], ()> {
+    let plain = FontRef::try_from_slice(bytes).map_err(|_| ())?;
+    let mut bold = plain.clone();
+    let _ = bold.set_variation(b"wght", 700.0);
+    Ok([plain.clone(), bold, plain])
+}
+
+fn fallback_face(style: Style) -> Option<&'static FontRef<'static>> {
+    FALLBACK.get()?.as_ref().map(|f| &f[style.code() as usize])
+}
+
+/// The face that has `ch`: the embedded ASCII face first, else the fallback.
+fn face_for(style: Style, ch: char) -> Option<&'static FontRef<'static>> {
+    if let Some(font) = face(style) {
+        if font.glyph_id(ch).0 != 0 {
+            return Some(font);
+        }
+    }
+    fallback_face(style)
+}
 
 /// Which face of the one font to draw with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,8 +133,8 @@ pub fn cap_ratio() -> f32 {
 
 /// Pixels the pen moves on for `code` at `size_px` in `style`.
 pub fn advance(style: Style, code: u32, size_px: f32) -> f32 {
-    let Some(font) = face(style) else { return 0.0 };
     let Some(ch) = char::from_u32(code) else { return 0.0 };
+    let Some(font) = face_for(style, ch) else { return 0.0 };
     let id = font.glyph_id(ch);
     if id.0 == 0 {
         return 0.0;
@@ -152,8 +196,8 @@ fn cache() -> &'static Mutex<HashMap<(u8, u32, u32), Arc<Glyph>>> {
 }
 
 fn raster_glyph(style: Style, code: u32, size: f32) -> Option<Glyph> {
-    let font = face(style)?;
     let ch = char::from_u32(code)?;
+    let font = face_for(style, ch)?;
     let id = font.glyph_id(ch);
     if id.0 == 0 {
         return None;
@@ -200,9 +244,30 @@ mod tests {
         assert!((0.70..=0.74).contains(&cap_ratio()), "cap ratio {}", cap_ratio());
         assert!(advance(Style::Plain, 'A' as u32, 32.0) > 5.0);
         assert!(advance(Style::Plain, ' ' as u32, 32.0) > 0.0);
-        assert_eq!(advance(Style::Plain, '中' as u32, 32.0), 0.0);
+        // Old Italic: in neither the embedded face nor the CJK subset.
+        assert_eq!(advance(Style::Plain, '\u{10300}' as u32, 32.0), 0.0);
         assert!(glyph(Style::Plain, ' ' as u32, 32.0).is_none());
         assert!(glyph(Style::Plain, 'A' as u32, 0.0).is_none());
+    }
+
+    #[test]
+    fn the_cjk_fallback_is_loaded_from_the_package_asset_tier() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/shrike/textures/media/fonts/HarmonyOS_Sans_SC.ttf");
+        if !path.is_file() {
+            return; // the subset is not in this checkout: skip
+        }
+        assert!(load_fallback(&path), "the SC subset parses");
+        assert!(has_fallback());
+        assert!(advance(Style::Plain, '中' as u32, 32.0) > 20.0, "CJK glyph has an advance");
+        assert!(advance(Style::Bold, '中' as u32, 32.0) > 20.0, "bold CJK too");
+        let g = glyph(Style::Plain, '中' as u32, 32.0).expect("a rasterized CJK glyph");
+        assert!(g.w >= 16 && g.h >= 16, "{}x{}", g.w, g.h);
+        assert!(g.mask.iter().any(|&b| b > 128), "the mask has ink");
+        // ASCII still comes from the embedded face.
+        assert!(advance(Style::Plain, 'A' as u32, 32.0) > 5.0);
+        // and a char in neither face stays empty.
+        assert_eq!(advance(Style::Plain, '\u{10300}' as u32, 32.0), 0.0);
     }
 
     #[test]

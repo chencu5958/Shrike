@@ -92,7 +92,8 @@
 					g.addColorStop(0, rgba(o.r0, o.g0, o.b0, o.a0));
 					g.addColorStop(1, rgba(o.r1, o.g1, o.b1, o.a1));
 					ctx.fillStyle = g;
-					ctx.fillRect(o.x, o.y, o.w, o.h);
+					roundedPath(ctx, o.x, o.y, o.w, o.h, o.rad || 0);
+					ctx.fill();
 					break;
 				}
 				case "text": {

@@ -1,0 +1,400 @@
+use super::*;
+
+#[test]
+fn phone_app_draws_its_screen_on_the_phone_display() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "phone-test",
+            r#"
+            var open = false;
+            shrike.phone.app("test", "Test App (TS)", function (w, height, taps) {
+              if (taps > 0) open = !open;
+              if (!open) return;
+              shrike.ui.rect(0, 0, w, height, 0.1, 0.2, 0.3, 1, 12);
+              shrike.ui.text(10, 20, "on the glass " + taps, 20, 1, 1, 1, 1, 0, 0);
+            });
+            "#,
+        )
+        .unwrap();
+
+    // First tick: the tile is registered on the phone home grid; no screen.
+    engine.tick(0.1);
+    assert_eq!(engine.host().tile_labels(), vec!["Test App (TS)"]);
+    assert!(!engine.phone_glass_live());
+
+    // Tap the tile: the app draws its screen on the phone display.
+    engine.host_mut().tap_tile("shrike_test");
+    engine.tick(0.1);
+    assert!(engine.phone_glass_live());
+    {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        assert!(g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Rect { x, y, w, h, rounding, .. }
+            if *x == 0.0 && *y == 0.0 && *w == 690.0 && *h == 1206.0 && *rounding == 12.0)));
+        assert!(g
+            .cmds
+            .iter()
+            .any(|c| matches!(c, ui::DrawCmd::Text { text, .. } if text == "on the glass 1")));
+    }
+    // None of the screen goes to the overlay frame.
+    {
+        let frame = engine.ui_frame();
+        let f = frame.lock().unwrap();
+        assert!(!f.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Rect { w, .. } if *w == 690.0)));
+        assert!(!f
+            .cmds
+            .iter()
+            .any(|c| matches!(c, ui::DrawCmd::Text { text, .. } if text.starts_with("on the glass"))));
+    }
+    // Next tick without a tap: the screen stays.
+    engine.tick(0.1);
+    assert!(engine.phone_glass_live());
+
+    // Tap again: the app closes its screen.
+    engine.host_mut().tap_tile("shrike_test");
+    engine.tick(0.1);
+    assert!(!engine.phone_glass_live());
+
+    // Core's own tile ("shrike_core") feeds its app through phone_tapped().
+    engine
+        .load_extension(
+            "core-app",
+            r#"shrike.phone.app("shrike_core", "Shrike Core (TS)", function (w, height, taps) {
+              if (taps > 0) shrike.ui.text(1, 2, "core tile", 12, 1, 1, 1, 1, 0, 0);
+            });"#,
+        )
+        .unwrap();
+    engine.phone_tapped();
+    engine.tick(0.1);
+    let glass = engine.phone_glass();
+    let g = glass.lock().unwrap();
+    assert!(g
+        .cmds
+        .iter()
+        .any(|c| matches!(c, ui::DrawCmd::Text { text, .. } if text == "core tile")));
+}
+
+#[test]
+fn a_launch_switches_the_phone_screen_and_closing_the_phone_returns_to_the_home() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "apps",
+            r#"
+            shrike.phone.app("one", "One (TS)", function (w, height, taps, opened) {
+              if (opened) shrike.ui.text(1, 2, "one opened", 12, 1, 1, 1, 1, 0, 0);
+              shrike.ui.text(1, 30, "one taps " + taps, 12, 1, 1, 1, 1, 0, 0);
+            });
+            shrike.phone.app("two", "Two (TS)", function (w, height, taps, opened) {
+              if (opened) shrike.ui.text(1, 2, "two opened", 12, 1, 1, 1, 1, 0, 0);
+              shrike.ui.text(1, 30, "two taps " + taps, 12, 1, 1, 1, 1, 0, 0);
+            });
+            shrike.phone.app("closer", "Closer (TS)", function (w, height, taps, opened) {
+              if (!opened && taps > 0) { shrike.phone.close(); return; }
+              shrike.ui.text(1, 2, "closer screen", 12, 1, 1, 1, 1, 0, 0);
+            });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+    assert!(!engine.phone_glass_live(), "no screen before a launch");
+
+    fn texts<H: crate::api::Host>(engine: &Engine<H>) -> Vec<String> {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        g.cmds
+            .iter()
+            .filter_map(|c| match c {
+                ui::DrawCmd::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Tap One: only One draws, and it is told this is a fresh opening.
+    engine.host_mut().tap_tile("shrike_one");
+    engine.tick(0.1);
+    let t = texts(&engine);
+    assert!(t.iter().any(|s| s == "one opened"), "{t:?}");
+    assert!(!t.iter().any(|s| s.starts_with("two")), "{t:?}");
+    assert_eq!(engine.phone_active().as_deref(), Some("one"));
+
+    // Next tick: not opened again, no taps.
+    engine.tick(0.1);
+    let t = texts(&engine);
+    assert!(t.iter().any(|s| s == "one taps 0"), "{t:?}");
+    assert!(!t.iter().any(|s| s == "one opened"));
+
+    // Tap One again: the tap reaches the app.
+    engine.host_mut().tap_tile("shrike_one");
+    engine.tick(0.1);
+    assert!(texts(&engine).iter().any(|s| s == "one taps 1"));
+
+    // Launch Two: the screen switches, One is not drawn any more.
+    engine.host_mut().tap_tile("shrike_two");
+    engine.tick(0.1);
+    let t = texts(&engine);
+    assert!(t.iter().any(|s| s == "two opened"), "{t:?}");
+    assert!(!t.iter().any(|s| s.starts_with("one")), "{t:?}");
+    assert_eq!(engine.phone_active().as_deref(), Some("two"));
+
+    // Closing the phone drops the screen; reopening shows the home grid.
+    engine
+        .host_mut()
+        .set_phone(false, [0.775, 0.445, 0.175, 0.485]);
+    engine.tick(0.1);
+    assert!(!engine.phone_glass_live());
+    assert_eq!(engine.phone_active(), None);
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine.tick(0.1);
+    assert!(!engine.phone_glass_live(), "the home shows, not the old app");
+
+    // An app that closes itself returns to the home grid.
+    engine.host_mut().tap_tile("shrike_closer");
+    engine.tick(0.1);
+    assert!(texts(&engine).iter().any(|s| s == "closer screen"));
+    engine.host_mut().tap_tile("shrike_closer");
+    engine.tick(0.1);
+    assert!(!engine.phone_glass_live());
+    assert_eq!(engine.phone_active(), None);
+}
+
+#[test]
+fn phone_keys_follow_the_active_apps_key_mode() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "apps",
+            r#"
+            function keys(w, height) {
+              shrike.ui.text(1, 2, "keys:" + shrike.phone.keys().join(","), 12, 1, 1, 1, 1, 0, 0);
+            }
+            shrike.phone.app("plain", "Plain (TS)", keys);
+            shrike.phone.app("pad", "Pad (TS)", keys, { keys: { up: "w", down: "s", left: "a", right: "d" } });
+            shrike.phone.app("passive", "Passive (TS)", keys, { keys: "game" });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+
+    fn glass_text<H: crate::api::Host>(engine: &Engine<H>) -> String {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        g.cmds
+            .iter()
+            .filter_map(|c| match c {
+                ui::DrawCmd::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    // No app screen: the phone's own navigation keeps the keys.
+    engine.phone_raw_keys(&[0x26]);
+    assert!(!engine.phone_nav_override());
+
+    // The default app takes arrows + Enter and switches the phone's own
+    // navigation off; a key outside its map does nothing.
+    engine.host_mut().tap_tile("shrike_plain");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("plain"));
+    engine.phone_raw_keys(&[0x27, 0x0D, 0x57]);
+    assert!(engine.phone_nav_override());
+    engine.tick(0.1);
+    assert_eq!(glass_text(&engine), "keys:right,accept");
+
+    // A custom map (WASD) takes W/S/A/D; the old arrows are dead.
+    engine.host_mut().tap_tile("shrike_pad");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("pad"));
+    engine.phone_raw_keys(&[0x57, 0x27]);
+    assert!(engine.phone_nav_override());
+    engine.tick(0.1);
+    assert_eq!(glass_text(&engine), "keys:up");
+
+    // keys: "game" leaves the phone's own navigation alone and the app
+    // gets nothing, even for a key its default map would take.
+    engine.host_mut().tap_tile("shrike_passive");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("passive"));
+    engine.phone_raw_keys(&[0x26, 0x0D]);
+    assert!(!engine.phone_nav_override());
+    engine.tick(0.1);
+    assert_eq!(glass_text(&engine), "keys:");
+}
+
+#[test]
+fn phone_text_focus_is_claimed_by_the_app_and_cleared_when_it_leaves() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .load_extension(
+            "fields",
+            r#"
+            shrike.phone.app("field", "Field (TS)", function (w, h) {
+              shrike.phone.textFocus(true);
+              shrike.ui.text(1, 2, "x", 12, 1, 1, 1, 1, 0, 0);
+            });
+            shrike.phone.app("plain", "Plain (TS)", function (w, h) {
+              shrike.ui.text(1, 2, "p", 12, 1, 1, 1, 1, 0, 0);
+            });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+    engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    assert!(!engine.phone_text_focused(), "no app screen: nothing focused");
+
+    engine.host_mut().tap_tile("shrike_field");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("field"));
+    assert!(engine.phone_text_focused(), "the app draw claimed the text field");
+
+    // Switching to an app that does not claim it clears the flag.
+    engine.host_mut().tap_tile("shrike_plain");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("plain"));
+    assert!(!engine.phone_text_focused());
+
+    // Closing the screen clears it as well.
+    engine.host_mut().tap_tile("shrike_field");
+    engine.tick(0.1);
+    assert!(engine.phone_text_focused());
+    engine.phone_close_app();
+    assert!(!engine.phone_text_focused());
+}
+
+#[test]
+fn the_shipped_music_app_takes_typed_pinyin_on_its_search_tab() {
+    let mut engine = Engine::new(TestHost::new());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/shrike/extensions");
+    assert_eq!(engine.load_extensions_dir(&dir), 6);
+    engine.tick(0.5);
+    engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine.host_mut().tap_tile("shrike_music");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("music"));
+    assert!(
+        engine
+            .events()
+            .iter()
+            .any(|l| l.contains("phone music: open 690x1206 view=home")),
+        "the app drew its home screen: {:?}",
+        &engine.events()[engine.events().len().saturating_sub(8)..]
+    );
+    assert!(!engine.phone_text_focused(), "the home tab has no text field");
+
+    // right: to the search tab, a text field
+    engine.phone_raw_keys(&[0x27]);
+    engine.tick(0.1);
+    assert!(engine.phone_text_focused(), "the search tab claims the keyboard");
+    // A Backspace in the field edits text; the host keeps it off the Back event.
+    let bs = char::from(8u8).to_string();
+    engine.phone_typed(&(bs + "zhoujielun"));
+    engine.tick(0.1);
+    let texts = |engine: &Engine<TestHost>| -> Vec<String> {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        g.cmds
+            .iter()
+            .filter_map(|c| match c {
+                ui::DrawCmd::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let shown = texts(&engine);
+    assert!(
+        shown.iter().any(|t| t.contains("周杰伦")),
+        "the candidate bar offers the name: {shown:?}"
+    );
+    assert!(
+        !engine.events().iter().any(|l| l.contains("phone screen: draw")),
+        "the draw callback stayed inside the tick budget: {:?}",
+        &engine.events()[engine.events().len().saturating_sub(6)..]
+    );
+
+    // 1 picks the candidate into the box; accept searches it
+    engine.phone_typed("1");
+    engine.tick(0.1);
+    engine.phone_raw_keys(&[0x0D]);
+    engine.tick(0.1);
+    let shown = texts(&engine);
+    assert!(
+        shown.iter().any(|t| t.contains("搜索 · 周杰伦")),
+        "the search went out with the Chinese word: {shown:?}"
+    );
+}
+
+#[test]
+fn a_phone_app_draws_a_video_frame_on_the_display() {
+    let dir = std::env::temp_dir().join(format!("shrike-video-{}", std::process::id()));
+    let assets = dir.join("phone-test").join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    // 8 x 2 dots, two all-lit frames at 10 fps.
+    let f: &[u8] = &[2, 0xFF];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"BAF1");
+    for v in [8u32, 2, 2, 10] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for o in [0u32, f.len() as u32, 2 * f.len() as u32] {
+        bytes.extend_from_slice(&o.to_le_bytes());
+    }
+    bytes.extend_from_slice(f);
+    bytes.extend_from_slice(f);
+    std::fs::write(assets.join("clip.bin"), &bytes).unwrap();
+
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "phone-test",
+            r#"
+            shrike.phone.app("phone-test", "Phone Test (TS)", function (w, height, taps, opened) {
+              if (opened) shrike.phone.video("clip", "clip.bin");
+              if (shrike.phone.videoState("clip")) shrike.ui.image("clip", 0, 0, 8, 2);
+            });
+            "#,
+        )
+        .unwrap();
+    engine.set_extensions_dir(&dir);
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_phone_test");
+    engine.tick(0.1);
+
+    let glass = engine.phone_glass();
+    let g = glass.lock().unwrap();
+    let id = crate::video::image_id("clip");
+    assert!(
+        g.cmds
+            .iter()
+            .any(|c| matches!(c, ui::DrawCmd::Image { id: i, .. } if *i == id)),
+        "the video frame is drawn: {:?}",
+        g.cmds
+    );
+    let img = g
+        .images
+        .iter()
+        .find(|i| i.id == id)
+        .expect("the frame was uploaded");
+    assert_eq!((img.width, img.height), (8, 2));
+    assert_eq!(&img.rgba[0..4], &[255, 255, 255, 255]);
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
