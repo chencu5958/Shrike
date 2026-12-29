@@ -96,6 +96,63 @@ fn hash_color(h: &mut std::collections::hash_map::DefaultHasher, c: Color) {
     }
 }
 
+/// One video layer the host draws as its own game picture over the screen
+/// picture: a video frame changes every tick, so compositing it into the
+/// screen picture would re-upload the whole screen each time (see
+/// [`split_video`]).
+pub struct VideoLayer {
+    /// The image's frame id (`UiFrame::upload_video_image` key): the host
+    /// derives a stable game picture name from it.
+    pub image_id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 4` RGBA bytes.
+    pub rgba: Vec<u8>,
+    /// Destination rect in glass pixels.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// The draw op's tint alpha (0..1); 1 draws the frame as uploaded.
+    pub alpha: f32,
+}
+
+/// Split a frame's commands into the screen picture part and its video
+/// layers. Every [`DrawCmd::Image`] that references a video-flagged image
+/// (`UiFrame::upload_video_image`) is removed from the returned commands (so
+/// the screen picture does not embed the frame and only changes when the
+/// chrome around it changes) and reported as a layer with its destination
+/// rect. Layers keep draw order; a video frame drawn twice yields two layers.
+/// An Image op without a matching image in `images` is left alone (the
+/// raster skips it like any missing image).
+pub fn split_video(cmds: &[DrawCmd], images: &[ImageUpload]) -> (Vec<DrawCmd>, Vec<VideoLayer>) {
+    let is_video = |id: u64| images.iter().any(|i| i.id == id && i.video);
+    let mut base = Vec::with_capacity(cmds.len());
+    let mut layers = Vec::new();
+    for cmd in cmds {
+        if let DrawCmd::Image { id, x, y, w, h, color } = cmd {
+            if is_video(*id) {
+                if let Some(img) = images.iter().find(|i| i.id == *id) {
+                    layers.push(VideoLayer {
+                        image_id: *id,
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.rgba.clone(),
+                        x: *x,
+                        y: *y,
+                        w: *w,
+                        h: *h,
+                        alpha: color.a,
+                    });
+                }
+                continue;
+            }
+        }
+        base.push(cmd.clone());
+    }
+    (base, layers)
+}
+
 pub fn frame_hash(cmds: &[DrawCmd]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

@@ -36,6 +36,7 @@
 //! other thread).
 
 use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
 use super::abi::VISE_LOG_INFO;
 use super::gameui::{AtlasPoll, GameAtlas};
@@ -141,6 +142,9 @@ pub struct PhoneDisplay {
     told_picture: bool,
     /// Draw ops of the screen the picture log line was written for.
     told_ops: usize,
+    /// Video layers the picture log line was written for (the line changes
+    /// when their count does).
+    told_sprites_len: usize,
     /// A frame may take this long to rasterize; past it the previous good
     /// picture stays (tests shorten it).
     raster_budget: Duration,
@@ -156,8 +160,17 @@ pub struct PhoneDisplay {
     told_budget: bool,
     /// Logged that script sprites reached the warning level (atlas path).
     told_sprites: bool,
-    /// Uploads the screen image (`picture_rgba` by default; tests substitute).
-    picture_upload: Option<Box<dyn Fn(&[u8]) -> Option<u64>>>,
+    /// Uploads a picture (`picture_rgba` by default; tests substitute). The
+    /// screen picture and the video layers share this channel.
+    picture_upload: Option<Box<dyn Fn(&str, u32, u32, &[u8]) -> Option<u64>>>,
+    /// Video layers of the last processed frame, drawn over the screen
+    /// picture: (image id, picture key, name, x, y, w, h) in glass pixels.
+    /// They persist across throttled ticks like [`PhoneDisplay::picture_key`].
+    video_sprites: Vec<(u64, u64, String, u32, u32, u32, u32)>,
+    /// Per video image: (pixel hash, rect, picture key) of the last upload.
+    /// A video frame whose pixels and rect did not change is not uploaded
+    /// again; its recorded key keeps drawing.
+    video_state: HashMap<u64, (u64, u32, u32, u32, u32, u64)>,
 }
 
 impl Default for PhoneDisplay {
@@ -193,6 +206,7 @@ impl PhoneDisplay {
             picture_failed: false,
             told_picture: false,
             told_ops: 0,
+            told_sprites_len: 0,
             raster_budget: RASTER_BUDGET,
             upload_interval: MIN_UPLOAD_INTERVAL,
             last_upload: None,
@@ -201,6 +215,8 @@ impl PhoneDisplay {
             told_budget: false,
             told_sprites: false,
             picture_upload: None,
+            video_sprites: Vec::new(),
+            video_state: HashMap::new(),
         }
     }
 
@@ -209,8 +225,13 @@ impl PhoneDisplay {
         self.bound
     }
 
-    /// Use `upload` instead of `picture_rgba` for the screen image (tests).
-    pub fn with_picture(mut self, upload: impl Fn(&[u8]) -> Option<u64> + 'static) -> Self {
+    /// Use `upload` instead of `picture_rgba` for every picture upload: the
+    /// screen image and the video layers (tests). The arguments are the
+    /// picture name, its width, its height and the RGBA pixels.
+    pub fn with_picture(
+        mut self,
+        upload: impl Fn(&str, u32, u32, &[u8]) -> Option<u64> + 'static,
+    ) -> Self {
         self.picture_upload = Some(Box::new(upload));
         self
     }
@@ -247,7 +268,7 @@ impl PhoneDisplay {
             self.on_glass = false;
             return false;
         }
-        let (cmds, images, images_generation) = {
+        let (cmds_all, images, images_generation) = {
             let f = frame.lock().unwrap_or_else(|e| e.into_inner());
             (
                 f.cmds.clone(),
@@ -255,11 +276,17 @@ impl PhoneDisplay {
                 f.images_generation,
             )
         };
-        if cmds.is_empty() {
+        if cmds_all.is_empty() {
             self.detach(host, now);
             self.on_glass = false;
             return false;
         }
+        // Video frames draw as their own pictures over the screen picture: a
+        // video frame changes every tick, and compositing it would re-upload
+        // the whole screen each time. The screen picture's commands and hash
+        // exclude them, so static chrome is not retransmitted while the video
+        // advances.
+        let (cmds, video_layers) = raster::split_video(&cmds_all, &images);
         if !host.capabilities().native_invoke {
             if !self.told_no_natives {
                 self.told_no_natives = true;
@@ -281,8 +308,14 @@ impl PhoneDisplay {
         if !self.picture_failed {
             // The image list is part of the frame: a video frame replaces its
             // image in place, so the generation has to change the hash too.
+            // The video layers are NOT part of this hash: they go up as their
+            // own small pictures below, every tick their pixels change, so a
+            // 60 fps video is not held back by the screen picture's rate
+            // limit (and a static screen is not re-uploaded while it plays).
             let hash = raster::frame_hash(&cmds)
                 ^ images_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let video_hashes: Vec<u64> =
+                video_layers.iter().map(|l| video_pixel_hash(&l.rgba)).collect();
             // Rate limit: until the next upload slot the previous good
             // picture stays on the glass. The frame hash is left alone, so
             // the frame is rasterized and uploaded at the next chance; the
@@ -338,6 +371,11 @@ impl PhoneDisplay {
                     self.upload_frame(host);
                 }
             }
+            // The video layers go up every tick their pixels change, whatever
+            // the screen picture's rate limit is doing (the dedup inside makes
+            // this a no-op for a static frame): a small picture per tick is
+            // what makes a 60 fps video possible.
+            self.upload_video_layers(host, &video_layers, &video_hashes);
             picture = self.draw_current(host, now, cmds.len());
         }
         let drawn = match picture {
@@ -630,12 +668,48 @@ impl PhoneDisplay {
 
     /// Paint the last uploaded screen picture into render target `target`
     /// (the game's own phone screen): the native 3D frame (the lock screen)
-    /// is covered with our 2D content before it can show.
+    /// is covered with our 2D content before it can show. Video layers go
+    /// over it, so a lock screen under the video is covered too.
     fn paint_cover(&self, host: &ViseHost, target: i32) {
         if let Some(key) = self.picture_key {
-            let _ = draw_picture(host, target, key);
+            let mut sprites = Vec::with_capacity(1 + self.video_sprites.len());
+            sprites.push((key, GLASS_PICTURE.to_string(), 0u32, 0, GLASS_W, GLASS_H));
+            for (_, key, name, x, y, w, h) in &self.video_sprites {
+                sprites.push((*key, name.clone(), *x, *y, *w, *h));
+            }
+            let _ = draw_sprites(host, target, &sprites);
         }
     }
+}
+
+/// FNV-1a over a video frame's pixels: the change signal for the video
+/// picture (the screen picture's hash does not see video frames).
+fn video_pixel_hash(rgba: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in rgba {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The destination rect of a video layer as bits (for the frame hash) and as
+/// rounded glass-pixel sprite rect.
+fn video_rect(layer: &raster::VideoLayer) -> (u32, u32, u32, u32) {
+    let round = |v: f32| v.round().max(0.0) as u32;
+    let x = round(layer.x);
+    let y = round(layer.y);
+    let w = round(layer.w).max(if layer.w > 0.0 { 1 } else { 0 });
+    let h = round(layer.h).max(if layer.h > 0.0 { 1 } else { 0 });
+    (x, y, w, h)
+}
+
+fn video_rect_bits(layer: &raster::VideoLayer) -> u64 {
+    let (x, y, w, h) = video_rect(layer);
+    (u64::from(x))
+        | (u64::from(y) << 16)
+        | (u64::from(w) << 32)
+        | (u64::from(h) << 48)
 }
 
 /// Jenkins One-At-A-Time (RAGE `joaat`), lower-cased first: the texture hash
@@ -661,7 +735,7 @@ mod upload;
 #[cfg(test)]
 mod tests;
 
-use draw::{draw_picture, find_phone};
+use draw::{draw_sprites, find_phone};
 use painter::draw;
 
 pub use debug::PhoneDebug;

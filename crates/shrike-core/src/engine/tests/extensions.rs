@@ -167,8 +167,8 @@ fn loads_the_shipped_ts_extension_from_disk() {
         .join("../../packages/shrike/extensions");
     let count = engine.load_extensions_dir(&dir);
     assert_eq!(
-        count, 7,
-        "expected the hello, open-url-demo, phone, phone-music, phone-test, probe and shrike-911 packages"
+        count, 8,
+        "expected the hello, open-url-demo, phone, phone-music, phone-test, probe, shrike-911 and showcase packages"
     );
     engine.tick(0.5);
     let events = engine.ext_events().to_vec();
@@ -186,7 +186,7 @@ fn loads_the_shipped_ts_extension_from_disk() {
     let names: Vec<&str> = t.exts.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
-        vec!["hello", "open-url-demo", "phone", "phone-music", "phone-test", "probe", "shrike-911"]
+        vec!["hello", "open-url-demo", "phone", "phone-music", "phone-test", "probe", "showcase", "shrike-911"]
     );
     assert!(t.exts.iter().all(|e| e.error.is_none() && e.version == "0.1.0"));
     assert!(engine
@@ -221,7 +221,7 @@ fn loads_the_shipped_ts_extension_from_disk() {
     engine.tick(0.1);
     assert_eq!(
         engine.host().tile_labels(),
-        vec!["Open URL Demo", "网易云音乐", "Phone Test (TS)", "Shrike 911"]
+        vec!["Open URL Demo", "网易云音乐", "Phone Test (TS)", "Showcase", "Shrike 911"]
     );
     engine
         .host_mut()

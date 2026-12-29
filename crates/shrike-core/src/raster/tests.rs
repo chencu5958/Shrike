@@ -168,6 +168,7 @@ fn images_are_tinted_and_clipped() {
         width: 2,
         height: 1,
         rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
+        video: false,
     }];
     let cmds = vec![
         DrawCmd::Image {
@@ -256,3 +257,49 @@ fn a_circle_outline_is_round_on_every_side() {
     }
 }
 
+
+#[test]
+fn split_video_peels_video_images_out_of_the_screen_commands() {
+    let images = vec![
+        ImageUpload {
+            id: 7,
+            width: 2,
+            height: 1,
+            rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
+            video: false,
+        },
+        ImageUpload {
+            id: 9,
+            width: 4,
+            height: 4,
+            rgba: vec![1u8; 64],
+            video: true,
+        },
+    ];
+    let cmds = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, color: Color::rgba(1.0, 1.0, 1.0, 1.0), rounding: 0.0 },
+        DrawCmd::Image { id: 9, x: 40.0, y: 300.0, w: 610.0, h: 456.0, color: Color::rgba(1.0, 1.0, 1.0, 1.0) },
+        DrawCmd::Image { id: 7, x: 0.0, y: 0.0, w: 20.0, h: 10.0, color: Color::rgba(1.0, 1.0, 1.0, 1.0) },
+    ];
+    let (base, layers) = split_video(&cmds, &images);
+    assert_eq!(base.len(), 2, "the video image op leaves the screen picture");
+    assert!(matches!(base[1], DrawCmd::Image { id: 7, .. }));
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].image_id, 9);
+    assert_eq!(layers[0].width, 4);
+    assert_eq!(layers[0].height, 4);
+    assert_eq!(layers[0].rgba.len(), 64);
+    assert_eq!((layers[0].x, layers[0].y), (40.0, 300.0));
+    assert_eq!((layers[0].w, layers[0].h), (610.0, 456.0));
+    assert_eq!(layers[0].alpha, 1.0);
+    // A frame with no video images splits into itself.
+    let no_video = vec![cmds[0].clone(), cmds[2].clone()];
+    let (base2, layers2) = split_video(&no_video, &images);
+    assert_eq!(base2.len(), 2);
+    assert!(layers2.is_empty());
+    // A video image op without its image in the list stays where it was.
+    let orphan = vec![DrawCmd::Image { id: 99, x: 0.0, y: 0.0, w: 5.0, h: 5.0, color: Color::rgba(1.0, 1.0, 1.0, 1.0) }];
+    let (base3, layers3) = split_video(&orphan, &images);
+    assert_eq!(base3.len(), 1);
+    assert!(layers3.is_empty());
+}

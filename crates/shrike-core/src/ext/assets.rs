@@ -66,7 +66,10 @@ pub(super) fn draw_video_image(
         let rgba = v.pixels().to_vec();
         let target = target(ui, phone);
         let mut f = target.lock().unwrap_or_else(|e| e.into_inner());
-        f.upload_image(img, iw, ih, rgba);
+        // A video layer: the host uploads the frame as its own game picture
+        // over the screen picture, so the chrome around the video does not go
+        // up with every frame.
+        f.upload_video_image(img, iw, ih, rgba);
         v.set_uploaded(frame);
     }
     let target = target(ui, phone);

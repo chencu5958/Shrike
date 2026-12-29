@@ -191,7 +191,7 @@ fn a_screen_worth_more_than_the_sprite_budget_is_still_one_sprite() {
     assert_eq!(fallback.dropped, 192 * 6 - SPRITE_BUDGET, "the atlas path drops the rest");
 
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let mut d = PhoneDisplay::new().with_upload_interval(Duration::ZERO).with_picture(|pixels: &[u8]| {
+    let mut d = PhoneDisplay::new().with_upload_interval(Duration::ZERO).with_picture(|_name: &str, _w: u32, _h: u32, pixels: &[u8]| {
         assert_eq!(pixels.len(), (GLASS_W * GLASS_H * 4) as usize);
         Some(0x7777)
     });
@@ -214,7 +214,7 @@ fn a_frame_over_the_raster_budget_keeps_the_previous_picture() {
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |_: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
         })
@@ -259,7 +259,7 @@ fn a_run_of_over_budget_frames_ends_with_an_upload() {
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |_: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
         })
@@ -305,7 +305,7 @@ fn a_changed_draw_list_that_rasterizes_the_same_pixels_is_not_uploaded_again() {
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |_: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
         })
@@ -355,7 +355,7 @@ fn every_changed_frame_goes_up_as_one_full_picture() {
     let seen = sizes.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |pixels: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, pixels: &[u8]| {
             seen.lock().unwrap().push(pixels.len());
             Some(0x7777)
         })
@@ -424,7 +424,7 @@ fn the_screen_goes_up_as_one_picture_and_one_sprite_per_frame() {
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |pixels: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, pixels: &[u8]| {
             assert_eq!(pixels.len(), (GLASS_W * GLASS_H * 4) as usize);
             assert_eq!(pixels[3], 255, "opaque");
             seen.fetch_add(1, Ordering::SeqCst);
@@ -528,7 +528,7 @@ fn animated_frames_upload_at_most_once_per_interval() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
-        .with_picture(move |_: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
         })
@@ -606,7 +606,7 @@ fn the_native_frame_is_covered_with_our_picture_at_the_handovers() {
     let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |_: &[u8]| Some(0x7777))
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| Some(0x7777))
         .with_raster_budget(Duration::from_secs(60));
     let glass = shared();
     glass
@@ -688,7 +688,7 @@ fn a_new_opening_uploads_its_first_frame_even_over_the_raster_budget() {
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
         .with_upload_interval(Duration::ZERO)
-        .with_picture(move |_: &[u8]| {
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
         })
@@ -708,4 +708,89 @@ fn a_new_opening_uploads_its_first_frame_even_over_the_raster_budget() {
     assert_eq!(uploads.load(Ordering::SeqCst), 2, "the new opening uploads its own picture");
     assert_eq!(d.budget_skips, 0);
     assert!(d.is_on_glass(), "bound again on the first frame");
+}
+
+/// A video frame uploads as its own small picture and draws over the screen
+/// picture; the screen picture does not go up again while only the video
+/// advances (the point of the video layer split).
+#[test]
+fn a_video_frame_uploads_as_its_own_picture_over_the_screen() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, u32, u32, usize)>::new()));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
+        .with_picture(move |name: &str, w: u32, hh: u32, pixels: &[u8]| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push((
+                name.to_string(),
+                w,
+                hh,
+                pixels.len(),
+            ));
+            Some(joaat(name) as u64)
+        })
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    let vid = shrike_core::media::video::image_id("badapple");
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.05, 0.05, 0.1, 1.0), 0.0);
+        f.upload_video_image(vid, 480, 360, vec![1u8; 480 * 360 * 4]);
+        f.image(vid, 40.0, 300.0, 610.0, 456.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    }
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let base = ups.iter().filter(|(_, w, hh, _)| *w == GLASS_W && *hh == GLASS_H).count();
+    let video = ups.iter().filter(|(_, w, hh, _)| *w == 480 && *hh == 360).count();
+    assert_eq!(base, 1, "the screen picture goes up once");
+    assert_eq!(video, 1, "the video picture goes up once");
+    let vname = format!("shrike-video-{vid:016x}");
+    assert!(
+        ups.iter().any(|(n, w, hh, len)| n == &vname && *w == 480 && *hh == 360 && *len == 480 * 360 * 4),
+        "the video picture carries the frame at its own size under its own name"
+    );
+    // The video sprite draws over the screen sprite at the op's rect.
+    let vhash = joaat(&vname) as u64;
+    let calls_sprites = sprites();
+    let video_sprites: Vec<&Vec<u64>> =
+        calls_sprites.iter().filter(|a| a[0] == vhash).collect();
+    assert!(!video_sprites.is_empty(), "the video picture draws as a sprite");
+    let a = video_sprites.last().unwrap();
+    let cx = f32::from_bits(a[2] as u32);
+    let cy = f32::from_bits(a[3] as u32);
+    let sw = f32::from_bits(a[4] as u32);
+    let sh = f32::from_bits(a[5] as u32);
+    assert!((cx - 345.0 / 690.0).abs() < 1e-5, "the video sprite centers on the rect");
+    assert!((cy - 528.0 / 1206.0).abs() < 1e-5, "the video sprite centers on the rect");
+    assert!((sw - 610.0 / 690.0).abs() < 1e-5);
+    assert!((sh - 456.0 / 1206.0).abs() < 1e-5);
+
+    // The video advances, the chrome does not: only the video picture goes up.
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.upload_video_image(vid, 480, 360, vec![2u8; 480 * 360 * 4]);
+    }
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 2.0, true, &glass));
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        ups.iter().filter(|(_, w, hh, _)| *w == GLASS_W && *hh == GLASS_H).count(),
+        0,
+        "the screen picture does not go up again while only the video changes"
+    );
+    assert_eq!(
+        ups.iter().filter(|(_, w, hh, _)| *w == 480 && *hh == 360).count(),
+        1,
+        "the video picture goes up"
+    );
+
+    // Nothing changes: nothing uploads.
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 3.0, true, &glass));
+    assert!(
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "an unchanged frame uploads nothing"
+    );
 }
