@@ -18,10 +18,13 @@
 //!     empty display;
 //!  4. bind it to the entity (`GRAPHICS::_UPDATE_RENDER_TARGET_ON_ENTITY`).
 //!
-//! While the screen is up the binding is checked once a second and put back if
-//! the game moved the entity to another target. When the screen closes the old
-//! target is restored and ours is freed (leaving a freed target bound is what
-//! makes the phone show nothing afterwards).
+//! While the screen is up the binding is checked every tick and put back if the
+//! game moved the entity to another target: the game re-binds its own phone
+//! screen target whenever it redraws that screen (about once a second while the
+//! home is up), so a slower check would let the game's screen show through.
+//! When the screen closes the old target is restored and ours is freed
+//! (leaving a freed target bound is what makes the phone show nothing
+//! afterwards).
 //!
 //! Pixels come from VISE's own UI kit atlas (`game_atlas`: the game's font
 //! glyphs and shapes packed into one picture with a dictionary key and a
@@ -47,14 +50,18 @@ use shrike_core::ui::{
 /// The phone display's pixel size: the size the game's own phone apps use.
 pub const GLASS_W: u32 = 690;
 pub const GLASS_H: u32 = 1206;
-/// Frames drawn into the target before it is bound to the phone.
-const WARM_FRAMES: u32 = 3;
+/// Frames drawn into the target before it is bound to the phone. One: the
+/// picture is uploaded and drawn into the target before the bind in the same
+/// tick, so the phone shows our screen from the first frame instead of the
+/// game's own screen.
+const WARM_FRAMES: u32 = 1;
 /// Script sprites a frame may use (the game's list holds 400 for every script).
 pub const SPRITE_BUDGET: u32 = 360;
-/// Seconds between binding re-checks while the screen is up.
-const RECHECK_S: f64 = 1.0;
 /// Seconds between tile registration attempts.
 const TILE_RETRY_S: f64 = 2.0;
+/// Log every this many times the game's own target was put back over (the
+/// first one is always logged).
+const REASSERT_LOG_EVERY: u32 = 60;
 /// The game's default script draw order (above the HUD).
 const DRAW_ORDER: i32 = 4;
 /// The picture name the screen image is uploaded under (its texture hash is
@@ -98,8 +105,14 @@ pub struct PhoneDisplay {
     was: i32,
     /// Frames drawn before binding.
     warm: u32,
-    /// Time of the last binding re-check.
-    checked_at: f64,
+    /// True from a detach until the first frame of the next opening is
+    /// uploaded: that frame goes up whole, even if its raster is slow or its
+    /// pixels look like the last upload (the picture from the previous
+    /// opening must not be shown).
+    fresh: bool,
+    /// Times the game's own target was found on the phone again (throttled
+    /// log: the first and then every [`REASSERT_LOG_EVERY`]).
+    reasserts: u32,
     /// Failed attaches so far (stop trying after a few).
     fails: u32,
     /// UI kit atlas; fetched lazily, retried while VISE is still building it.
@@ -166,7 +179,8 @@ impl PhoneDisplay {
             bound: false,
             was: -1,
             warm: 0,
-            checked_at: 0.0,
+            fresh: false,
+            reasserts: 0,
             fails: 0,
             atlas: None,
             atlas_next: 0.0,
@@ -267,7 +281,7 @@ impl PhoneDisplay {
             // image in place, so the generation has to change the hash too.
             let hash = raster::frame_hash(&cmds)
                 ^ images_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            if hash != self.frame_hash || self.picture_key.is_none() {
+            if hash != self.frame_hash || self.picture_key.is_none() || self.fresh {
                 let started = Instant::now();
                 raster::render_into(&cmds, &images, GLASS_W, GLASS_H, &mut self.pixels);
                 let took = started.elapsed();
@@ -275,7 +289,9 @@ impl PhoneDisplay {
                 // leave the hash alone so the frame is tried again next tick.
                 // A run of skipped frames ends: a screen that never moves is
                 // worse than one slow frame.
-                let over = took > self.raster_budget && self.picture_key.is_some();
+                // The first frame of an opening is never kept back: there is
+                // no picture of this screen yet.
+                let over = took > self.raster_budget && self.picture_key.is_some() && !self.fresh;
                 let keep_previous = over && self.over_budget_run < MAX_BUDGET_SKIPS;
                 if keep_previous {
                     self.budget_skips = self.budget_skips.saturating_add(1);
@@ -304,7 +320,15 @@ impl PhoneDisplay {
                 }
                 if !keep_previous {
                     self.frame_hash = hash;
-                    self.upload_changed_frame(host);
+                    if self.fresh {
+                        // A new opening: the picture of the previous screen
+                        // must not be drawn (it can be stale, e.g. from before
+                        // tile uploads), so the whole frame goes up.
+                        self.fresh = false;
+                        self.upload_full(host);
+                    } else {
+                        self.upload_changed_frame(host);
+                    }
                 }
             }
             picture = self.draw_current(host, now, cmds.len());
@@ -440,17 +464,18 @@ impl PhoneDisplay {
                 NativeCall::new().i32(self.rt),
             );
         }
-        if self.bound {
-            self.checked_at = now;
-        }
+        let _ = now;
         self.rt = -1;
         self.fails = 0;
         // The next screen is rasterized again, even if it looks the same.
         self.frame_hash = u64::MAX;
+        self.fresh = true;
         self.tile_keys = [None; TILE_COUNT];
         self.tile_mode = false;
         self.small_run = 0;
         self.picture_failed = false;
+        self.over_budget_run = 0;
+        self.told_budget = false;
         self.ent = Handle::default();
         self.bound = false;
         self.was = -1;
@@ -461,13 +486,14 @@ impl PhoneDisplay {
     /// Make sure a target exists and the phone entity is known; returns false
     /// when the phone in the hand cannot be found or the target cannot be
     /// allocated (a few tries, then give up for the session).
-    fn ensure(&mut self, host: &ViseHost, now: f64) -> bool {
+    fn ensure(&mut self, host: &ViseHost, _now: f64) -> bool {
         if self.rt >= 0 && !self.ent.is_null() {
-            if self.bound && now - self.checked_at >= RECHECK_S {
-                // The phone object outlives the screen: closing and opening
-                // the phone again can leave the entity on another target while
-                // our state still says "bound". Check and put ours back.
-                self.checked_at = now;
+            if self.bound {
+                // The phone object outlives the screen and the game keeps
+                // re-binding its own phone screen target to it (every time the
+                // home redraws, about once a second): check every tick and put
+                // ours back at once, so the game's screen shows for at most one
+                // frame.
                 if let Some(r) = native::call(
                     host,
                     native::GET_ENTITY_RENDER_TARGET_ID,
@@ -483,10 +509,16 @@ impl PhoneDisplay {
                             native::UPDATE_RENDER_TARGET_ON_ENTITY,
                             NativeCall::new().handle(self.ent).i32(0).i32(self.rt),
                         );
-                        host.log(
-                            VISE_LOG_INFO,
-                            &format!("phone display: the phone was on target {current}, put ours back"),
-                        );
+                        self.reasserts = self.reasserts.saturating_add(1);
+                        if self.reasserts == 1 || self.reasserts % REASSERT_LOG_EVERY == 0 {
+                            host.log(
+                                VISE_LOG_INFO,
+                                &format!(
+                                    "phone display: the phone was on target {current}, put ours back ({} time(s) so far)",
+                                    self.reasserts
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -549,7 +581,7 @@ impl PhoneDisplay {
             native::UPDATE_RENDER_TARGET_ON_ENTITY,
             NativeCall::new().handle(self.ent).i32(0).i32(self.rt),
         );
-        self.checked_at = now;
+        let _ = now;
         self.bound = status.is_some();
         if self.bound {
             host.log(

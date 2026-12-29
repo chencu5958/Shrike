@@ -225,10 +225,8 @@ fn a_frame_over_the_raster_budget_keeps_the_previous_picture() {
     assert!(d.tick(&vh, 1.0, true, &glass));
     assert_eq!(uploads.load(Ordering::SeqCst), 1, "the first frame goes up");
     assert_eq!(d.budget_skips, 0);
-    // Two more warm-up frames (the same picture, one sprite each): bound.
+    assert!(d.is_on_glass(), "bound on the first frame");
     assert!(d.tick(&vh, 1.0, true, &glass));
-    assert!(d.tick(&vh, 1.0, true, &glass));
-    assert!(d.is_on_glass());
 
     // A new frame whose raster takes longer than the (zero) budget keeps
     // the previous picture and is tried again next tick.
@@ -449,8 +447,8 @@ fn the_screen_goes_up_as_one_picture_and_one_sprite_per_frame() {
         .lock()
         .unwrap()
         .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
-    // The frame is rasterized and uploaded once, then three warm-up
-    // frames and the bind draw the same picture: one sprite each.
+    // The frame is rasterized and uploaded once, then every frame draws the
+    // same picture: one sprite each.
     for _ in 0..3 {
         assert!(d.tick(&vh, 1.0, true, &glass));
     }
@@ -479,7 +477,7 @@ fn the_screen_goes_up_as_one_picture_and_one_sprite_per_frame() {
 }
 
 #[test]
-fn the_phone_target_is_bound_after_three_frames_and_restored_on_close() {
+fn the_phone_target_is_bound_on_the_first_frame_and_restored_on_close() {
     let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let h = host();
     let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
@@ -489,11 +487,8 @@ fn the_phone_target_is_bound_after_three_frames_and_restored_on_close() {
         .lock()
         .unwrap()
         .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.0, 0.0, 0.0, 1.0), 0.0);
-    for _ in 0..2 {
-        assert!(d.tick(&vh, 1.0, true, &glass));
-        assert!(!d.is_on_glass(), "warm-up frames draw without binding");
-    }
-    assert_eq!(RT.load(Ordering::SeqCst), 9, "the phone keeps its own target while warming");
+    // The first frame draws the screen into our target and binds it in the
+    // same tick: the game's own screen is not shown again.
     assert!(d.tick(&vh, 1.0, true, &glass));
     assert!(d.is_on_glass());
     assert_eq!(RT.load(Ordering::SeqCst), 5, "our target is bound to the phone");
@@ -511,4 +506,60 @@ fn the_phone_target_is_bound_after_three_frames_and_restored_on_close() {
         .find(|(h, _)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY)
         .unwrap();
     assert_eq!(bind.1, vec![0x20, 0, 0, 5]);
+}
+
+#[test]
+fn the_game_taking_the_phone_target_back_is_undone_on_the_next_tick() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let mut d = PhoneDisplay::new().with_atlas(atlas());
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.0, 0.0, 0.0, 1.0), 0.0);
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert!(d.is_on_glass());
+    // The game re-binds its own phone screen target (35) to the phone: the
+    // very next tick (no one-second wait) puts ours back.
+    RT.store(35, Ordering::SeqCst);
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 1.01, true, &glass));
+    assert_eq!(RT.load(Ordering::SeqCst), 5, "ours is bound again");
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(calls.iter().any(|(h, a)| *h == native::UPDATE_RENDER_TARGET_ON_ENTITY
+        && a == &vec![0x20, 0, 0, 5]));
+    // The game's target is remembered as the one to hand back on close.
+    assert_eq!(d.was, 35);
+}
+
+#[test]
+fn a_new_opening_uploads_its_first_frame_even_over_the_raster_budget() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(AtomicU32::new(0));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_picture(move |_: &[u8]| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(0x7777)
+        })
+        .with_raster_budget(Duration::ZERO);
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    // The screen closes and the same screen opens again: the picture of the
+    // previous opening is stale, so the first frame goes up even though the
+    // raster is over the (zero) budget.
+    assert!(!d.tick(&vh, 2.0, false, &glass));
+    assert!(d.tick(&vh, 2.01, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), 2, "the new opening uploads its own picture");
+    assert_eq!(d.budget_skips, 0);
+    assert!(d.is_on_glass(), "bound again on the first frame");
 }

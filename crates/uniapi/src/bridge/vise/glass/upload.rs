@@ -73,7 +73,7 @@ impl PhoneDisplay {
     }
 
     /// Upload the whole screen as one picture (`GLASS_PICTURE`).
-    fn upload_full(&mut self, host: &ViseHost) {
+    pub(super) fn upload_full(&mut self, host: &ViseHost) {
         let pixels = std::mem::take(&mut self.pixels);
         let uploaded = self.upload_picture(GLASS_PICTURE, GLASS_W, GLASS_H, &pixels);
         self.pixels = pixels;
