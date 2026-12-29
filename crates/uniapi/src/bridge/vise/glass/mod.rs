@@ -126,11 +126,14 @@ pub struct PhoneDisplay {
     /// Logged that the host has no native bridge.
     told_no_natives: bool,
     /// The screen image (GLASS_W x GLASS_H RGBA8) and the hash of the frame
-    /// it was rasterized from.
+    /// it was rasterized from. One canonical buffer: it always shows exactly
+    /// what the last uploaded picture shows (the partial repaint path
+    /// depends on it — see `upload_frame`).
     pixels: Vec<u8>,
     frame_hash: u64,
-    /// A copy of the last uploaded screen image: a frame whose pixels are
-    /// identical is not uploaded again.
+    /// A copy of the last uploaded screen image: the dedup reference for a
+    /// changed draw list that rasterizes to the same pixels. A copy, never
+    /// a swapped buffer — see `upload_frame`.
     uploaded: Vec<u8>,
     /// Screen uploads since the last "N upload(s)" log line and its time.
     uploads: u32,
@@ -167,10 +170,19 @@ pub struct PhoneDisplay {
     /// picture: (image id, picture key, name, x, y, w, h) in glass pixels.
     /// They persist across throttled ticks like [`PhoneDisplay::picture_key`].
     video_sprites: Vec<(u64, u64, String, u32, u32, u32, u32)>,
-    /// Per video image: (pixel hash, rect, picture key) of the last upload.
-    /// A video frame whose pixels and rect did not change is not uploaded
-    /// again; its recorded key keeps drawing.
-    video_state: HashMap<u64, (u64, u32, u32, u32, u32, u64)>,
+    /// Per video image: (serial, rect, picture key, picture name) of the
+    /// last upload. A video image whose serial and rect did not change is
+    /// not uploaded again; its recorded key keeps drawing. The serial is the
+    /// image's own version (`ImageUpload::serial`), so one advancing video
+    /// never forces another up.
+    video_state: HashMap<u64, (u64, (u32, u32, u32, u32), u64, String)>,
+    /// The draw commands and image list the pixels buffer currently shows:
+    /// the previous frame for [`raster::dirty_box`] (a partial repaint skips
+    /// everything outside the changed region; the upload stays the whole
+    /// picture). Image entries share their pixels via `Arc` — cloning the
+    /// list is reference counts, not megabytes.
+    prev_cmds: Vec<DrawCmd>,
+    prev_images: Vec<shrike_core::ui::ImageUpload>,
 }
 
 impl Default for PhoneDisplay {
@@ -217,6 +229,8 @@ impl PhoneDisplay {
             picture_upload: None,
             video_sprites: Vec::new(),
             video_state: HashMap::new(),
+            prev_cmds: Vec::new(),
+            prev_images: Vec::new(),
         }
     }
 
@@ -314,8 +328,6 @@ impl PhoneDisplay {
             // limit (and a static screen is not re-uploaded while it plays).
             let hash = raster::frame_hash(&cmds)
                 ^ images_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let video_hashes: Vec<u64> =
-                video_layers.iter().map(|l| video_pixel_hash(&l.rgba)).collect();
             // Rate limit: until the next upload slot the previous good
             // picture stays on the glass. The frame hash is left alone, so
             // the frame is rasterized and uploaded at the next chance; the
@@ -331,7 +343,36 @@ impl PhoneDisplay {
                 && (hash != self.frame_hash || self.picture_key.is_none() || self.fresh)
             {
                 let started = Instant::now();
-                raster::render_into(&cmds, &images, GLASS_W, GLASS_H, &mut self.pixels);
+                // Partial repaint: when the previous frame's commands are
+                // known and the tree shape did not change, only the changed
+                // region is repainted (the pixels buffer keeps the rest of
+                // the last uploaded frame). The upload stays the whole
+                // picture: one atomic texture swap, no tile tearing.
+                let dirty = if !self.fresh
+                    && self.picture_key.is_some()
+                    && self.prev_cmds.len() == cmds.len()
+                {
+                    raster::dirty_box(
+                        &cmds,
+                        &self.prev_cmds,
+                        &images,
+                        &self.prev_images,
+                        GLASS_W,
+                        GLASS_H,
+                    )
+                } else {
+                    None
+                };
+                match dirty {
+                    Some(b) if b.x1 > b.x0 && b.y1 > b.y0 => {
+                        raster::render_into_partial(
+                            &cmds, &images, GLASS_W, GLASS_H, b, &mut self.pixels,
+                        );
+                    }
+                    _ => {
+                        raster::render_into(&cmds, &images, GLASS_W, GLASS_H, &mut self.pixels);
+                    }
+                }
                 let took = started.elapsed();
                 // Over the raster budget: keep the previous good picture and
                 // leave the hash alone so the frame is tried again next tick.
@@ -368,14 +409,25 @@ impl PhoneDisplay {
                 }
                 if !keep_previous {
                     self.frame_hash = hash;
+                    // The pixels now show exactly this command list (a
+                    // partial repaint keeps everything outside the box, which
+                    // the equal commands repaint identically anyway).
+                    self.prev_cmds = cmds.clone();
+                    self.prev_images = images.clone();
                     self.upload_frame(host);
+                } else {
+                    // The pixels were partially written but kept back: the
+                    // buffer no longer matches any command list, so the next
+                    // chance repaints whole.
+                    self.prev_cmds.clear();
+                    self.prev_images.clear();
                 }
             }
             // The video layers go up every tick their pixels change, whatever
-            // the screen picture's rate limit is doing (the dedup inside makes
-            // this a no-op for a static frame): a small picture per tick is
-            // what makes a 60 fps video possible.
-            self.upload_video_layers(host, &video_layers, &video_hashes);
+            // the screen picture's rate limit is doing (the per-image serial
+            // makes this a no-op for a static frame): a small picture per
+            // tick is what makes a 60 fps video possible.
+            self.upload_video_layers(host, &video_layers);
             picture = self.draw_current(host, now, cmds.len());
         }
         let drawn = match picture {
@@ -682,19 +734,7 @@ impl PhoneDisplay {
     }
 }
 
-/// FNV-1a over a video frame's pixels: the change signal for the video
-/// picture (the screen picture's hash does not see video frames).
-fn video_pixel_hash(rgba: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in rgba {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-/// The destination rect of a video layer as bits (for the frame hash) and as
-/// rounded glass-pixel sprite rect.
+/// The destination rect of a video layer as rounded glass-pixel sprite rect.
 fn video_rect(layer: &raster::VideoLayer) -> (u32, u32, u32, u32) {
     let round = |v: f32| v.round().max(0.0) as u32;
     let x = round(layer.x);
@@ -702,14 +742,6 @@ fn video_rect(layer: &raster::VideoLayer) -> (u32, u32, u32, u32) {
     let w = round(layer.w).max(if layer.w > 0.0 { 1 } else { 0 });
     let h = round(layer.h).max(if layer.h > 0.0 { 1 } else { 0 });
     (x, y, w, h)
-}
-
-fn video_rect_bits(layer: &raster::VideoLayer) -> u64 {
-    let (x, y, w, h) = video_rect(layer);
-    (u64::from(x))
-        | (u64::from(y) << 16)
-        | (u64::from(w) << 32)
-        | (u64::from(h) << 48)
 }
 
 /// Jenkins One-At-A-Time (RAGE `joaat`), lower-cased first: the texture hash

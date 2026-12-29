@@ -464,12 +464,17 @@ impl<'a> Raster<'a> {
                 self.blend(px, py, lerp(t), cx * cy);
             }
         }
-        // Horizontal interior: per column, the same colour all the way down.
+        // Horizontal interior: the colour varies along the row only, so
+        // precompute one colour per column (a LUT the size of the interior)
+        // and reuse it for every row — sequential memory, no per-pixel lerp.
         if !vertical && ix1 > ix0 && iy1 > iy0 {
+            let mut colors = Vec::with_capacity((ix1 - ix0) as usize);
             for px in ix0..ix1 {
-                let col = lerp(((px as f32 + 0.5 - x) / w).clamp(0.0, 1.0));
-                for py in iy0..iy1 {
-                    self.blend(px, py, col, 1.0);
+                colors.push(lerp(((px as f32 + 0.5 - x) / w).clamp(0.0, 1.0)));
+            }
+            for py in iy0..iy1 {
+                for (i, px) in (ix0..ix1).enumerate() {
+                    self.blend(px, py, colors[i], 1.0);
                 }
             }
         }
@@ -627,6 +632,10 @@ fn over(dst: &mut [u8], color: Color, a: f32, keep_alpha: bool) {
         dst[0] = (color.r * 255.0 * a + dst[0] as f32 * inv + 0.5) as u8;
         dst[1] = (color.g * 255.0 * a + dst[1] as f32 * inv + 0.5) as u8;
         dst[2] = (color.b * 255.0 * a + dst[2] as f32 * inv + 0.5) as u8;
+        // The opaque target's alpha is 255 everywhere (it used to come from
+        // the clear prefill; keep writing it so a skipped prefill — first
+        // command is a full-screen fill — still uploads an opaque picture).
+        dst[3] = 255;
         return;
     }
     let da = dst[3] as f32 / 255.0;

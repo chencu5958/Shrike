@@ -167,8 +167,9 @@ fn images_are_tinted_and_clipped() {
         id: 7,
         width: 2,
         height: 1,
-        rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
+        rgba: vec![255, 255, 255, 255, 0, 0, 255, 255].into(),
         video: false,
+        serial: 0,
     }];
     let cmds = vec![
         DrawCmd::Image {
@@ -224,7 +225,8 @@ fn an_outline_paints_all_four_sides() {
         assert!(lit(120, 20) && lit(120, 139), "t={t}: top/bottom sides");
         assert_eq!(px(&img, 240, 120, 80)[0], 0, "t={t}: inside stays empty");
     }
-}
+}
+
 
 #[test]
 fn a_circle_outline_is_round_on_every_side() {
@@ -255,7 +257,8 @@ fn a_circle_outline_is_round_on_every_side() {
         assert_eq!(a(100, 100), 0, "t={t}: the hole stays empty");
         assert!(a(156, 156) > 120, "t={t}: the diagonal of the ring is drawn");
     }
-}
+}
+
 
 
 #[test]
@@ -265,15 +268,17 @@ fn split_video_peels_video_images_out_of_the_screen_commands() {
             id: 7,
             width: 2,
             height: 1,
-            rgba: vec![255, 255, 255, 255, 0, 0, 255, 255],
+            rgba: vec![255, 255, 255, 255, 0, 0, 255, 255].into(),
             video: false,
+            serial: 0,
         },
         ImageUpload {
             id: 9,
             width: 4,
             height: 4,
-            rgba: vec![1u8; 64],
+            rgba: vec![1u8; 64].into(),
             video: true,
+            serial: 0,
         },
     ];
     let cmds = vec![
@@ -302,4 +307,130 @@ fn split_video_peels_video_images_out_of_the_screen_commands() {
     let (base3, layers3) = split_video(&orphan, &images);
     assert_eq!(base3.len(), 1);
     assert!(layers3.is_empty());
+}
+
+#[test]
+fn dirty_box_and_partial_render_match_a_full_repaint() {
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let red = Color::rgba(0.9, 0.2, 0.2, 1.0);
+    let a = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 690.0, h: 1206.0, color: dark, rounding: 0.0 },
+        // Fractional geometry: real pages lay out at fractional pixels, and
+        // a fractional dirty box once left a cleared-but-unpainted edge
+        // column/row (accumulating black stripes) - keep this honest.
+        DrawCmd::Rect { x: 20.5, y: 20.25, w: 100.75, h: 100.5, color: red, rounding: 8.0 },
+    ];
+    let b = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 690.0, h: 1206.0, color: dark, rounding: 0.0 },
+        DrawCmd::Rect { x: 400.25, y: 400.5, w: 100.5, h: 100.75, color: red, rounding: 8.0 },
+    ];
+    let box_ = dirty_box(&b, &a, &[], &[], 690, 1206).expect("a moved rect yields a dirty box");
+    assert!(box_.x0 <= 20.5 && box_.y0 <= 20.25, "the box covers the old position");
+    assert!(box_.x1 >= 500.75 && box_.y1 >= 501.25, "the box covers the new position");
+
+    // A partial repaint over the previous frame equals a full repaint of the
+    // new commands, byte for byte.
+    let mut pixels = render(&a, &[], 690, 1206);
+    render_into_partial(&b, &[], 690, 1206, box_, &mut pixels);
+    let full = render(&b, &[], 690, 1206);
+    assert_eq!(pixels, full, "partial repaint == full repaint");
+}
+
+#[test]
+fn a_different_command_count_repaints_whole() {
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let a = vec![DrawCmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: dark, rounding: 0.0 }];
+    let b = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: dark, rounding: 0.0 },
+        DrawCmd::Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0, color: dark, rounding: 0.0 },
+    ];
+    assert!(dirty_box(&b, &a, &[], &[], 690, 1206).is_none(), "a structural change repaints whole");
+}
+
+#[test]
+fn an_unchanged_command_list_has_no_dirty_region() {
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let a = vec![DrawCmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: dark, rounding: 0.0 }];
+    assert!(dirty_box(&a, &a, &[], &[], 690, 1206).is_none());
+}
+
+
+#[test]
+fn an_image_whose_pixels_changed_joins_the_dirty_box() {
+    // Same commands, but the image under the op re-uploaded its pixels
+    // (serial advanced): the op's region must repaint.
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let cmds = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 690.0, h: 1206.0, color: dark, rounding: 0.0 },
+        DrawCmd::Image { id: 9, x: 300.0, y: 200.0, w: 120.0, h: 90.0, color: Color::rgba(1.0, 1.0, 1.0, 1.0) },
+    ];
+    let old_images = vec![ImageUpload {
+        id: 9,
+        width: 4,
+        height: 4,
+        rgba: vec![1u8; 64].into(),
+        video: false,
+        serial: 1,
+    }];
+    let new_images = vec![ImageUpload {
+        id: 9,
+        width: 4,
+        height: 4,
+        rgba: vec![2u8; 64].into(),
+        video: false,
+        serial: 2,
+    }];
+    let box_ = dirty_box(&cmds, &cmds, &new_images, &old_images, 690, 1206)
+        .expect("an advanced image serial repaints its ops");
+    assert!(box_.x0 <= 300.0 && box_.x1 >= 420.0, "the box covers the image op");
+    // A same-serial pair stays clean.
+    assert!(dirty_box(&cmds, &cmds, &new_images, &new_images, 690, 1206).is_none());
+}
+
+#[test]
+fn an_aligned_text_change_repaints_its_full_old_and_new_bounds() {
+    // Centered and right-aligned text paints LEFT of its x: a dirty box that
+    // assumes the pen starts at x leaves the old glyphs behind as ghosts
+    // (this shipped: right-aligned frame counters kept their old digits).
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let warm = Color::rgba(0.95, 0.85, 0.5, 1.0);
+    for align in [crate::ui::ALIGN_CENTER, crate::ui::ALIGN_RIGHT, 0] {
+        let mk = |frame: u32| {
+            vec![
+                DrawCmd::Rect { x: 0.0, y: 0.0, w: 690.0, h: 1206.0, color: dark, rounding: 0.0 },
+                DrawCmd::Text {
+                    x: 600.5,
+                    y: 100.5,
+                    text: format!("Frame {frame}"),
+                    size_px: 40.0,
+                    color: warm,
+                    align,
+                    weight: 400,
+                    max_width: 0.0,
+                },
+            ]
+        };
+        let a = mk(288);
+        let b = mk(289);
+        let box_ = dirty_box(&b, &a, &[], &[], 690, 1206).expect("a changed text yields a box");
+        let mut pixels = render(&a, &[], 690, 1206);
+        render_into_partial(&b, &[], 690, 1206, box_, &mut pixels);
+        let full = render(&b, &[], 690, 1206);
+        if pixels != full {
+            let (w, h) = (690usize, 1206usize);
+            let (mut mx0, mut my0, mut mx1, mut my1) = (w, h, 0usize, 0usize);
+            for (i, (p, f)) in pixels.iter().zip(full.iter()).enumerate() {
+                if p != f {
+                    let px = i / 4;
+                    let (x, yy) = (px % w, px / w);
+                    mx0 = mx0.min(x); my0 = my0.min(yy);
+                    mx1 = mx1.max(x); my1 = my1.max(yy);
+                }
+            }
+            panic!(
+                "align {}: mismatch region x {}..{} y {}..{} (box x {:.1}..{:.1} y {:.1}..{:.1})",
+                align, mx0, mx1, my0, my1, box_.x0, box_.x1, box_.y0, box_.y1
+            );
+        }
+    }
 }

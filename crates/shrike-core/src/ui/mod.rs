@@ -46,13 +46,20 @@ pub struct ImageUpload {
     pub id: u64,
     pub width: u32,
     pub height: u32,
-    /// `width * height * 4` bytes, row-major, straight RGBA.
-    pub rgba: Vec<u8>,
+    /// `width * height * 4` bytes, row-major, straight RGBA. Shared (a video
+    /// frame changes every tick: cloning 675 KiB per tick just to hand it to
+    /// the host is waste — the host reads the same allocation).
+    pub rgba: std::sync::Arc<[u8]>,
     /// A video frame: the host draws it as its own game picture over the
     /// screen picture instead of compositing it into that picture (the frame
     /// changes every tick, so compositing it would re-upload the whole screen
     /// each time). See [`UiFrame::upload_video_image`].
     pub video: bool,
+    /// Version of this video image: bumped by every
+    /// [`UiFrame::upload_video_image`] of the same id, so the host can skip
+    /// an upload when this image did not advance (other videos on the same
+    /// screen must not force this one up).
+    pub serial: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,9 +143,6 @@ pub struct UiFrame {
     pub images: Vec<ImageUpload>,
     /// Bumped on every image change so the host only re-reads the list then.
     pub images_generation: u64,
-    /// Bumped only by [`UiFrame::upload_video_image`]: video frames change
-    /// every tick and must not invalidate the host's screen picture.
-    pub video_generation: u64,
 }
 
 impl UiFrame {
@@ -292,12 +296,21 @@ impl UiFrame {
     /// frames until replaced; the host uploads it once.
     pub fn upload_image(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>) {
         debug_assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+        // Every upload bumps the image's serial (video or not): the host's
+        // dirty-box diff must repaint an image op whose pixels changed even
+        // though the command itself is identical (a cover image finishing
+        // its download, say).
+        let serial = match self.images.iter().find(|i| i.id == id) {
+            Some(prev) => prev.serial.wrapping_add(1),
+            None => 1,
+        };
         let img = ImageUpload {
             id,
             width,
             height,
-            rgba,
+            rgba: rgba.into(),
             video: false,
+            serial,
         };
         match self.images.iter_mut().find(|i| i.id == id) {
             Some(slot) => *slot = img,
@@ -308,22 +321,27 @@ impl UiFrame {
 
     /// Register (or replace) a video frame under `id`. Like `upload_image`,
     /// but the image is flagged as a video layer (`ImageUpload::video`) and
-    /// only [`UiFrame::video_generation`] moves: the screen picture the host
-    /// keeps stays valid while the video advances.
+    /// only this image's [`ImageUpload::serial`] moves: the screen picture the
+    /// host keeps stays valid while the video advances.
     pub fn upload_video_image(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>) {
         debug_assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+        // The image's own version: only THIS image's host picture follows it.
+        let serial = match self.images.iter().find(|i| i.id == id) {
+            Some(prev) => prev.serial.wrapping_add(1),
+            None => 1,
+        };
         let img = ImageUpload {
             id,
             width,
             height,
-            rgba,
+            rgba: rgba.into(),
             video: true,
+            serial,
         };
         match self.images.iter_mut().find(|i| i.id == id) {
             Some(slot) => *slot = img,
             None => self.images.push(img),
         }
-        self.video_generation = self.video_generation.wrapping_add(1);
     }
 }
 
@@ -366,12 +384,16 @@ mod tests {
         let mut f = UiFrame::default();
         f.upload_image(7, 2, 2, vec![0u8; 16]);
         let screen_gen = f.images_generation;
-        let video_gen = f.video_generation;
         f.upload_video_image(9, 2, 2, vec![1u8; 16]);
         assert_eq!(f.images_generation, screen_gen, "the screen picture stays valid while the video advances");
-        assert!(f.video_generation > video_gen);
         assert!(f.images.iter().find(|i| i.id == 9).unwrap().video);
+        assert_eq!(f.images.iter().find(|i| i.id == 9).unwrap().serial, 1);
         assert!(!f.images.iter().find(|i| i.id == 7).unwrap().video);
+        // The image's serial follows only its own frames.
+        f.upload_video_image(9, 2, 2, vec![3u8; 16]);
+        assert_eq!(f.images.iter().find(|i| i.id == 9).unwrap().serial, 2);
+        f.upload_video_image(11, 2, 2, vec![4u8; 16]);
+        assert_eq!(f.images.iter().find(|i| i.id == 9).unwrap().serial, 2, "another video does not move this one");
         // Re-uploading the plain image still moves the screen generation.
         f.upload_image(7, 2, 2, vec![2u8; 16]);
         assert!(f.images_generation > screen_gen);

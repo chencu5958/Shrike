@@ -92,13 +92,34 @@ fn main() {
             _ => {}
         }
     }
-    let started = std::time::Instant::now();
-    let rgba = raster::render(&cmds, &[], w, h);
+    // Repeat with warmup: the first run pays allocation/caching costs, so
+    // report the best and the mean of the remaining runs (a stable number
+    // to optimize against).
+    let repeat: u32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut samples: Vec<f64> = Vec::new();
+    let mut rgba = Vec::new();
+    for i in 0..repeat + 3 {
+        let started = std::time::Instant::now();
+        rgba = raster::render(&cmds, &[], w, h);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if i >= 3 {
+            samples.push(ms);
+        }
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let best = samples.first().copied().unwrap_or(0.0);
+    let mean = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
     eprintln!(
-        "{} commands -> {} bytes in {:.2} ms",
+        "{} commands -> {} bytes: best {:.2} ms, mean {:.2} ms over {} runs",
         cmds.len(),
         rgba.len(),
-        started.elapsed().as_secs_f64() * 1000.0
+        best,
+        mean,
+        samples.len(),
     );
     std::fs::write(&args[4], rgba).expect("write rgba");
 }

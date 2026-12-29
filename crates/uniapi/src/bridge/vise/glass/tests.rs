@@ -794,3 +794,163 @@ fn a_video_frame_uploads_as_its_own_picture_over_the_screen() {
         "an unchanged frame uploads nothing"
     );
 }
+
+/// The video pictures are not held back by the screen picture's rate limit:
+/// while the base picture waits for its next upload slot, every changed
+/// video frame still goes up (what makes a 60 fps video possible), and the
+/// video uploads do not push the screen picture's slot back.
+#[test]
+fn video_frames_go_up_every_tick_while_the_screen_picture_is_rate_limited() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, u32, u32)>::new()));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::from_millis(40))
+        .with_picture(move |name: &str, w: u32, hh: u32, _: &[u8]| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push((
+                name.to_string(),
+                w,
+                hh,
+            ));
+            Some(joaat(name) as u64)
+        })
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    let vid = shrike_core::media::video::image_id("badapple");
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.05, 0.05, 0.1, 1.0), 0.0);
+        f.upload_video_image(vid, 480, 360, vec![1u8; 480 * 360 * 4]);
+        f.image(vid, 40.0, 300.0, 610.0, 456.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    }
+    // Tick 1: fresh — the screen picture and the video both go up.
+    assert!(d.tick(&vh, 0.0, true, &glass));
+    let count = |ups: &[(String, u32, u32)], w: u32, hh: u32| -> usize {
+        ups.iter().filter(|(_, sw, sh)| *sw == w && *sh == hh).count()
+    };
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(count(&ups, GLASS_W, GLASS_H), 1, "fresh: the screen picture goes up");
+    assert_eq!(count(&ups, 480, 360), 1, "fresh: the video picture goes up");
+
+    // Ticks 2..4 inside the screen picture's rate window: the video advances
+    // every tick, the screen picture stays put, and the video uploads do not
+    // extend the screen picture's wait.
+    for t in 1..4u32 {
+        {
+            let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+            f.upload_video_image(vid, 480, 360, vec![t as u8 + 1; 480 * 360 * 4]);
+        }
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert!(d.tick(&vh, f64::from(t) * 0.1, true, &glass));
+        let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            count(&ups, 480, 360),
+            1,
+            "tick {t}: the changed video frame goes up inside the rate window"
+        );
+        assert_eq!(
+            count(&ups, GLASS_W, GLASS_H),
+            0,
+            "tick {t}: the screen picture is still rate limited"
+        );
+    }
+
+    // Past the rate window (real time: the throttle clock is Instant::now) a
+    // chrome change goes up; the unchanged video does not.
+    std::thread::sleep(Duration::from_millis(45));
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.rect(0.0, 0.0, 40.0, 40.0, Color::rgba(0.9, 0.1, 0.1, 1.0), 0.0);
+    }
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 0.6, true, &glass));
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(count(&ups, GLASS_W, GLASS_H), 1, "the screen picture resumes after the window");
+    assert_eq!(count(&ups, 480, 360), 0, "the video frame did not change");
+
+    // A static video uploads nothing.
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert!(uploads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+}
+
+/// A localized chrome change goes through the partial repaint path, and the
+/// uploaded screen picture still equals a full repaint of the new frame
+/// (the upload is the whole picture: one atomic swap, no tile tearing).
+#[test]
+fn a_localized_change_uploads_the_same_picture_a_full_repaint_would() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
+        .with_picture(move |_name: &str, _w: u32, _h: u32, pixels: &[u8]| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(pixels.to_vec());
+            Some(0x7777)
+        })
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    // Frame 1: chrome plus a marker rect on the left.
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.clear();
+        f.rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.05, 0.05, 0.1, 1.0), 0.0);
+        f.rect(40.0, 40.0, 120.0, 120.0, Color::rgba(0.9, 0.2, 0.2, 1.0), 8.0);
+    }
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    // Frame 2: the same tree, the marker rect moved to the right. (The
+    // engine clears the glass frame every tick: the command count stays the
+    // same, so this is exactly the partial-repaint path — a regression here
+    // once shipped old-frame ghosts over the whole glass.)
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.clear();
+        f.rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.05, 0.05, 0.1, 1.0), 0.0);
+        f.rect(400.0, 400.0, 120.0, 120.0, Color::rgba(0.9, 0.2, 0.2, 1.0), 8.0);
+    }
+    assert!(d.tick(&vh, 2.0, true, &glass));
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(ups.len(), 2, "both changed frames upload");
+    // The partial repaint's upload equals a full repaint of frame 2.
+    let mut cmds = Vec::new();
+    cmds.push(shrike_core::ui::DrawCmd::Rect {
+        x: 0.0, y: 0.0, w: GLASS_W as f32, h: GLASS_H as f32,
+        color: Color::rgba(0.05, 0.05, 0.1, 1.0), rounding: 0.0,
+    });
+    cmds.push(shrike_core::ui::DrawCmd::Rect {
+        x: 400.0, y: 400.0, w: 120.0, h: 120.0,
+        color: Color::rgba(0.9, 0.2, 0.2, 1.0), rounding: 8.0,
+    });
+    let full = shrike_core::raster::render(&cmds, &[], GLASS_W, GLASS_H);
+    assert_eq!(ups[1], full, "the partial repaint's upload equals a full repaint");
+    // Frame 3: the marker moves again to yet another region — a second
+    // partial repaint in a row must not leak the first frame's content
+    // outside its own box (the double-buffer swap regression).
+    {
+        let mut f = glass.lock().unwrap_or_else(|e| e.into_inner());
+        f.clear();
+        f.rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.05, 0.05, 0.1, 1.0), 0.0);
+        f.rect(200.0, 800.0, 120.0, 120.0, Color::rgba(0.2, 0.9, 0.2, 1.0), 8.0);
+    }
+    assert!(d.tick(&vh, 2.5, true, &glass));
+    let ups = uploads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut cmds3 = Vec::new();
+    cmds3.push(shrike_core::ui::DrawCmd::Rect {
+        x: 0.0, y: 0.0, w: GLASS_W as f32, h: GLASS_H as f32,
+        color: Color::rgba(0.05, 0.05, 0.1, 1.0), rounding: 0.0,
+    });
+    cmds3.push(shrike_core::ui::DrawCmd::Rect {
+        x: 200.0, y: 800.0, w: 120.0, h: 120.0,
+        color: Color::rgba(0.2, 0.9, 0.2, 1.0), rounding: 8.0,
+    });
+    let full3 = shrike_core::raster::render(&cmds3, &[], GLASS_W, GLASS_H);
+    assert_eq!(ups[2], full3, "the second partial repaint equals its own full repaint");
+
+    // Frame 4: nothing changes — nothing uploads.
+    assert!(d.tick(&vh, 3.0, true, &glass));
+    assert_eq!(uploads.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+}
