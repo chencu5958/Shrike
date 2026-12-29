@@ -17,6 +17,7 @@ use crate::dev;
 use crate::ext;
 use crate::loader::extpkg;
 use crate::phone;
+use crate::storage;
 use crate::ui;
 
 use dispatch::{ARRIVE_M, EVADE_M, EVADE_S, WAVE_GAP_S, desired_units, reinforcement_role};
@@ -91,6 +92,14 @@ pub struct Engine<H: Host> {
     /// host cannot tell): what `shrike.game.language()` returns and what
     /// `shrike.language` on the bus carries.
     language: GameLanguage,
+    /// Extension data (`shrike.storage`): `<data dir>/extensions/<id>/...`.
+    storage: std::sync::Arc<storage::Storage>,
+    /// True once [`Engine::set_data_dir`] was called (the host's data dir);
+    /// otherwise the extensions folder decides (`<package>/data`).
+    data_dir_set: bool,
+    /// `shrike.host.openUrl`: the host adapter's browser opener, when it has
+    /// one ([`Engine::set_open_url`]).
+    open_url: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// True once the host has answered with a language at all: the first
     /// answer is taken at once, later changes wait for [`LANGUAGE_SETTLE_S`].
     language_seen: bool,
@@ -129,7 +138,29 @@ impl<H: Host> Engine<H> {
             language: GameLanguage::english(),
             language_seen: false,
             pending_language: None,
+            storage: std::sync::Arc::new(storage::Storage::new(std::path::PathBuf::from("data"))),
+            data_dir_set: false,
+            open_url: None,
         }
+    }
+
+    /// Let extensions open a URL in the player's default browser
+    /// (`shrike.host.openUrl`); the host adapter supplies the opener.
+    pub fn set_open_url(&mut self, opener: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.open_url = Some(std::sync::Arc::new(opener));
+    }
+
+    /// Folder for `shrike.storage`: the host's per-user data folder
+    /// (`Host::data_dir`). Without it Core uses `<package>/data` next to the
+    /// extensions.
+    pub fn set_data_dir(&mut self, dir: &std::path::Path) {
+        self.storage = std::sync::Arc::new(storage::Storage::new(dir.to_path_buf()));
+        self.data_dir_set = true;
+    }
+
+    /// The folder `shrike.storage` writes to.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.storage.root()
     }
 
     /// The draw frame the host overlay callback replays every frame.

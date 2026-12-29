@@ -373,6 +373,16 @@ fn the_cjk_font_is_found_under_its_canonical_or_any_shipped_name() {
 /// Build the plugin: one `Engine`, the extensions, the init toast and the HUD.
 pub fn create(host: ViseHost) -> ShrikePlugin {
     let mut engine = Engine::new(host);
+    // `shrike.host.openUrl`: the default browser (ShellExecuteW).
+    engine.set_open_url(super::host::open_url);
+    // `shrike.storage`: the player's data folder (outside the package, so
+    // package updates and the 32 MiB payload limit never touch it).
+    if let Some(dir) = shrike_core::api::Host::data_dir(engine.host()) {
+        engine
+            .host()
+            .log(VISE_LOG_INFO, &format!("data dir: {}", dir.display()));
+        engine.set_data_dir(&dir);
+    }
 
     // Package layout: <pkg>/plugins/<asi> -> <pkg>/extensions/*.js.
     // Flat layout: <plugins>/<asi> -> <plugins>/extensions/*.js.

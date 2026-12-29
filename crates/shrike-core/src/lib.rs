@@ -15,6 +15,7 @@ pub mod media;
 pub mod net;
 pub mod phone;
 pub mod raster;
+pub mod storage;
 pub mod ui;
 
 pub use api::*;

@@ -50,6 +50,9 @@ pub struct ExtensionManifest {
     /// `"net": { "allow": ["host", "*.suffix"] }`: the hosts the extension may
     /// reach with `shrike.http.fetch`. Empty: no network at all.
     pub net_allow: Vec<String>,
+    /// `"storage": { "secure": true }`: may use the sealed `shrike.storage.secure`
+    /// namespace (Windows DPAPI). The plain namespace needs no grant.
+    pub secure_storage: bool,
 }
 
 /// Parse and validate a manifest. `folder` is the extension folder name, which
@@ -105,6 +108,7 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
     let background = optional_str_list(&root, "background", &["audio", "video", "tick", "net"])?;
     let (bus_publish, bus_subscribe, bus_expose) = parse_bus(&id, root.get("bus"))?;
     let net_allow = parse_net(root.get("net"))?;
+    let secure_storage = parse_storage(root.get("storage"))?;
 
     Ok(ExtensionManifest {
         id,
@@ -119,7 +123,23 @@ pub fn parse_manifest(folder: &str, text: &str) -> Result<ExtensionManifest, Str
         bus_subscribe,
         bus_expose: bus_expose,
         net_allow,
+        secure_storage,
     })
+}
+
+/// `"storage"`: `{ "secure": true }` grants the sealed namespace.
+fn parse_storage(storage: Option<&Json>) -> Result<bool, String> {
+    let Some(storage) = storage else {
+        return Ok(false);
+    };
+    if !matches!(storage, Json::Object(_)) {
+        return Err("\"storage\" must be an object like {\"secure\": true}".to_string());
+    }
+    match storage.get("secure") {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err("\"storage.secure\" must be true or false".to_string()),
+    }
 }
 
 /// `"net"`: the hosts the extension may reach (`"allow": ["music.163.com",
@@ -371,5 +391,16 @@ mod tests {
         // Without a namespace, publish keys sit under the extension id.
         let m = parse_manifest("phone-music", r#"{"schema":"shrike.ext.v1","id":"phone-music","version":"0.1.0","entry":"m.js","bus":{"publish":["phone-music.nowPlaying"]}}"#).unwrap();
         assert_eq!(m.bus_publish, vec!["phone-music.nowPlaying".to_string()]);
+    }
+
+    #[test]
+    fn storage_secure_is_opt_in() {
+        let base = r#"{"schema":"shrike.ext.v1","id":"phone","version":"0.1.0","entry":"p.js""#;
+        let with = |extra: &str| parse_manifest("phone", &format!("{base}{extra}}}"));
+        assert!(!with("").unwrap().secure_storage, "plain needs no grant");
+        assert!(with(r#","storage":{"secure":true}"#).unwrap().secure_storage);
+        assert!(!with(r#","storage":{"secure":false}"#).unwrap().secure_storage);
+        assert!(with(r#","storage":true"#).unwrap_err().contains("object"));
+        assert!(with(r#","storage":{"secure":"yes"}"#).unwrap_err().contains("true or false"));
     }
 }

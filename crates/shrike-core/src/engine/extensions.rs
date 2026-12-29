@@ -75,6 +75,8 @@ impl<H: Host> Engine<H> {
                 self.ui.clone(),
                 self.phone.clone(),
                 self.apps.clone(),
+                self.storage.clone(),
+                self.open_url.clone(),
                 &self.language,
             )?);
         }
@@ -90,6 +92,11 @@ impl<H: Host> Engine<H> {
     /// The package's `extensions/` folder: extensions resolve their `assets/`
     /// files under it (`shrike.phone.video` / `shrike.phone.audio`).
     pub fn set_extensions_dir(&mut self, dir: &std::path::Path) {
+        if !self.data_dir_set {
+            if let Some(data) = dir.parent().map(|p| p.join("data")) {
+                self.storage = std::sync::Arc::new(crate::storage::Storage::new(data));
+            }
+        }
         if let Some(ext) = self.ext.as_ref() {
             ext.set_extensions_dir(dir);
         }
@@ -120,12 +127,15 @@ impl<H: Host> Engine<H> {
         self.apps.clear_caps();
         if let Some(ext) = &self.ext {
             ext.clear_net_policies();
+            ext.clear_storage_policies();
         }
         let deny = read_cap_denies(dir.parent().map(|p| p.join("shrike.ini")).as_deref());
         match ext::ExtRuntime::new(
             self.ui.clone(),
             self.phone.clone(),
             self.apps.clone(),
+            self.storage.clone(),
+            self.open_url.clone(),
             &self.language,
         ) {
             Ok(runtime) => {
@@ -212,6 +222,7 @@ impl<H: Host> Engine<H> {
                     self.apps.set_caps(&manifest.id, caps);
                     if let Some(ext) = &self.ext {
                         ext.set_net_policy(&manifest.id, manifest.net_allow.clone());
+                        ext.set_storage_policy(&manifest.id, manifest.secure_storage);
                     }
                     let entry = folder.join(&manifest.entry);
                     pkg.path = std::path::absolute(&entry).unwrap_or(entry.clone());

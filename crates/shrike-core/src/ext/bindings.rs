@@ -4,6 +4,16 @@
 use super::*;
 use super::assets::{draw_picture_image, draw_video_image, resolve_asset, target};
 
+/// The extension whose code is running. While a phone app draws, `cur_ext`
+/// is the app id: its extension is the one that registered it.
+fn owner_ext(s: &Shared) -> String {
+    let ext = s.cur_ext.clone();
+    if s.net.contains_key(&ext) || s.secure_storage.contains(&ext) {
+        return ext;
+    }
+    s.app_ext.get(&ext).cloned().unwrap_or(ext)
+}
+
 /// Install the `__shrike_*` globals and evaluate the shim into `ctx`.
 pub(super) fn install(
     ctx: &rquickjs::Ctx<'_>,
@@ -764,14 +774,7 @@ pub(super) fn install(
                             .unwrap_or_else(|| d.join("cache"))
                     });
                     let ext = s.cur_ext.clone();
-                    // While a phone app draws, `cur_ext` is the app id: its
-                    // extension is the one that registered it.
-                    let owner = s
-                        .net
-                        .get(&ext)
-                        .map(|_| ext.clone())
-                        .or_else(|| s.app_ext.get(&ext).cloned())
-                        .unwrap_or_else(|| ext.clone());
+                    let owner = owner_ext(&s);
                     let policy = s.net.get(&owner).cloned().unwrap_or_default();
                     (s.http.clone(), dir, ext, policy, owner)
                 };
@@ -1117,6 +1120,108 @@ pub(super) fn install(
             "__shrike_jobs",
             Function::new(ctx.clone(), move |ctx: rquickjs::Ctx<'_>| {
                 drain(&ctx, &shared);
+            })?,
+        )?;
+    }
+    // `shrike.storage`: plain and DPAPI-sealed key/value namespaces per
+    // extension. One entry point returning a JSON envelope:
+    //   {"ok":true,"value":...} or {"ok":false,"error":"..."}
+    // op: "get" | "set" | "remove" | "keys" | "clear" | "allowed".
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_storage",
+            Function::new(
+                ctx.clone(),
+                move |op: String, secure: bool, key: String, value: String| -> String {
+                    fn reply(ok: bool, value: crate::json::Json, error: String) -> String {
+                        let mut map = std::collections::BTreeMap::new();
+                        if ok {
+                            map.insert("ok".to_string(), crate::json::Json::Bool(true));
+                            map.insert("value".to_string(), value);
+                        } else {
+                            map.insert("ok".to_string(), crate::json::Json::Bool(false));
+                            map.insert("error".to_string(), crate::json::Json::Str(error));
+                        }
+                        crate::json::stringify(&crate::json::Json::Object(map))
+                    }
+                    let s = shared.borrow();
+                    let owner = owner_ext(&s);
+                    let allowed = !secure || s.secure_storage.contains(&owner);
+                    if op == "allowed" {
+                        return reply(true, crate::json::Json::Bool(allowed), String::new());
+                    }
+                    if !allowed {
+                        return reply(
+                            false,
+                            crate::json::Json::Null,
+                            "secure storage is not allowed (add \"storage\": {\"secure\": true} to shrike.ext.json)".to_string(),
+                        );
+                    }
+                    match op.as_str() {
+                        "get" => match s.storage.get(&owner, secure, &key) {
+                            Ok(Some(text)) => reply(
+                                true,
+                                crate::json::parse(&text).unwrap_or(crate::json::Json::Null),
+                                String::new(),
+                            ),
+                            Ok(None) => reply(true, crate::json::Json::Null, String::new()),
+                            Err(e) => reply(false, crate::json::Json::Null, e),
+                        },
+                        "set" => match s.storage.set(&owner, secure, &key, &value) {
+                            Ok(()) => reply(true, crate::json::Json::Null, String::new()),
+                            Err(e) => reply(false, crate::json::Json::Null, e),
+                        },
+                        "remove" => match s.storage.remove(&owner, secure, &key) {
+                            Ok(had) => reply(true, crate::json::Json::Bool(had), String::new()),
+                            Err(e) => reply(false, crate::json::Json::Null, e),
+                        },
+                        "keys" => match s.storage.keys(&owner, secure) {
+                            Ok(keys) => reply(
+                                true,
+                                crate::json::Json::Array(
+                                    keys.into_iter().map(crate::json::Json::Str).collect(),
+                                ),
+                                String::new(),
+                            ),
+                            Err(e) => reply(false, crate::json::Json::Null, e),
+                        },
+                        "clear" => match s.storage.clear(&owner, secure) {
+                            Ok(()) => reply(true, crate::json::Json::Null, String::new()),
+                            Err(e) => reply(false, crate::json::Json::Null, e),
+                        },
+                        other => reply(
+                            false,
+                            crate::json::Json::Null,
+                            format!("unknown storage op: {other}"),
+                        ),
+                    }
+                },
+            )?,
+        )?;
+    }
+    // `shrike.host.openUrl`: hand an http(s) URL to the host adapter, which
+    // opens it in the player's default browser.
+    {
+        let shared = shared.clone();
+        globals.set(
+            "__shrike_host_open_url",
+            Function::new(ctx.clone(), move |url: String| -> bool {
+                let url = url.trim().to_string();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    shared
+                        .borrow_mut()
+                        .logs
+                        .push(format!("host.openUrl: only http/https URLs: {url}"));
+                    return false;
+                }
+                let opener = shared.borrow().open_url.clone();
+                let ok = opener.map(|f| f(&url)).unwrap_or(false);
+                shared.borrow_mut().logs.push(format!(
+                    "host.openUrl: {url} ({})",
+                    if ok { "opened" } else { "failed" }
+                ));
+                ok
             })?,
         )?;
     }

@@ -281,7 +281,7 @@ fn the_shipped_music_app_takes_typed_pinyin_on_its_search_tab() {
     let mut engine = Engine::new(TestHost::new());
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/shrike/extensions");
-    assert_eq!(engine.load_extensions_dir(&dir), 6);
+    assert_eq!(engine.load_extensions_dir(&dir), 7);
     engine.tick(0.5);
     engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
     engine.host_mut().tap_tile("shrike_music");

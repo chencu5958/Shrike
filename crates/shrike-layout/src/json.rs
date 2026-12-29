@@ -224,6 +224,82 @@ impl Parser<'_> {
     }
 }
 
+
+/// Serialize a value back to compact JSON text (the inverse of [`parse`]).
+pub fn stringify(value: &Json) -> String {
+    let mut out = String::new();
+    write_value(value, &mut out);
+    out
+}
+
+fn write_value(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Number(n) => {
+            if !n.is_finite() {
+                out.push_str("null");
+            } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                out.push_str(&format!("{}", *n as i64));
+            } else {
+                out.push_str(&format!("{n}"));
+            }
+        }
+        Json::Str(s) => write_string(s, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(k, out);
+                out.push(':');
+                write_value(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_string(s: &str, out: &mut String) {
+    const BACKSLASH: char = 92 as char;
+    out.push('"');
+    for c in s.chars() {
+        let code = c as u32;
+        if c == '"' || code == 92 {
+            out.push(BACKSLASH);
+            out.push(c);
+        } else if code == 10 {
+            out.push(BACKSLASH);
+            out.push('n');
+        } else if code == 13 {
+            out.push(BACKSLASH);
+            out.push('r');
+        } else if code == 9 {
+            out.push(BACKSLASH);
+            out.push('t');
+        } else if code < 0x20 {
+            out.push(BACKSLASH);
+            out.push('u');
+            out.push_str(&format!("{:04x}", code));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +346,15 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "should reject {bad:?}");
         }
+    }
+    #[test]
+    fn stringify_is_the_inverse_of_parse() {
+        let text = r#"{"a":1,"b":[true,null,"x\"y\nz"],"c":{"d":-2.5},"e":"中"}"#;
+        let v = parse(text).unwrap();
+        assert_eq!(parse(&stringify(&v)).unwrap(), v);
+        assert_eq!(stringify(&Json::Null), "null");
+        assert_eq!(stringify(&Json::Number(300.0)), "300");
+        assert_eq!(stringify(&Json::Number(0.5)), "0.5");
+        assert_eq!(stringify(&Json::Str("中\"".to_string())), "\"中\\\"\"");
     }
 }

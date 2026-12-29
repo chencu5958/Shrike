@@ -135,7 +135,12 @@ var shrike = (function () {
     // An event to the host: the host decides what to do with it; nothing in
     // the extension or in Core knows which host it is.
     host: {
-      emit: function (n, p) { __shrike_host_emit(String(n), JSON.stringify(p === undefined ? null : p)); }
+      emit: function (n, p) { __shrike_host_emit(String(n), JSON.stringify(p === undefined ? null : p)); },
+      // Open an http/https URL in the player's default browser; false when the
+      // URL is not http(s) or the host cannot open a browser.
+      openUrl: function (url) {
+        return __shrike_host_open_url(String(url === undefined || url === null ? "" : url));
+      }
     },
     toast: function (m, kind) {
       __shrike_toast(String(m), (kind === undefined || kind === null) ? "" : String(kind));
@@ -345,6 +350,35 @@ var shrike = (function () {
         });
       }
     },
+    // Persistent storage: `shrike.storage.plain` (a readable JSON file) and
+    // `shrike.storage.secure` (Windows DPAPI, current user; the manifest must
+    // say "storage": {"secure": true}). Values are JSON: `set(key, value)`
+    // takes anything JSON can hold, `get(key)` returns it (null when unset).
+    storage: (function () {
+      function call(op, secure, key, value) {
+        var raw = __shrike_storage(
+          op,
+          !!secure,
+          key === undefined || key === null ? "" : String(key),
+          value === undefined ? "" : String(value));
+        var r = JSON.parse(raw);
+        if (!r.ok) throw new Error(r.error);
+        return r.value;
+      }
+      function area(secure) {
+        return {
+          get: function (key) { return call("get", secure, key); },
+          set: function (key, value) {
+            call("set", secure, key, JSON.stringify(value === undefined ? null : value));
+            return true;
+          },
+          remove: function (key) { return !!call("remove", secure, key); },
+          keys: function () { return call("keys", secure) || []; },
+          clear: function () { call("clear", secure); }
+        };
+      }
+      return { plain: area(false), secure: area(true) };
+    })(),
     // Animations: the native library of Core (`crates/shrike-core/src/anim.rs`,
     // `__shrike_anim_*`). Curves, timing, delay / loop / alternate, keyed
     // transitions, stagger and sequences all run there; this object only

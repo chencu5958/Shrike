@@ -6,6 +6,10 @@ fn new_test_runtime() -> ExtRuntime {
         crate::ui::shared(),
         Arc::new(PhoneShared::new()),
         Arc::new(crate::apps::Apps::new()),
+        Arc::new(crate::storage::Storage::new(
+            std::env::temp_dir().join("shrike-ext-test-storage"),
+        )),
+        Some(Arc::new(|url: &str| url.starts_with("https://"))),
         &crate::api::GameLanguage::english(),
     )
     .unwrap()
@@ -397,4 +401,66 @@ fn shrike_anim_is_the_native_animation_api() {
             "forgotten 0",
         ]
     );
+}
+
+#[test]
+fn storage_plain_is_per_extension_and_secure_needs_a_grant() {
+    let ext = new_test_runtime();
+    ext.load(
+        "store",
+        r#"
+        shrike.storage.plain.set("volume", 0.5);
+        shrike.storage.plain.set("last", "charts");
+        shrike.log("get " + shrike.storage.plain.get("volume"));
+        shrike.log("keys " + shrike.storage.plain.keys().join(","));
+        shrike.log("remove " + shrike.storage.plain.remove("last"));
+        shrike.log("missing " + shrike.storage.plain.get("last"));
+        var err = "";
+        try { shrike.storage.secure.get("token"); } catch (e) { err = e.message; }
+        shrike.log("secure " + err);
+        "#,
+    )
+    .unwrap();
+    let logs = ext.take_logs();
+    assert_eq!(logs[0], "get 0.5");
+    assert_eq!(logs[1], "keys last,volume");
+    assert_eq!(logs[2], "remove true");
+    assert_eq!(logs[3], "missing null");
+    assert!(logs[4].contains("secure storage is not allowed"), "{}", logs[4]);
+
+    ext.set_storage_policy("store", true);
+    ext.load(
+        "store",
+        r#"
+        shrike.storage.secure.set("token", "abc");
+        shrike.log("secure " + shrike.storage.secure.get("token"));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(ext.take_logs(), vec!["secure abc"]);
+}
+
+#[test]
+fn host_open_url_only_hands_http_and_https_to_the_host() {
+    let ext = new_test_runtime();
+    ext.load(
+        "openurl",
+        r#"
+        shrike.log("ok " + shrike.host.openUrl("https://example.com/help"));
+        shrike.log("http " + shrike.host.openUrl("http://example.com/"));
+        shrike.log("bad " + shrike.host.openUrl("javascript:alert(1)"));
+        shrike.log("bad2 " + shrike.host.openUrl("file:///C:/Windows/win.ini"));
+        "#,
+    )
+    .unwrap();
+    let logs = ext.take_logs();
+    // The test runtime's opener accepts https:// only.
+    assert_eq!(logs[0], "host.openUrl: https://example.com/help (opened)");
+    assert_eq!(logs[1], "ok true");
+    assert_eq!(logs[2], "host.openUrl: http://example.com/ (failed)");
+    assert_eq!(logs[3], "http false");
+    assert_eq!(logs[4], "host.openUrl: only http/https URLs: javascript:alert(1)");
+    assert_eq!(logs[5], "bad false");
+    assert_eq!(logs[6], "host.openUrl: only http/https URLs: file:///C:/Windows/win.ini");
+    assert_eq!(logs[7], "bad2 false");
 }

@@ -196,6 +196,14 @@
 		},
 		host: {
 			emit: (n, p) => console.log("[shrike] host.emit", n, p),
+			// The preview has no browser handoff: record what would be opened.
+			openUrl: (url) => {
+				url = String(url);
+				const ok = /^https?:\/\//i.test(url);
+				if (ok) (S.openedUrls = S.openedUrls || []).push(url);
+				console.log("[shrike] host.openUrl", url, ok ? "(opened)" : "(only http/https)");
+				return ok;
+			},
 		},
 		toast: (text, kind) => S.toasts.push({ text: String(text), kind: kind || "info", until: S.time + 5000 }),
 		onTick: (f) => S.ticks.push({ name: S.cur || "", fn: f }),
@@ -236,6 +244,34 @@
 					};
 				},
 			};
+		})(),
+		// Storage (in-memory in the preview): plain + secure namespaces with
+		// the same API as the runtime's `shrike.storage`.
+		storage: (() => {
+			const areas = { plain: new Map(), secure: new Map() };
+			function area(name) {
+				const map = areas[name];
+				return {
+					get(key) {
+						const raw = map.get(String(key));
+						return raw === undefined ? null : JSON.parse(raw);
+					},
+					set(key, value) {
+						map.set(String(key), JSON.stringify(value === undefined ? null : value));
+						return true;
+					},
+					remove(key) {
+						return map.delete(String(key));
+					},
+					keys() {
+						return [...map.keys()].sort();
+					},
+					clear() {
+						map.clear();
+					},
+				};
+			}
+			return { plain: area("plain"), secure: area("secure") };
 		})(),
 		// Animations: the browser preview's own copy of the runtime's native
 		// `shrike.anim` (Core's anim.rs). Same API, plain JS here.

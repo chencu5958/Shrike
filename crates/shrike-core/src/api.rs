@@ -172,4 +172,18 @@ pub trait Host {
     fn language(&self) -> Option<GameLanguage> {
         None
     }
+
+    /// Where Core keeps extension data (`shrike.storage`): the host's
+    /// per-user data folder. `None`: Core uses `<package>/data` next to the
+    /// extension files.
+    fn data_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Open `url` (http or https only) in the player's default browser
+    /// (`shrike.host.openUrl`). False when the host has no way to do it.
+    fn open_url(&self, url: &str) -> bool {
+        let _ = url;
+        false
+    }
 }

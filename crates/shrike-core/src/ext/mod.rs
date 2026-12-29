@@ -110,6 +110,13 @@ struct Shared {
     /// Timelines of `shrike.anim.sequence`.
     sequences: std::collections::HashMap<u32, crate::anim::Sequence>,
     next_seq: u32,
+    /// `shrike.storage` (plain + DPAPI-sealed files under the data folder).
+    storage: std::sync::Arc<crate::storage::Storage>,
+    /// Extensions whose manifest grants the sealed `storage.secure` namespace.
+    secure_storage: std::collections::HashSet<String>,
+    /// `shrike.host.openUrl`: the host adapter's "open in the default browser",
+    /// when it has one.
+    open_url: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -207,12 +214,16 @@ impl ExtRuntime {
         ui: SharedUi,
         phone: Arc<PhoneShared>,
         apps: Arc<crate::apps::Apps>,
+        storage: Arc<crate::storage::Storage>,
+        open_url: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
         language: &crate::api::GameLanguage,
     ) -> Result<Self, ExtError> {
         let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
         let shared = Rc::new(RefCell::new(Shared {
             language: language.tag.clone(),
             origin: Some(Instant::now()),
+            storage,
+            open_url,
             ..Shared::default()
         }));
         {
@@ -430,6 +441,22 @@ impl ExtRuntime {
         let mut s = self.shared.borrow_mut();
         s.net.clear();
         s.app_ext.clear();
+    }
+
+    /// Whether `id` may use the sealed `shrike.storage.secure` namespace
+    /// (its manifest says `"storage": { "secure": true }`).
+    pub fn set_storage_policy(&self, id: &str, secure: bool) {
+        let mut s = self.shared.borrow_mut();
+        if secure {
+            s.secure_storage.insert(id.to_string());
+        } else {
+            s.secure_storage.remove(id);
+        }
+    }
+
+    /// Forget every extension's storage grant (reload).
+    pub fn clear_storage_policies(&self) {
+        self.shared.borrow_mut().secure_storage.clear();
     }
 
     pub fn set_extensions_dir(&self, dir: &std::path::Path) {

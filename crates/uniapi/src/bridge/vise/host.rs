@@ -375,6 +375,33 @@ impl Host for ViseHost {
             }
         }
     }
+
+    /// `shrike.storage`: the player's data folder (`%APPDATA%/Shrike`).
+    fn data_dir(&self) -> Option<std::path::PathBuf> {
+        storage_dir()
+    }
+}
+
+/// Per-user data folder for `shrike.storage`: `%APPDATA%/Shrike` (falling
+/// back to `%LOCALAPPDATA%/Shrike`, then `%USERPROFILE%/AppData/Roaming/Shrike`).
+/// Outside the package on purpose: package updates and the 32 MiB package
+/// payload limit never touch the player's data.
+fn storage_dir() -> Option<std::path::PathBuf> {
+    for key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(dir) = std::env::var_os(key) {
+            if !dir.is_empty() {
+                return Some(std::path::PathBuf::from(dir).join("Shrike"));
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            std::path::PathBuf::from(p)
+                .join("AppData")
+                .join("Roaming")
+                .join("Shrike")
+        })
 }
 
 /// Log a language diagnostic line once per distinct message (the check runs
@@ -488,8 +515,55 @@ pub fn host_ptr() -> *mut ViseHostApiV1 {
     HOST.load(Ordering::Acquire)
 }
 
+
+/// Open `url` in the player's default browser (`ShellExecuteW`). Only http and
+/// https URLs are handed over; anything else returns false without a shell
+/// call. False also when the shell could not start the browser.
+#[cfg(windows)]
+pub fn open_url(url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut std::ffi::c_void;
+    }
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("open");
+    let target = wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    result as isize > 32
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn storage_dir_is_a_shrike_folder_under_the_user_data_dir() {
+        let dir = super::storage_dir().expect("APPDATA is set on Windows");
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("Shrike"));
+    }
+
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
@@ -660,5 +734,12 @@ mod tests {
         assert_eq!(langid_tag(0x0416), Some("pt-BR"));
         assert_eq!(langid_tag(0x0411), Some("ja"));
         assert_eq!(langid_tag(0xffff), None);
+    }
+    #[test]
+    fn open_url_refuses_anything_but_http_and_https() {
+        assert!(!super::open_url("javascript:alert(1)"));
+        assert!(!super::open_url("file:///C:/Windows/win.ini"));
+        assert!(!super::open_url("mailto:a@b.c"));
+        assert!(!super::open_url(""));
     }
 }
