@@ -4,6 +4,7 @@ members = [
     "crates/uniapi",
     "crates/shrike-core",
     "crates/shrike-layout",
+    "crates/shrike-preview",
     "tools/vise-sync",
 ]
 

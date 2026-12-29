@@ -398,3 +398,108 @@ fn a_phone_app_draws_a_video_frame_on_the_display() {
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn leaving_the_app_screen_stops_media_without_background() {
+    // The product guarantee: media plays outside its own app screen only
+    // when the manifest declares `background`. An app that forgets to stop
+    // its own MP3 cannot keep playing after Back to the home grid.
+    use crate::apps::ExtCaps;
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .load_extension(
+            "media",
+            r#"
+            shrike.phone.app("media", "Media", function (w, h) {
+              shrike.ui.text(10, 20, "media", 20, 1, 1, 1, 1, 0, 0);
+            });
+            "#,
+        )
+        .unwrap();
+
+    // A tiny BAF1 video owned by the extension, playing on its screen.
+    let mut baf = Vec::new();
+    baf.extend_from_slice(b"BAF1");
+    baf.extend_from_slice(&4u32.to_le_bytes()); // width
+    baf.extend_from_slice(&4u32.to_le_bytes()); // height
+    baf.extend_from_slice(&1u32.to_le_bytes()); // frames
+    baf.extend_from_slice(&30u32.to_le_bytes()); // fps
+    baf.extend_from_slice(&0u32.to_le_bytes()); // offset of frame 0
+    baf.extend_from_slice(&2u32.to_le_bytes()); // end of frame 0
+    baf.extend_from_slice(&[0xFF, 0xFF]); // RLE data
+    let video = crate::video::Video::open("v1", &baf).expect("baf1 parses");
+    assert!(video.is_playing(), "playback starts immediately");
+    engine.apps.video_opened("media", "v1");
+
+    engine.tick(0.1);
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine.host_mut().tap_tile("shrike_media");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("media"));
+    // The app opens its media while its screen is up (the real sequence —
+    // its draw callback starts the video page).
+    engine
+        .phone
+        .videos
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("v1".to_string(), video);
+    assert!(
+        engine
+            .phone
+            .videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("v1")
+            .unwrap()
+            .is_playing(),
+        "the video plays while its screen is up"
+    );
+
+    // Back to the home grid: no background grant, the video pauses.
+    engine.phone_close_app();
+    engine.tick(0.1);
+    assert!(
+        !engine
+            .phone
+            .videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("v1")
+            .unwrap()
+            .is_playing(),
+        "the video stops when the screen leaves"
+    );
+
+    // A manifest with background video keeps playing across the same exit.
+    engine.apps.set_caps(
+        "media",
+        ExtCaps {
+            bg_video: true,
+            ..ExtCaps::default()
+        },
+    );
+    engine
+        .phone
+        .videos
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut("v1")
+        .unwrap()
+        .set_playing(true);
+    engine.phone_close_app();
+    engine.tick(0.1);
+    assert!(
+        engine
+            .phone
+            .videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("v1")
+            .unwrap()
+            .is_playing(),
+        "background video keeps playing after the screen leaves"
+    );
+}

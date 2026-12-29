@@ -1,0 +1,761 @@
+//! shrike-preview: run the shipped extension bundles in the real Core
+//! runtime — the same QuickJS runtime, native bindings and CPU rasterizer
+//! the game runs — and show the phone screen in a window. No game needed.
+//!
+//! This is a debugging/preview tool, not a second runtime: the bundles, the
+//! shim, the layout and the rasterizer are the production code paths, so
+//! what renders here is what the 3D phone glass shows in-game.
+//!
+//! Usage:
+//!   shrike-preview [--ext <packages/shrike/extensions>] [--lang zh-CN]
+//!                  [--scale 0.75] [--quiet]
+//!   shrike-preview --dump <frames> [--out <dir>]   (headless smoke test,
+//!                                                   writes PPM frames)
+//!
+//! Window: click = in-app tap (or launch a tile on the preview home),
+//! 1..9 = launch the n-th app, Esc/Back = close the app screen,
+//! arrows/Enter = the app's own D-pad keys.
+
+use shrike_core::api::{
+    Capabilities, EntityId, GameLanguage, GameTime, Host, HostError, PhoneState, PlayerState,
+    PoliceRole,
+};
+use shrike_core::engine::Engine;
+use shrike_core::phone::{GLASS_H, GLASS_W};
+use shrike_core::raster;
+use shrike_core::ui::{Color, DrawCmd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Host: a tiny stand-in for the game. The phone is always open, tiles are a
+// simple list, taps are queued by the window's click handler.
+// ---------------------------------------------------------------------------
+
+struct PreviewHost {
+    tiles: Vec<(String, String)>,
+    taps: Vec<(String, u32)>,
+    language: Option<GameLanguage>,
+    data_dir: PathBuf,
+}
+
+impl PreviewHost {
+    fn new(lang: &str, data_dir: PathBuf) -> Self {
+        Self {
+            tiles: Vec::new(),
+            taps: Vec::new(),
+            language: Some(GameLanguage {
+                tag: lang.to_string(),
+            }),
+            data_dir,
+        }
+    }
+
+    fn tile_labels(&self) -> Vec<(String, String)> {
+        self.tiles.clone()
+    }
+
+    /// The player clicked the home tile `name`.
+    fn tap_tile(&mut self, name: &str) {
+        match self.taps.iter_mut().find(|(n, _)| n == name) {
+            Some((_, n)) => *n += 1,
+            None => self.taps.push((name.to_string(), 1)),
+        }
+    }
+}
+
+impl Host for PreviewHost {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            native_invoke: false,
+            storage: true,
+            ..Default::default()
+        }
+    }
+
+    fn player(&self) -> PlayerState {
+        PlayerState::default()
+    }
+
+    fn set_wanted(&mut self, _level: u32) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn spawn_police(
+        &mut self,
+        _role: PoliceRole,
+        _target: shrike_core::api::Vec3,
+    ) -> Result<EntityId, HostError> {
+        Ok(EntityId(0))
+    }
+
+    fn despawn(&mut self, _id: EntityId) {}
+
+    fn unit_position(&self, _id: EntityId) -> Option<shrike_core::api::Vec3> {
+        None
+    }
+
+    fn officer_has_los(&self, _id: EntityId, _at: shrike_core::api::Vec3) -> bool {
+        false
+    }
+
+    fn phone_state(&self) -> PhoneState {
+        PhoneState {
+            open: true,
+            rect: [0.775, 0.445, 0.175, 0.485],
+        }
+    }
+
+    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+        if !self.tiles.iter().any(|(n, _)| n == name) {
+            self.tiles.push((name.to_string(), label.to_string()));
+        }
+        true
+    }
+
+    fn phone_tile_poll(&mut self, name: &str) -> u32 {
+        match self.taps.iter_mut().find(|(n, _)| n == name) {
+            Some((_, n)) => std::mem::take(n),
+            None => 0,
+        }
+    }
+
+    fn language(&self) -> Option<GameLanguage> {
+        self.language.clone()
+    }
+
+    fn game_time(&self) -> Option<GameTime> {
+        // A fixed clock: 2019-09-28 09:16:52, like the clock demo page.
+        Some(GameTime {
+            hour: 9,
+            minute: 16,
+            second: 52,
+            day: 28,
+            month: 9,
+            year: 2019,
+            weekday: 6,
+        })
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        Some(self.data_dir.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview home: the game's native phone shell does not exist here, so the
+// tool draws its own tile grid with the same rasterizer.
+// ---------------------------------------------------------------------------
+
+struct TileRect {
+    name: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn tile_rects(count: usize) -> Vec<TileRect> {
+    let (cw, ch, gap, x0, y0) = (190.0, 170.0, 24.0, 36.0, 170.0);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let col = i % 3;
+        let row = i / 3;
+        out.push(TileRect {
+            name: String::new(),
+            x: x0 + (cw + gap) * col as f32,
+            y: y0 + (ch + gap) * row as f32,
+            w: cw,
+            h: ch,
+        });
+    }
+    out
+}
+
+fn home_cmds(tiles: &[(String, String)], active_hint: &str) -> Vec<DrawCmd> {
+    let dark = Color::rgba(0.06, 0.07, 0.10, 1.0);
+    let card = Color::rgba(0.11, 0.13, 0.18, 1.0);
+    let white = Color::rgba(0.92, 0.94, 0.98, 1.0);
+    let gray = Color::rgba(0.62, 0.67, 0.76, 1.0);
+    let accent = Color::rgba(0.49, 0.77, 1.0, 1.0);
+    let mut c = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: GLASS_W as f32, h: GLASS_H as f32, color: dark, rounding: 0.0 },
+        DrawCmd::Text {
+            x: 36.0,
+            y: 58.0,
+            text: "Shrike Preview".into(),
+            size_px: 38.0,
+            color: white,
+            align: 0,
+            weight: 2,
+            max_width: 0.0,
+        },
+        DrawCmd::Text {
+            x: 36.0,
+            y: 118.0,
+            text: format!("{active_hint}click a tile · 1-9 · Esc back"),
+            size_px: 19.0,
+            color: gray,
+            align: 0,
+            weight: 0,
+            max_width: 0.0,
+        },
+    ];
+    let rects = tile_rects(tiles.len());
+    for (i, (name, label)) in tiles.iter().enumerate() {
+        let Some(r) = rects.get(i) else { break };
+        let _ = name;
+        c.push(DrawCmd::Rect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            color: card,
+            rounding: 16.0,
+        });
+        c.push(DrawCmd::Text {
+            x: r.x + r.w / 2.0,
+            y: r.y + 66.0,
+            text: (i + 1).to_string(),
+            size_px: 34.0,
+            color: accent,
+            align: 1,
+            weight: 2,
+            max_width: 0.0,
+        });
+        c.push(DrawCmd::Text {
+            x: r.x + r.w / 2.0,
+            y: r.y + 122.0,
+            text: label.clone(),
+            size_px: 20.0,
+            color: white,
+            align: 1,
+            weight: 0,
+            max_width: r.w - 16.0,
+        });
+    }
+    c
+}
+
+fn home_tile_at(tiles: &[(String, String)], gx: f32, gy: f32) -> Option<String> {
+    let rects = tile_rects(tiles.len());
+    for (i, (name, _)) in tiles.iter().enumerate() {
+        let Some(r) = rects.get(i) else { break };
+        if gx >= r.x && gx <= r.x + r.w && gy >= r.y && gy <= r.y + r.h {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Render: the active app's screen from the glass frame (the real production
+// path), or the preview home when no app is up.
+// ---------------------------------------------------------------------------
+
+fn render_frame(engine: &mut Engine<PreviewHost>, buf: &mut Vec<u8>) -> Vec<u8> {
+    let glass = engine.phone_glass();
+    let active = engine.phone_active().is_some();
+    let frame = glass.lock().unwrap_or_else(|e| e.into_inner());
+    if active {
+        raster::render_into(&frame.cmds, &frame.images, GLASS_W as u32, GLASS_H as u32, buf);
+    } else {
+        let tiles = engine.host().tile_labels();
+        let cmds = home_cmds(&tiles, "");
+        raster::render_into(&cmds, &frame.images, GLASS_W as u32, GLASS_H as u32, buf);
+    }
+    buf.clone()
+}
+
+fn write_ppm(path: &Path, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(f, "P6\n{} {}\n255\n", GLASS_W, GLASS_H)?;
+    for px in rgba.chunks_exact(4) {
+        f.write_all(&px[0..3])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Input shared with the window procedure.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Input {
+    /// Click at glass coordinates.
+    Tap(f32, f32),
+    /// Win32 virtual-key code.
+    Key(u32),
+}
+
+static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
+
+struct Shared {
+    rgba: Vec<u8>,
+    scale: f32,
+    input: Vec<Input>,
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+struct Args {
+    ext: PathBuf,
+    lang: String,
+    scale: f32,
+    quiet: bool,
+    dump: Option<u32>,
+    out: PathBuf,
+    /// Launch the n-th tile at startup (dump mode / automation).
+    launch: Option<usize>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        ext: PathBuf::from("packages/shrike/extensions"),
+        lang: "zh-CN".into(),
+        scale: 0.75,
+        quiet: false,
+        dump: None,
+        out: PathBuf::from("preview-dump"),
+        launch: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--ext" => a.ext = it.next().ok_or("--ext needs a value")?.into(),
+            "--lang" => a.lang = it.next().ok_or("--lang needs a value")?,
+            "--scale" => {
+                a.scale = it
+                    .next()
+                    .ok_or("--scale needs a value")?
+                    .parse::<f32>()
+                    .map_err(|_| "--scale needs a number")?
+                    .clamp(0.2, 2.0);
+            }
+            "--dump" => {
+                a.dump = Some(
+                    it.next()
+                        .ok_or("--dump needs a frame count")?
+                        .parse::<u32>()
+                        .map_err(|_| "--dump needs a number")?,
+                );
+            }
+            "--out" => a.out = it.next().ok_or("--out needs a value")?.into(),
+            "--quiet" => a.quiet = true,
+            "--launch" => {
+                a.launch = Some(
+                    it.next()
+                        .ok_or("--launch needs a tile number")?
+                        .parse::<usize>()
+                        .map_err(|_| "--launch needs a number")?,
+                );
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(a)
+}
+
+/// The CJK fallback the uniapi bridge loads in-game (`HarmonyOS Sans SC`).
+fn load_cjk(ext_dir: &Path) {
+    let fonts = ext_dir
+        .parent()
+        .map(|p| p.join("textures/media/fonts"))
+        .unwrap_or_else(|| PathBuf::from("textures/media/fonts"));
+    let canonical = fonts.join("HarmonyOS_Sans_SC.ttf");
+    let face = if canonical.is_file() {
+        canonical
+    } else {
+        let mut first = None;
+        if let Ok(rd) = std::fs::read_dir(&fonts) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if matches!(p.extension().and_then(|e| e.to_str()), Some("ttf" | "otf")) {
+                    first = Some(p);
+                    break;
+                }
+            }
+        }
+        match first {
+            Some(p) => p,
+            None => return,
+        }
+    };
+    let ok = shrike_core::font::load_fallback(&face);
+    println!("cjk font: {} ({})", face.display(), if ok { "loaded" } else { "FAILED" });
+}
+
+fn boot_engine(args: &Args) -> Result<Engine<PreviewHost>, String> {
+    let ext_dir = args.ext.canonicalize().map_err(|e| {
+        format!(
+            "extensions dir {} not found ({e}) — pass --ext <packages/shrike/extensions>",
+            args.ext.display()
+        )
+    })?;
+    load_cjk(&ext_dir);
+    let data = ext_dir
+        .parent()
+        .map(|p| p.join("preview-data"))
+        .unwrap_or_else(|| PathBuf::from("preview-data"));
+    std::fs::create_dir_all(&data).ok();
+    let mut engine = Engine::new(PreviewHost::new(&args.lang, data));
+    let loaded = engine.load_extensions_dir(&ext_dir);
+    let mut events = engine.take_events();
+    for line in &events {
+        println!("{line}");
+    }
+    events.clear();
+    println!(
+        "extensions: {loaded} loaded from {}",
+        ext_dir.display()
+    );
+    Ok(engine)
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n\nsee the module docs for usage");
+            std::process::exit(2);
+        }
+    };
+    let mut engine = match boot_engine(&args) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    match args.dump {
+        Some(frames) => dump(&mut engine, &args, frames),
+        None => windowed(&mut engine, &args),
+    }
+}
+
+fn drain_events(engine: &mut Engine<PreviewHost>, quiet: bool) {
+    if quiet {
+        engine.take_events();
+        return;
+    }
+    for line in engine.take_events() {
+        println!("{line}");
+    }
+}
+
+/// Headless smoke test: run `frames` ticks, write PPM frames.
+fn dump(engine: &mut Engine<PreviewHost>, args: &Args, frames: u32) {
+    std::fs::create_dir_all(&args.out).ok();
+    let mut buf = Vec::new();
+    let mut launched = 0u32;
+    for i in 0..frames {
+        engine.tick(1.0 / 60.0);
+        // The tiles register on the first tick (the host accepts them); a
+        // launch lands on the second.
+        if i == 0 {
+            drain_events(engine, args.quiet);
+            continue;
+        }
+        if launched == 0 {
+            launched = 1;
+            if let Some(n) = args.launch {
+                let tiles = engine.host().tile_labels();
+                if let Some((name, _)) = tiles.get(n.saturating_sub(1)) {
+                    engine.host_mut().tap_tile(name);
+                } else {
+                    eprintln!("--launch {n}: no such tile ({} tiles)", tiles.len());
+                }
+            }
+        }
+        drain_events(engine, args.quiet);
+        let rgba = render_frame(engine, &mut buf);
+        let path = args.out.join(format!("frame_{:04}.ppm", i + 1));
+        if let Err(e) = write_ppm(&path, &rgba) {
+            eprintln!("write {} failed: {e}", path.display());
+            std::process::exit(1);
+        }
+    }
+    println!("dumped {frames} frame(s) to {}", args.out.display());
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{Input, Shared, GLASS_H, GLASS_W};
+    use std::sync::{Arc, Mutex};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, PeekMessageW,
+        PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    pub const K_BACK: u32 = 0x08;
+    pub const K_LEFT: u32 = 0x25;
+    pub const K_UP: u32 = 0x26;
+    pub const K_RIGHT: u32 = 0x27;
+    pub const K_DOWN: u32 = 0x28;
+    pub const K_ESC: u32 = VK_ESCAPE.0 as u32;
+    pub const K_RETURN: u32 = VK_RETURN.0 as u32;
+
+    /// The rendered frame + the input queue, shared between the window
+    /// procedure and the main loop.
+    pub static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as u16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
+                if let Some(shared) = SHARED.lock().unwrap().as_ref() {
+                    let mut s = shared.lock().unwrap();
+                    let gx = x as f32 / s.scale;
+                    let gy = y as f32 / s.scale;
+                    if (0.0..GLASS_W as f32).contains(&gx)
+                        && (0.0..GLASS_H as f32).contains(&gy)
+                    {
+                        s.input.push(Input::Tap(gx, gy));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if let Some(shared) = SHARED.lock().unwrap().as_ref() {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .input
+                        .push(Input::Key(wparam.0 as u32));
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if let Some(shared) = SHARED.lock().unwrap().as_ref() {
+                    let s = shared.lock().unwrap();
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    if !s.rgba.is_empty() {
+                        let bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: GLASS_W as i32,
+                                biHeight: -(GLASS_H as i32), // top-down
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        StretchDIBits(
+                            hdc,
+                            0,
+                            0,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            0,
+                            0,
+                            GLASS_W as i32,
+                            GLASS_H as i32,
+                            Some(s.rgba.as_ptr().cast()),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub struct Window {
+        pub hwnd: HWND,
+    }
+
+    impl Window {
+        pub fn new(scale: f32) -> Result<Self, String> {
+            unsafe {
+                let hinstance = GetModuleHandleW(None)
+                    .map_err(|e| format!("GetModuleHandleW: {e}"))?
+                    .into();
+                let class = w!("ShrikePreview");
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: hinstance,
+                    lpszClassName: class,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    ..Default::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    return Err("RegisterClassExW failed".into());
+                }
+                // Client area exactly scale * glass.
+                let cw = (GLASS_W as f32 * scale) as i32;
+                let ch = (GLASS_H as f32 * scale) as i32;
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!("Shrike Preview — Core runtime, production raster"),
+                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0),
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    cw,
+                    ch,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                )
+                .map_err(|e| format!("CreateWindowExW: {e}"))?;
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                Ok(Self { hwnd })
+            }
+        }
+
+        pub fn pump(&self) -> bool {
+            // True while the loop should keep running.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return false;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            true
+        }
+
+        pub fn invalidate(&self) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
+        pub fn wait(&self, ms: u32) {
+            unsafe {
+                windows::Win32::System::Threading::Sleep(ms);
+            }
+        }
+    }
+}
+
+/// Interactive window: the same tick → rasterize → blit loop the game runs,
+/// driven by wall-clock dt.
+#[cfg(windows)]
+fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
+    use win::*;
+
+    let window = match Window::new(args.scale) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("window: {e}");
+            std::process::exit(1);
+        }
+    };
+    let shared = Arc::new(Mutex::new(Shared {
+        rgba: Vec::new(),
+        scale: args.scale,
+        input: Vec::new(),
+    }));
+    *SHARED.lock().unwrap() = Some(shared.clone());
+
+    let mut buf = Vec::new();
+    let mut last = Instant::now();
+    loop {
+        if !window.pump() {
+            break;
+        }
+        // Input this frame.
+        let input: Vec<Input> = {
+            let mut s = shared.lock().unwrap();
+            std::mem::take(&mut s.input)
+        };
+        let mut quit = false;
+        for ev in input {
+            match ev {
+                Input::Tap(gx, gy) => {
+                    if engine.phone_active().is_some() {
+                        engine.phone_tap(1);
+                    } else if let Some(name) = home_tile_at(&engine.host().tile_labels(), gx, gy) {
+                        engine.host_mut().tap_tile(&name);
+                    }
+                }
+                Input::Key(vk) => match vk {
+                    K_ESC | K_BACK => {
+                        if engine.phone_active().is_some() {
+                            engine.phone_close_app();
+                        } else {
+                            quit = true;
+                        }
+                    }
+                    K_RETURN | K_LEFT | K_UP | K_RIGHT | K_DOWN => {
+                        engine.phone_raw_keys(&[vk]);
+                    }
+                    v @ (0x31..=0x39) => {
+                        let i = (v - 0x31) as usize;
+                        let tiles = engine.host().tile_labels();
+                        if let Some((name, _)) = tiles.get(i) {
+                            engine.host_mut().tap_tile(name);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if quit {
+            break;
+        }
+
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64().clamp(0.001, 0.05);
+        last = now;
+        engine.tick(dt);
+        drain_events(engine, args.quiet);
+        let rgba = render_frame(engine, &mut buf);
+        {
+            let mut s = shared.lock().unwrap();
+            s.rgba = rgba;
+        }
+        window.invalidate();
+        // ~60 fps cap.
+        let spent = last.elapsed().as_millis() as u32;
+        if spent < 15 {
+            window.wait(15 - spent);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn windowed(_engine: &mut Engine<PreviewHost>, _args: &Args) {
+    eprintln!("windowed preview needs Windows; use --dump");
+    std::process::exit(1);
+}

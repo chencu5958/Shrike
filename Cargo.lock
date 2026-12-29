@@ -748,6 +748,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shrike-preview"
+version = "0.1.0"
+dependencies = [
+ "shrike-core",
+ "windows",
+]
+
+[[package]]
 name = "simd_cesu8"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

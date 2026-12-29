@@ -23,6 +23,11 @@ impl<H: Host> Engine<H> {
         self.phone
             .tapped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Only a real screen switch stops media: tapping the phone open with
+        // the home already up must not pause the home's own media.
+        if self.phone.active().as_deref() != Some(phone::CORE_APP) {
+            self.screen_left_stop_media();
+        }
         self.phone.set_active(phone::CORE_APP);
         self.phone.add_taps(phone::CORE_APP, 1);
     }
@@ -32,10 +37,51 @@ impl<H: Host> Engine<H> {
         self.phone.active()
     }
 
+    /// The player tapped the app screen (`n` taps since the last tick). The
+    /// taps go to the active app's draw callback.
+    pub fn phone_tap(&mut self, n: u32) {
+        if let Some(id) = self.phone.active() {
+            self.phone.add_taps(&id, n);
+        }
+    }
+
     /// Close the app screen and return to the phone home (the phone stays
     /// open). The host calls this when the phone's Back is pressed.
     pub fn phone_close_app(&mut self) {
+        self.screen_left_stop_media();
         self.phone.clear_active();
+    }
+
+    /// The app screen went away (Back to the home grid, another app
+    /// launched, the phone re-opened): media the leaving screen owned stops
+    /// unless its manifest declares the background capability.
+    /// `background: [audio]` / `[video]` is the product guarantee — media
+    /// keeps playing outside its own screen only when declared
+    /// (phone-music's now playing); everything else pauses here, so an app
+    /// that forgot to stop its own media cannot keep playing.
+    pub fn screen_left_stop_media(&mut self) {
+        if let Some((id, ext)) = self.apps.audio_owner() {
+            if !self.apps.caps(&ext).bg_audio {
+                let audio = self.phone.audio();
+                if audio.id() == id && audio.state().0 {
+                    audio.pause();
+                }
+            }
+        }
+        let mut videos = self.phone.videos.lock().unwrap_or_else(|e| e.into_inner());
+        for (vid, v) in videos.iter_mut() {
+            if !v.is_playing() {
+                continue;
+            }
+            let keep = self
+                .apps
+                .video_owner(vid)
+                .map(|ext| self.apps.caps(&ext).bg_video)
+                .unwrap_or(false);
+            if !keep {
+                v.set_playing(false);
+            }
+        }
     }
 
     /// (host tile name, label) of the app `id`, for the host's phone shell.
@@ -134,7 +180,13 @@ impl<H: Host> Engine<H> {
             }
             let taps = self.host.phone_tile_poll(&name);
             if taps > 0 {
-                // A launch puts this app's screen up (switching from any other).
+                // A launch puts this app's screen up (switching from any
+                // other). Only a real switch stops the leaving screen's
+                // media: relaunching the app that is already up must not
+                // pause its own playback.
+                if self.phone.active().as_deref() != Some(id.as_str()) {
+                    self.screen_left_stop_media();
+                }
                 self.phone.set_active(&id);
                 self.phone.add_taps(&id, taps);
             }
