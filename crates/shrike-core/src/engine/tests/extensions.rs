@@ -19,10 +19,10 @@ fn broken_extension_sets_ext_failures_and_tick_errors_toast() {
 
     engine.tick(0.1);
     engine.tick(0.1);
-    let texts = frame_texts(&engine);
-    assert!(
-        texts.iter().any(|t| t == "Extension tick error (see log)"),
-        "{texts:?}"
+    assert_eq!(
+        frame_toast(&engine).as_deref(),
+        Some("Extension tick error (see log)"),
+        "the toast is on screen"
     );
     assert!(
         engine
@@ -55,11 +55,8 @@ fn broken_bundle_counts_as_a_failure_and_reload_toasts() {
         engine.tick(0.5);
     }
     assert_eq!(engine.ext_failures(), 0);
-    let texts = frame_texts(&engine);
-    assert!(
-        texts.iter().any(|t| t.contains("Extensions reloaded (2)")),
-        "{texts:?}"
-    );
+    let toast = frame_toast(&engine).expect("the reload toast is on screen");
+    assert!(toast.contains("Extensions reloaded (2)"), "{toast}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -72,8 +69,7 @@ fn extension_can_raise_a_toast() {
         .unwrap();
     engine.tick(0.1);
     engine.tick(0.1);
-    let texts = frame_texts(&engine);
-    assert!(texts.iter().any(|t| t == "saved"), "{texts:?}");
+    assert_eq!(frame_toast(&engine).as_deref(), Some("saved"));
 }
 
 #[test]
@@ -199,12 +195,31 @@ fn init_toast_is_drawn_bottom_right_and_expires() {
     {
         let frame = engine.ui_frame();
         let f = frame.lock().unwrap();
-        assert!(f
-            .cmds
+        // The card is one rasterized image at the bottom right (Core's font,
+        // CJK fallback included), not the host's text commands.
+        let image = f.cmds.iter().find_map(|c| match c {
+            ui::DrawCmd::Image { id, x, y, w, h, .. } if *id == ui::TOAST_IMAGE_ID => {
+                Some((*x, *y, *w, *h))
+            }
+            _ => None,
+        });
+        let (x, y, w, h) = image.expect("the toast image");
+        assert!(x > 1500.0 && y > 980.0, "bottom right: {x}, {y}");
+        assert_eq!((w, h), (ui::TOAST_W, ui::TOAST_H));
+        let uploaded = f
+            .images
             .iter()
-            .any(|c| matches!(c, ui::DrawCmd::Text { text, .. } if text == "Shrike Core: Init OK")));
-        assert!(f.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Rect { x, .. } if *x > 1500.0)));
+            .find(|i| i.id == ui::TOAST_IMAGE_ID)
+            .expect("the card image is uploaded");
+        assert_eq!(
+            (uploaded.width, uploaded.height),
+            (ui::TOAST_W as u32, ui::TOAST_H as u32)
+        );
     }
+    assert_eq!(
+        frame_toast(&engine).as_deref(),
+        Some("Shrike Core: Init OK")
+    );
     for _ in 0..12 {
         engine.tick(0.5);
     }

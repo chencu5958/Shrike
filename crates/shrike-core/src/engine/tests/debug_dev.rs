@@ -258,7 +258,7 @@ fn dev_server_serves_extensions_and_evaluates_code() {
     // The toast is folded in by the next tick and drawn on the one after.
     engine.tick(0.1);
     engine.tick(0.1);
-    assert!(frame_texts(&engine).iter().any(|t| t == "from dev"));
+    assert_eq!(frame_toast(&engine).as_deref(), Some("from dev"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

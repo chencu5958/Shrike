@@ -57,6 +57,9 @@ pub struct Engine<H: Host> {
     ui: ui::SharedUi,
     phone: std::sync::Arc<phone::PhoneShared>,
     toast: Option<Toast>,
+    /// Text / kind / icon of the card currently uploaded as `TOAST_IMAGE_ID`:
+    /// the toast image is re-rasterized only when this changes.
+    toast_image_key: Option<(String, ui::ToastKind, Option<u64>)>,
     phone_until: f64,
     ext_dir: Option<ExtDirState>,
     ext_check_at: f64,
@@ -95,6 +98,7 @@ impl<H: Host> Engine<H> {
             ui: ui::shared(),
             phone: std::sync::Arc::new(phone::PhoneShared::new()),
             toast: None,
+            toast_image_key: None,
             phone_until: 0.0,
             ext_dir: None,
             ext_check_at: 0.0,
@@ -211,7 +215,33 @@ impl<H: Host> Engine<H> {
                 if self.now < t.until {
                     let age = (self.now - t.start) as f32;
                     let total = (t.until - t.start) as f32;
-                    ui::bottom_right_toast(&mut frame, &t.text, t.kind, t.icon, age, total);
+                    // The overlay host's font has no CJK glyphs: the card is
+                    // rasterized here with Core's own font stack (embedded
+                    // face + CJK fallback) into one transparent image and
+                    // drawn tinted by the fade alpha.
+                    if let Some((x, y, alpha)) =
+                        ui::toast_pose(frame.width, frame.height, age, total)
+                    {
+                        let key = (t.text.clone(), t.kind, t.icon);
+                        if self.toast_image_key.as_ref() != Some(&key) {
+                            let rgba = ui::toast_image(&t.text, t.kind, t.icon, &frame.images);
+                            frame.upload_image(
+                                ui::TOAST_IMAGE_ID,
+                                ui::TOAST_W as u32,
+                                ui::TOAST_H as u32,
+                                rgba,
+                            );
+                            self.toast_image_key = Some(key);
+                        }
+                        frame.image(
+                            ui::TOAST_IMAGE_ID,
+                            x,
+                            y,
+                            ui::TOAST_W,
+                            ui::TOAST_H,
+                            ui::Color::rgba(1.0, 1.0, 1.0, alpha),
+                        );
+                    }
                 } else {
                     self.toast = None;
                 }

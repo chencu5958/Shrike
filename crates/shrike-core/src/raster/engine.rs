@@ -11,6 +11,9 @@ pub(super) struct Raster<'a> {
     pub(super) cmds: &'a [DrawCmd],
     pub(super) images: &'a [ImageUpload],
     pub(super) clip: Vec<[f32; 4]>,
+    /// Keep the destination's alpha (a transparent background): blend
+    /// source-over on straight alpha instead of assuming an opaque target.
+    pub(super) transparent: bool,
 }
 
 impl<'a> Raster<'a> {
@@ -102,12 +105,10 @@ impl<'a> Raster<'a> {
             self.px[i] = (color.r * 255.0 + 0.5) as u8;
             self.px[i + 1] = (color.g * 255.0 + 0.5) as u8;
             self.px[i + 2] = (color.b * 255.0 + 0.5) as u8;
+            self.px[i + 3] = 255;
             return;
         }
-        let inv = 1.0 - a;
-        self.px[i] = (color.r * 255.0 * a + self.px[i] as f32 * inv + 0.5) as u8;
-        self.px[i + 1] = (color.g * 255.0 * a + self.px[i + 1] as f32 * inv + 0.5) as u8;
-        self.px[i + 2] = (color.b * 255.0 * a + self.px[i + 2] as f32 * inv + 0.5) as u8;
+        over(&mut self.px[i..i + 4], color, a, self.transparent);
     }
 
     /// Per-pixel loop over the pixels of `x0..x1`, `y0..y1` inside the clip.
@@ -149,13 +150,10 @@ impl<'a> Raster<'a> {
             words.fill(word);
             return;
         }
-        let (cr, cg, cb, a) = (color.r * 255.0, color.g * 255.0, color.b * 255.0, color.a);
-        let inv = 1.0 - a;
+        let keep = self.transparent;
         let span = &mut self.px[i..i + n * 4];
         for p in span.chunks_exact_mut(4) {
-            p[0] = (cr * a + p[0] as f32 * inv + 0.5) as u8;
-            p[1] = (cg * a + p[1] as f32 * inv + 0.5) as u8;
-            p[2] = (cb * a + p[2] as f32 * inv + 0.5) as u8;
+            over(p, color, color.a, keep);
         }
     }
 
@@ -471,10 +469,8 @@ impl<'a> Raster<'a> {
         if bx0 >= bx1 || by0 >= by1 {
             return;
         }
-        let cr = color.r * 255.0;
-        let cg = color.g * 255.0;
-        let cb = color.b * 255.0;
         let ca = color.a;
+        let keep = self.transparent;
         let stride = self.w as i32;
         for py in by0..by1 {
             let row = (py - y0) as usize * gw as usize;
@@ -485,10 +481,7 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let i = base + (px - bx0) as usize * 4;
-                let inv_a = 1.0 - a;
-                self.px[i] = (cr * a + self.px[i] as f32 * inv_a + 0.5) as u8;
-                self.px[i + 1] = (cg * a + self.px[i + 1] as f32 * inv_a + 0.5) as u8;
-                self.px[i + 2] = (cb * a + self.px[i + 2] as f32 * inv_a + 0.5) as u8;
+                over(&mut self.px[i..i + 4], color, a, keep);
             }
         }
     }
@@ -541,6 +534,32 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let x1 = (a[0] + a[2]).min(b[0] + b[2]);
     let y1 = (a[1] + a[3]).min(b[1] + b[3]);
     [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+/// Blend `color` with alpha `a` (0..1) over the RGBA8 pixel `dst`. On an
+/// opaque target (`keep_alpha == false`) the alpha channel stays 255; on a
+/// transparent one the result is source-over on straight alpha, so pixels
+/// nobody drew on stay fully transparent.
+#[inline]
+fn over(dst: &mut [u8], color: Color, a: f32, keep_alpha: bool) {
+    if !keep_alpha {
+        let inv = 1.0 - a;
+        dst[0] = (color.r * 255.0 * a + dst[0] as f32 * inv + 0.5) as u8;
+        dst[1] = (color.g * 255.0 * a + dst[1] as f32 * inv + 0.5) as u8;
+        dst[2] = (color.b * 255.0 * a + dst[2] as f32 * inv + 0.5) as u8;
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let oa = a + da * (1.0 - a);
+    if oa <= 0.0 {
+        return;
+    }
+    let sw = a / oa;
+    let dw = da * (1.0 - a) / oa;
+    dst[0] = (color.r * 255.0 * sw + dst[0] as f32 * dw + 0.5) as u8;
+    dst[1] = (color.g * 255.0 * sw + dst[1] as f32 * dw + 0.5) as u8;
+    dst[2] = (color.b * 255.0 * sw + dst[2] as f32 * dw + 0.5) as u8;
+    dst[3] = (oa * 255.0 + 0.5) as u8;
 }
 
 /// Signed distance from a point to a rounded rectangle (negative inside).

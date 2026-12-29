@@ -7,8 +7,10 @@
 //! pixels as a single game picture (`picture_rgba`), then draws that picture
 //! as one sprite - the sprite budget no longer depends on how much UI there is.
 //!
-//! The image is opaque black before the first command (the phone glass shows
-//! black, not the game's home screen, under a transparent UI).
+//! [`render`] starts from opaque black (the phone glass shows black, not the
+//! game's home screen, under a transparent UI); [`render_transparent`] starts
+//! from fully transparent pixels, for a card that is drawn over the game
+//! (the overlay toast, which carries Core's own font and its CJK fallback).
 //!
 //! Coverage is analytic (signed distance for rectangles, circles, outlines and
 //! lines; bilinear sampling for scaled glyphs and images), source-over blending
@@ -33,6 +35,41 @@ pub fn render_into(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32, out
     for p in out.chunks_exact_mut(4) {
         p[3] = 255;
     }
+    raster_into(cmds, images, w, h, false, out);
+}
+
+/// Rasterize `cmds` into a `w` x `h` RGBA8 image (row-major, straight alpha)
+/// that starts fully transparent, so it can be drawn over other content.
+pub fn render_transparent(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    render_transparent_into(cmds, images, w, h, &mut out);
+    out
+}
+
+/// Like [`render_transparent`], but reuses `out`.
+pub fn render_transparent_into(
+    cmds: &[DrawCmd],
+    images: &[ImageUpload],
+    w: u32,
+    h: u32,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.resize((w as usize) * (h as usize) * 4, 0);
+    raster_into(cmds, images, w, h, true, out);
+}
+
+/// Run the rasterizer over `out` (already sized and cleared): `transparent`
+/// keeps the alpha channel of the destination (source-over on straight
+/// alpha), otherwise the pixels stay opaque.
+fn raster_into(
+    cmds: &[DrawCmd],
+    images: &[ImageUpload],
+    w: u32,
+    h: u32,
+    transparent: bool,
+    out: &mut Vec<u8>,
+) {
     let mut r = Raster {
         w: w as i32,
         h: h as i32,
@@ -40,6 +77,7 @@ pub fn render_into(cmds: &[DrawCmd], images: &[ImageUpload], w: u32, h: u32, out
         cmds,
         images,
         clip: Vec::new(),
+        transparent,
     };
     r.run();
     *out = r.px;

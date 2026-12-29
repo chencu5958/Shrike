@@ -1,5 +1,12 @@
 //! Bottom-right toasts: severity colours, slide-in / fade-out animation and
-//! the draw list [`bottom_right_toast`] appends to a frame.
+//! the card Core draws for them.
+//!
+//! The overlay host draws text with its own font, which has no CJK glyphs (the
+//! game's UI atlas is ASCII): so Core rasterizes the whole card with its own
+//! font stack ([`crate::raster`], embedded face + CJK fallback) into one
+//! transparent RGBA8 image ([`toast_image`]) and the frame carries that image
+//! (`DrawCmd::Image`), tinted by the fade alpha. [`toast_card`] is the same
+//! card as vector commands (tests, and any host that can draw Core's text).
 
 use super::*;
 
@@ -43,8 +50,11 @@ pub const TOAST_FADE_OUT_S: f32 = 0.40;
 pub const TOAST_SLIDE_PX: f32 = 48.0;
 
 const TOAST_MARGIN: f32 = 24.0;
-const TOAST_W: f32 = 380.0;
-const TOAST_H: f32 = 64.0;
+/// Size of the toast card in overlay pixels.
+pub const TOAST_W: f32 = 380.0;
+pub const TOAST_H: f32 = 64.0;
+/// Image id the rasterized card is uploaded under (see [`toast_image`]).
+pub const TOAST_IMAGE_ID: u64 = u64::MAX - 1;
 
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -55,23 +65,12 @@ fn faded(c: Color, k: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a * k)
 }
 
-/// Animated bottom-right toast: a dark card with a coloured accent bar, a
-/// badge and one line of text. The badge is the image `icon` (an id
-/// registered with [`UiFrame::upload_image`]) when present, otherwise the
-/// `kind` glyph on a tinted square. It slides in from the right, holds, then
-/// fades out. `age` is the seconds since it appeared and `total` its lifetime
-/// in seconds; `width`/`height` are the viewport size.
-pub fn bottom_right_toast(
-    frame: &mut UiFrame,
-    text: &str,
-    kind: ToastKind,
-    icon: Option<u64>,
-    age: f32,
-    total: f32,
-) {
-    let (vw, vh) = (frame.width, frame.height);
+/// Where the toast card sits and how opaque it is `age` seconds into a
+/// `total`-second life: `(x, y, alpha)` in overlay pixels, or `None` while it
+/// is fully faded out. `width` / `height` are the viewport size.
+pub fn toast_pose(vw: f32, vh: f32, age: f32, total: f32) -> Option<(f32, f32, f32)> {
     if vw <= 0.0 || vh <= 0.0 || total <= 0.0 {
-        return;
+        return None;
     }
     let age = age.clamp(0.0, total);
     let remaining = total - age;
@@ -80,13 +79,29 @@ pub fn bottom_right_toast(
         .min(remaining / TOAST_FADE_OUT_S)
         .clamp(0.0, 1.0);
     if alpha <= 0.0 {
-        return;
+        return None;
     }
-
     let x = vw - TOAST_MARGIN - TOAST_W + (1.0 - slide) * TOAST_SLIDE_PX;
     let y = vh - TOAST_MARGIN - TOAST_H;
-    let accent = kind.accent();
+    Some((x, y, alpha))
+}
 
+/// The toast card as vector commands at `(x, y)`: a dark rounded card with a
+/// coloured accent bar, the badge (the image `icon` when `has_icon`, otherwise
+/// the `kind` glyph on a tinted square) and one line of text. `alpha` (0..1)
+/// fades the whole card.
+#[allow(clippy::too_many_arguments)]
+pub fn toast_card(
+    frame: &mut UiFrame,
+    x: f32,
+    y: f32,
+    text: &str,
+    kind: ToastKind,
+    icon: Option<u64>,
+    has_icon: bool,
+    alpha: f32,
+) {
+    let accent = kind.accent();
     frame.rect(
         x,
         y,
@@ -100,10 +115,9 @@ pub fn bottom_right_toast(
     let badge = 32.0;
     let bx = x + 16.0;
     let by = y + (TOAST_H - badge) / 2.0;
-    let has_icon = icon.is_some_and(|id| frame.images.iter().any(|i| i.id == id));
-    if has_icon {
+    if let (true, Some(id)) = (has_icon, icon) {
         frame.image(
-            icon.unwrap_or_default(),
+            id,
             bx,
             by,
             badge,
@@ -144,6 +158,26 @@ pub fn bottom_right_toast(
     );
 }
 
+/// The toast card as one `TOAST_W` x `TOAST_H` RGBA8 image on a transparent
+/// background (straight alpha), rasterized with Core's font stack: the
+/// embedded face plus the CJK fallback when it is loaded. `images` are the
+/// frame's uploaded images, for a badge icon.
+pub fn toast_image(
+    text: &str,
+    kind: ToastKind,
+    icon: Option<u64>,
+    images: &[ImageUpload],
+) -> Vec<u8> {
+    let has_icon = icon.is_some_and(|id| images.iter().any(|i| i.id == id));
+    let mut card = UiFrame {
+        width: TOAST_W,
+        height: TOAST_H,
+        ..Default::default()
+    };
+    toast_card(&mut card, 0.0, 0.0, text, kind, icon, has_icon, 1.0);
+    crate::raster::render_transparent(&card.cmds, images, TOAST_W as u32, TOAST_H as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,8 +192,12 @@ mod tests {
 
     #[test]
     fn toast_anchors_to_the_bottom_right_once_fully_in() {
+        let (x, y, alpha) = toast_pose(1920.0, 1080.0, 1.0, 8.0).expect("on screen");
+        assert_eq!(x, 1920.0 - 24.0 - 380.0);
+        assert_eq!(y, 1080.0 - 24.0 - 64.0);
+        assert_eq!(alpha, 1.0);
         let mut f = toast_frame();
-        bottom_right_toast(&mut f, "Init OK", ToastKind::Success, None, 1.0, 8.0);
+        toast_card(&mut f, x, y, "Init OK", ToastKind::Success, None, false, alpha);
         assert_eq!(f.cmds.len(), 5);
         match &f.cmds[0] {
             DrawCmd::Rect {
@@ -189,25 +227,13 @@ mod tests {
 
     #[test]
     fn toast_slides_in_and_fades_out() {
-        let mut f = toast_frame();
-        bottom_right_toast(&mut f, "hi", ToastKind::Info, None, 0.02, 3.0);
-        let DrawCmd::Rect { x, color, .. } = &f.cmds[0] else {
-            panic!("expected rect");
-        };
-        assert!(*x > 1920.0 - 24.0 - 380.0, "should still be sliding in");
-        assert!(color.a < 0.90, "should still be fading in");
-
-        let mut f = toast_frame();
-        bottom_right_toast(&mut f, "hi", ToastKind::Info, None, 2.9, 3.0);
-        let DrawCmd::Rect { x, color, .. } = &f.cmds[0] else {
-            panic!("expected rect");
-        };
-        assert_eq!(*x, 1920.0 - 24.0 - 380.0, "slid in fully");
-        assert!(color.a < 0.90 && color.a > 0.0, "fading out");
-
-        let mut f = toast_frame();
-        bottom_right_toast(&mut f, "hi", ToastKind::Info, None, 0.0, 3.0);
-        assert!(f.cmds.is_empty(), "nothing at age 0");
+        let (x, _, alpha) = toast_pose(1920.0, 1080.0, 0.02, 3.0).expect("sliding in");
+        assert!(x > 1920.0 - 24.0 - 380.0, "should still be sliding in");
+        assert!(alpha < 1.0, "should still be fading in");
+        let (x, _, alpha) = toast_pose(1920.0, 1080.0, 2.9, 3.0).expect("fading out");
+        assert_eq!(x, 1920.0 - 24.0 - 380.0, "slid in fully");
+        assert!(alpha < 1.0 && alpha > 0.0, "fading out");
+        assert!(toast_pose(1920.0, 1080.0, 0.0, 3.0).is_none(), "nothing at age 0");
     }
 
     #[test]
@@ -219,7 +245,7 @@ mod tests {
             (ToastKind::Error, (0.95, 0.33, 0.33)),
         ] {
             let mut f = toast_frame();
-            bottom_right_toast(&mut f, "x", kind, None, 1.0, 3.0);
+            toast_card(&mut f, 0.0, 0.0, "x", kind, None, false, 1.0);
             match &f.cmds[1] {
                 DrawCmd::Rect { color, .. } => {
                     assert_eq!((color.r, color.g, color.b), rgb, "{kind:?}");
@@ -232,18 +258,16 @@ mod tests {
     #[test]
     fn toast_uses_the_icon_image_when_one_is_registered() {
         let mut f = toast_frame();
-        bottom_right_toast(&mut f, "hi", ToastKind::Info, Some(9), 1.0, 3.0);
-        // Not uploaded: falls back to the glyph badge.
+        toast_card(&mut f, 0.0, 0.0, "hi", ToastKind::Info, Some(9), false, 1.0);
         assert!(
             matches!(&f.cmds[3], DrawCmd::Text { text, .. } if text == "i"),
             "expected glyph badge, got {:?}",
             f.cmds[3]
         );
 
-        let mut f = toast_frame();
-        f.upload_image(9, 2, 2, vec![255u8; 16]);
-        bottom_right_toast(&mut f, "hi", ToastKind::Info, Some(9), 1.0, 3.0);
         // Card, accent bar, icon image, text: the glyph badge is replaced.
+        let mut f = toast_frame();
+        toast_card(&mut f, 0.0, 0.0, "hi", ToastKind::Info, Some(9), true, 1.0);
         assert_eq!(f.cmds.len(), 4);
         assert!(
             matches!(&f.cmds[2], DrawCmd::Image { id, .. } if *id == 9),
@@ -255,8 +279,54 @@ mod tests {
 
     #[test]
     fn toast_skips_when_viewport_is_unknown() {
-        let mut f = UiFrame::default();
-        bottom_right_toast(&mut f, "Init OK", ToastKind::Success, None, 1.0, 8.0);
-        assert!(f.cmds.is_empty());
+        assert!(toast_pose(0.0, 0.0, 1.0, 8.0).is_none());
+    }
+
+    /// The card Core puts on the overlay: transparent outside the rounded
+    /// corners, opaque inside, and the text drawn with Core's font (the CJK
+    /// fallback included) instead of the host's ASCII-only overlay font.
+    #[test]
+    fn toast_image_is_transparent_and_draws_chinese() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/shrike-common/assets/fonts/HarmonyOS_Sans_SC.ttf");
+        if path.is_file() {
+            crate::load_cjk_font(&path);
+        }
+        let img = toast_image("已派出 Patrol 13", ToastKind::Success, None, &[]);
+        assert_eq!(
+            img.len(),
+            (TOAST_W as usize) * (TOAST_H as usize) * 4,
+            "one RGBA8 card"
+        );
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * TOAST_W as u32 + x) * 4) as usize;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        assert_eq!(px(379, 0)[3], 0, "the corner is outside the rounded card");
+        assert_eq!(px(379, 63)[3], 0, "the opposite corner too");
+        assert!(px(0, 0)[3] < 200, "the accent bar's rounded end: {:?}", px(0, 0));
+        let card = px(300, 32);
+        assert!(card[3] > 200, "the card body is nearly opaque: {card:?}");
+        assert!(card[0] < 40 && card[2] < 60, "dark card: {card:?}");
+
+        // Text pixels: bright, nearly opaque, in the text row only.
+        let bright = |x: u32, y: u32| {
+            let p = px(x, y);
+            p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] > 200
+        };
+        let in_row = (0..TOAST_H as u32)
+            .flat_map(|y| (100..TOAST_W as u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| bright(x, y))
+            .count();
+        assert!(in_row > 40, "text pixels in the row: {in_row}");
+        // The text starts at x = 16 + 32 + 14 = 62: the three Chinese glyphs
+        // (18 px each) fill 62..116, the Latin part follows after the space.
+        if shrike_layout::font::has_fallback() {
+            let cjk = (62..118u32)
+                .flat_map(|x| (16..48u32).map(move |y| (x, y)))
+                .filter(|&(x, y)| bright(x, y))
+                .count();
+            assert!(cjk > 40, "CJK glyph pixels: {cjk}");
+        }
     }
 }

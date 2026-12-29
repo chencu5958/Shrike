@@ -175,6 +175,22 @@ fn frame_texts(engine: &Engine<TestHost>) -> Vec<String> {
         .collect()
 }
 
+/// The toast the draw frame shows, if any. Core rasterizes the card with its
+/// own font stack into one image (`TOAST_IMAGE_ID`), so the text is read from
+/// the engine and the frame only has to carry that image.
+fn frame_toast(engine: &Engine<TestHost>) -> Option<String> {
+    let frame = engine.ui_frame();
+    let f = frame.lock().unwrap();
+    let shown = f
+        .cmds
+        .iter()
+        .any(|c| matches!(c, ui::DrawCmd::Image { id, .. } if *id == ui::TOAST_IMAGE_ID));
+    if !shown {
+        return None;
+    }
+    engine.toast.as_ref().map(|t| t.text.clone())
+}
+
 /// Write an extension package `dir/<id>/` (manifest + bundle).
 fn write_package(dir: &std::path::Path, id: &str, source: &str) -> std::path::PathBuf {
     let folder = dir.join(id);
