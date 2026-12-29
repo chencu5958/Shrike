@@ -1,20 +1,11 @@
-//! Drawing the uploaded picture(s) on the phone's render target: game script
+//! Drawing the uploaded picture on the phone's render target: game script
 //! sprites (`DRAW_SCRIPT_SPRITE_WITH_UV`) into the phone entity's target.
 
 use super::*;
-use super::tiles::{tile_name, tile_rect};
 
 impl PhoneDisplay {
-    /// Draw what was last uploaded: all tiles in tile mode, one picture
-    /// otherwise.
+    /// Draw the picture that was last uploaded.
     pub(super) fn draw_current(&mut self, host: &ViseHost, now: f64, ops: usize) -> Option<GlassStats> {
-        if self.tile_mode && self.tile_keys.iter().all(|k| k.is_some()) {
-            if !self.ensure(host, now) {
-                return None;
-            }
-            let keys: [u64; TILE_COUNT] = std::array::from_fn(|i| self.tile_keys[i].unwrap_or(0));
-            return Some(draw_tiles(host, self.rt, &keys));
-        }
         let key = self.picture_key?;
         if self.told_ops != ops {
             self.told_ops = ops;
@@ -36,20 +27,6 @@ impl PhoneDisplay {
 /// Draw the uploaded screen picture full screen into the target: one sprite.
 pub(super) fn draw_picture(host: &ViseHost, rt: i32, key: u64) -> GlassStats {
     draw_sprites(host, rt, &[(key, GLASS_PICTURE.to_string(), 0, 0, GLASS_W, GLASS_H)])
-}
-
-/// Draw all tiles into the target (tile mode): one sprite per tile, from the
-/// same frame's uploads.
-pub(super) fn draw_tiles(host: &ViseHost, rt: i32, keys: &[u64; TILE_COUNT]) -> GlassStats {
-    let sprites: Vec<(u64, String, u32, u32, u32, u32)> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| {
-            let (x, y, w, h) = tile_rect(i);
-            (*key, tile_name(i), x, y, w, h)
-        })
-        .collect();
-    draw_sprites(host, rt, &sprites)
 }
 
 /// Draw `(key, name, x, y, w, h)` pictures into render target `rt` and restore

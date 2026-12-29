@@ -1,51 +1,6 @@
-//! Tile bookkeeping for the phone home grid (`shrike.phone.app`) and the
-//! 4 x 6 tile grid the dirty-rect upload works on.
+//! Tiles of the game phone's home grid: registration and launches.
 
 use super::*;
-
-/// The tile rectangle `(x, y, w, h)` of tile `i` in display pixels.
-pub(super) fn tile_rect(i: usize) -> (u32, u32, u32, u32) {
-    let col = (i % TILE_COLS) as u32;
-    let row = (i / TILE_COLS) as u32;
-    let x0 = col * GLASS_W / TILE_COLS as u32;
-    let x1 = (col + 1) * GLASS_W / TILE_COLS as u32;
-    let y0 = row * GLASS_H / TILE_ROWS as u32;
-    let y1 = (row + 1) * GLASS_H / TILE_ROWS as u32;
-    (x0, y0, x1 - x0, y1 - y0)
-}
-
-/// The picture name of tile `i` (its texture hash is `joaat` of this name).
-pub(super) fn tile_name(i: usize) -> String {
-    format!("{GLASS_PICTURE}_t{i}")
-}
-
-/// True when tile `i` of `pixels` differs from `uploaded` (or `uploaded` is
-/// not a full screen yet).
-pub(super) fn tile_differs(pixels: &[u8], uploaded: &[u8], i: usize) -> bool {
-    let (tx, ty, tw, th) = tile_rect(i);
-    if uploaded.len() != pixels.len() {
-        return true;
-    }
-    for row in 0..th {
-        let start = (((ty + row) * GLASS_W + tx) * 4) as usize;
-        let end = start + (tw * 4) as usize;
-        if pixels[start..end] != uploaded[start..end] {
-            return true;
-        }
-    }
-    false
-}
-
-/// A copy of tile `i`'s pixels from the full screen buffer.
-pub(super) fn tile_slice(pixels: &[u8], i: usize) -> Vec<u8> {
-    let (tx, ty, tw, th) = tile_rect(i);
-    let mut out = Vec::with_capacity((tw * th * 4) as usize);
-    for row in 0..th {
-        let start = (((ty + row) * GLASS_W + tx) * 4) as usize;
-        out.extend_from_slice(&pixels[start..start + (tw * 4) as usize]);
-    }
-    out
-}
 
 /// Tile bookkeeping for the phone home grid: registration and launches.
 ///

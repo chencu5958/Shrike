@@ -131,6 +131,26 @@ pub fn cap_ratio() -> f32 {
     })
 }
 
+/// Vertical metrics of the UI face (HarmonyOS Sans / HarmonyOS Sans SC), as
+/// fractions of the font size: ascent and descent of the line box, and where
+/// the rasterizer's text `y` sits (the cap top, see [`cap_ratio`]).
+pub const ASCENT: f32 = 0.928;
+pub const DESCENT: f32 = 0.244;
+pub const CAP_TOP: f32 = 0.732;
+
+/// Where `shrike.ui.text`'s `y` goes so `size_px` text sits in a CSS line box
+/// `line_h` tall that starts at `top`: half-leading above the ascent, then
+/// the gap down to the cap top. The UI kit's `textTop` is this formula.
+pub fn line_text_top(top: f32, size_px: f32, line_h: f32) -> f32 {
+    top + (line_h - (ASCENT + DESCENT) * size_px) / 2.0 + (ASCENT - CAP_TOP) * size_px
+}
+
+/// Width in pixels of `text` at `size_px` in `style`: the same advances the
+/// rasterizer moves the pen by.
+pub fn measure(style: Style, text: &str, size_px: f32) -> f32 {
+    text.chars().map(|c| advance(style, c as u32, size_px)).sum()
+}
+
 /// Pixels the pen moves on for `code` at `size_px` in `style`.
 pub fn advance(style: Style, code: u32, size_px: f32) -> f32 {
     let Some(ch) = char::from_u32(code) else { return 0.0 };

@@ -1,6 +1,5 @@
 use super::*;
 use super::painter::draw;
-use super::tiles::tile_rect;
 use crate::bridge::vise::abi::ViseStrView;
 use crate::bridge::vise::gameui::{AtlasFont, AtlasGlyph, AtlasRect};
 use crate::bridge::vise::ViseNativeCtxV1;
@@ -343,7 +342,7 @@ fn a_changed_draw_list_that_rasterizes_the_same_pixels_is_not_uploaded_again() {
 }
 
 #[test]
-fn a_small_change_after_a_quiet_run_uploads_only_the_dirty_tiles() {
+fn every_changed_frame_goes_up_as_one_full_picture() {
     let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let h = host();
     let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
@@ -366,9 +365,10 @@ fn a_small_change_after_a_quiet_run_uploads_only_the_dirty_tiles() {
     );
     assert!(d.tick(&vh, 1.0, true, &glass));
     assert_eq!(sizes.lock().unwrap().len(), 1, "the first frame is one full picture");
-    // Six small frames in a row: the sixth switches from one full picture
-    // to 4 x 6 tile uploads (all 24 tiles go up once).
-    for i in 0..TILE_ENTER_FRAMES {
+    // A run of small changes: every one of them is one full picture and one
+    // sprite (never a grid of separate pictures, which frame generation
+    // showed as tiles from different frames).
+    for i in 0..8 {
         glass.lock().unwrap().rect(
             4.0 + i as f32,
             4.0,
@@ -377,32 +377,17 @@ fn a_small_change_after_a_quiet_run_uploads_only_the_dirty_tiles() {
             Color::rgba(1.0, 0.0, 0.0, 1.0),
             0.0,
         );
+        CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(d.tick(&vh, 1.0, true, &glass));
+        assert_eq!(sprites().len(), 1, "one sprite per frame");
     }
     let lens = sizes.lock().unwrap().clone();
-    assert_eq!(lens[0], (GLASS_W * GLASS_H * 4) as usize, "full frame first");
-    assert_eq!(lens.len(), 1 + (TILE_ENTER_FRAMES as usize - 1) + TILE_COUNT);
-    let tiles = &lens[lens.len() - TILE_COUNT..];
-    assert!(tiles.iter().all(|n| *n < lens[0]), "tile uploads are smaller than a full frame");
-    assert_eq!(tiles.iter().sum::<usize>(), lens[0], "all 24 tiles cover the screen");
-    assert_eq!(
-        sprites().len(),
-        1 + (TILE_ENTER_FRAMES as usize - 1) + TILE_COUNT,
-        "full frames draw one sprite, the switch frame draws 24 tiles"
+    assert_eq!(lens.len(), 9);
+    assert!(
+        lens.iter().all(|n| *n == (GLASS_W * GLASS_H * 4) as usize),
+        "every upload is the whole screen"
     );
-
-    // Another small change: only the dirty tile goes up (one tile upload),
-    // and all 24 tiles are still drawn from the same frame.
-    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    glass.lock().unwrap().rect(8.0, 8.0, 12.0, 12.0, Color::rgba(0.0, 1.0, 0.0, 1.0), 0.0);
-    assert!(d.tick(&vh, 1.0, true, &glass));
-    let after = sizes.lock().unwrap().clone();
-    assert_eq!(after.len(), lens.len() + 1, "only one tile upload");
-    let (_, _, w0, h0) = tile_rect(0);
-    assert_eq!(after[after.len() - 1], (w0 * h0 * 4) as usize, "the dirty tile's size");
-    assert_eq!(sprites().len(), 24, "all tiles drawn in the same frame");
-
-    // A change covering the whole screen goes back to one full picture.
+    // A change covering the whole screen: the same.
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     glass.lock().unwrap().rect(
         0.0,
@@ -413,10 +398,8 @@ fn a_small_change_after_a_quiet_run_uploads_only_the_dirty_tiles() {
         0.0,
     );
     assert!(d.tick(&vh, 1.0, true, &glass));
-    let after_full = sizes.lock().unwrap().clone();
-    assert_eq!(after_full.len(), after.len() + 1, "one full upload");
-    assert_eq!(after_full[after_full.len() - 1], lens[0], "full frame size");
-    assert_eq!(sprites().len(), 1, "back to one sprite");
+    assert_eq!(sizes.lock().unwrap().len(), 10);
+    assert_eq!(sprites().len(), 1);
 }
 
 #[test]

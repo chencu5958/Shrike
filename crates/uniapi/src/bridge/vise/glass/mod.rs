@@ -75,17 +75,6 @@ const RASTER_BUDGET: Duration = Duration::from_millis(8);
 /// After this many frames in a row went over the raster budget the next one
 /// is uploaded anyway: a slow raster is better than a screen that never moves.
 const MAX_BUDGET_SKIPS: u32 = 3;
-/// Tile grid for partial uploads: 4 x 6 tiles (172/173 x 201 pixels).
-const TILE_COLS: usize = 4;
-const TILE_ROWS: usize = 6;
-const TILE_COUNT: usize = TILE_COLS * TILE_ROWS;
-/// Frames in a row with only a few dirty tiles before a full picture switches
-/// to tile uploads (a 30 fps video never has six small frames in a row).
-const TILE_ENTER_FRAMES: u32 = 6;
-/// At most this many dirty tiles in a frame use tile uploads; a frame that
-/// changes more than this is uploaded as one full picture instead.
-const TILE_DIRTY_MAX: usize = 6;
-
 /// Counts of the last frame drawn on the glass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlassStats {
@@ -139,12 +128,6 @@ pub struct PhoneDisplay {
     uploads_at: f64,
     /// Picture key of the uploaded screen image.
     picture_key: Option<u64>,
-    /// Per-tile picture keys (tile mode). All `Some` while tile mode is on.
-    tile_keys: [Option<u64>; TILE_COUNT],
-    /// True while the screen is uploaded as tiles instead of one picture.
-    tile_mode: bool,
-    /// Small-dirty frames in a row (full mode waits before switching to tiles).
-    small_run: u32,
     /// True when the host refused a screen picture: the atlas sprites remain.
     picture_failed: bool,
     told_picture: bool,
@@ -195,9 +178,6 @@ impl PhoneDisplay {
             uploads: 0,
             uploads_at: 0.0,
             picture_key: None,
-            tile_keys: [None; TILE_COUNT],
-            tile_mode: false,
-            small_run: 0,
             picture_failed: false,
             told_picture: false,
             told_ops: 0,
@@ -271,10 +251,12 @@ impl PhoneDisplay {
             return false;
         }
         // Picture path (one sprite a frame, no sprite budget): rasterize the
-        // frame on the CPU, upload it as a game picture (`picture_rgba`
+        // frame on the CPU, upload it as one game picture (`picture_rgba`
         // replaces the picture of that name in place) and draw that picture
-        // full screen into the phone's target. Frames where only a few tiles
-        // change upload those tiles instead of the whole 3.3 MB image.
+        // full screen into the phone's target. Every changed frame goes up
+        // whole: one texture swapped at once, so a frame can never show two
+        // frames side by side (a 4 x 6 tile grid of separate pictures showed
+        // up as flashing blocks with frame generation on).
         let mut picture: Option<GlassStats> = None;
         if !self.picture_failed {
             // The image list is part of the frame: a video frame replaces its
@@ -320,15 +302,7 @@ impl PhoneDisplay {
                 }
                 if !keep_previous {
                     self.frame_hash = hash;
-                    if self.fresh {
-                        // A new opening: the picture of the previous screen
-                        // must not be drawn (it can be stale, e.g. from before
-                        // tile uploads), so the whole frame goes up.
-                        self.fresh = false;
-                        self.upload_full(host);
-                    } else {
-                        self.upload_changed_frame(host);
-                    }
+                    self.upload_frame(host);
                 }
             }
             picture = self.draw_current(host, now, cmds.len());
@@ -470,9 +444,6 @@ impl PhoneDisplay {
         // The next screen is rasterized again, even if it looks the same.
         self.frame_hash = u64::MAX;
         self.fresh = true;
-        self.tile_keys = [None; TILE_COUNT];
-        self.tile_mode = false;
-        self.small_run = 0;
         self.picture_failed = false;
         self.over_budget_run = 0;
         self.told_budget = false;

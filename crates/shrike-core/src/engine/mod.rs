@@ -272,17 +272,18 @@ impl<H: Host> Engine<H> {
                     // rasterized here with Core's own font stack (embedded
                     // face + CJK fallback) into one transparent image and
                     // drawn tinted by the fade alpha.
+                    let (card_w, card_h) = ui::toast_card_size(&t.text);
                     if let Some((x, y, alpha)) =
-                        ui::toast_pose(frame.width, frame.height, age, total)
+                        ui::toast_pose(frame.width, frame.height, age, total, card_h)
                     {
                         let key = (t.text.clone(), t.kind, t.icon);
                         if self.toast_image_key.as_ref() != Some(&key) {
-                            let rgba = ui::toast_image(&t.text, t.kind, t.icon, &frame.images);
+                            let card = ui::toast_image(&t.text, t.kind, t.icon, &frame.images);
                             frame.upload_image(
                                 ui::TOAST_IMAGE_ID,
-                                ui::TOAST_W as u32,
-                                ui::TOAST_H as u32,
-                                rgba,
+                                card.width,
+                                card.height,
+                                card.rgba,
                             );
                             self.toast_image_key = Some(key);
                         }
@@ -290,8 +291,8 @@ impl<H: Host> Engine<H> {
                             ui::TOAST_IMAGE_ID,
                             x,
                             y,
-                            ui::TOAST_W,
-                            ui::TOAST_H,
+                            card_w,
+                            card_h,
                             ui::Color::rgba(1.0, 1.0, 1.0, alpha),
                         );
                     }
