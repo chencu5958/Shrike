@@ -83,9 +83,12 @@ pub struct Engine<H: Host> {
     /// Draw list of the phone glass when the menu opened, put back on every
     /// paused tick (the frame buffer is rebuilt from scratch each tick).
     paused_glass: Vec<ui::DrawCmd>,
-    /// Audio / videos paused for the menu, resumed when it closes.
-    resume_audio: bool,
+    /// Audio owners (extension / module) and videos paused for the menu,
+    /// resumed when it closes.
+    paused_audio: Vec<String>,
     paused_videos: Vec<String>,
+    /// True while the dev page takes over the audio (the tracks are muted).
+    audio_muted: bool,
     /// Last published `shrike.menu` + `shrike.phone.focus` + `shrike.language`
     /// signature.
     state_sig: String,
@@ -140,8 +143,9 @@ impl<H: Host> Engine<H> {
             apps: std::sync::Arc::new(apps::Apps::new()),
             paused: false,
             paused_glass: Vec::new(),
-            resume_audio: false,
+            paused_audio: Vec::new(),
             paused_videos: Vec::new(),
+            audio_muted: false,
             state_sig: String::new(),
             language: GameLanguage::english(),
             language_seen: false,
@@ -654,9 +658,21 @@ impl<H: Host> Engine<H> {
             }
         }
 
-        // Dev server: publish the snapshot, answer queued /eval requests.
+        // Dev server: publish the snapshot, answer queued /eval requests and
+        // app launches, and follow its audio switch.
         if let Some(server) = &self.dev {
             server.sync(&self.telemetry, &self.ext_packages);
+        }
+        let (taps, takeover) = match &self.dev {
+            Some(server) => (server.take_taps(), server.audio_takeover()),
+            None => (Vec::new(), false),
+        };
+        for id in taps {
+            self.phone_launch(&id);
+        }
+        if takeover != self.audio_muted {
+            self.audio_muted = takeover;
+            self.phone.set_audio_muted(takeover);
         }
         let pending = self
             .dev

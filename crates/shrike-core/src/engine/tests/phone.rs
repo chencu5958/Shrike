@@ -389,6 +389,39 @@ fn a_phone_app_takes_typed_text_on_its_text_page_and_accept_searches_it() {
 }
 
 #[test]
+fn the_keys_an_app_screen_took_are_reported_to_the_host() {
+    let mut engine = Engine::new(TestHost::new());
+    assert_eq!(
+        engine.phone_keys_taken(),
+        (false, Vec::new()),
+        "no app screen: the host takes no key"
+    );
+    assert_eq!(engine.load_extensions_dir(&super::testkit_dir()), 1);
+    engine.tick(0.5);
+    engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine.host_mut().tap_tile("shrike_kestrel_ui");
+    engine.tick(0.1);
+    // The testkit's default map: the arrows and Enter.
+    assert_eq!(
+        engine.phone_keys_taken(),
+        (false, vec![0x0D, 0x25, 0x26, 0x27, 0x28]),
+        "the app's navigation keys"
+    );
+    // Right, right, right: the TEXT page takes the typing keys as well.
+    for _ in 0..3 {
+        engine.phone_raw_keys(&[0x27]);
+        engine.tick(0.1);
+    }
+    assert!(engine.phone_text_focused());
+    let (all, keys) = engine.phone_keys_taken();
+    assert!(!all, "no module reads held keys");
+    for vk in crate::phone::TYPED_KEYS {
+        assert!(keys.contains(&vk), "{vk:#x} is a typing key");
+    }
+    assert!(keys.contains(&0x27), "the navigation keys are still the app's");
+}
+
+#[test]
 fn a_phone_app_draws_a_video_frame_on_the_display() {
     let dir = std::env::temp_dir().join(format!("shrike-video-{}", std::process::id()));
     let assets = dir.join("phone-test").join("assets");

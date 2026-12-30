@@ -26,7 +26,7 @@
 
 use crate::debug::{Metric, Note, Span};
 use crate::phone::PhoneShared;
-use crate::ui::{Color, SharedUi};
+use crate::ui::{Color, DrawCmd, SharedUi};
 use rquickjs::{Context, Function, Runtime, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,6 +47,19 @@ const SHIM: &str = include_str!("shim.js");
 
 /// Wall-clock budget for one entry into JS (load or tick).
 pub const BUDGET_MS: u64 = 50;
+
+/// Consecutive failures after which an extension is degraded: its tick and
+/// draw callbacks are skipped (and its app screen closed) until it is loaded
+/// again. One extension's failures never stop the others: every tick, draw,
+/// bus handler and resume callback is caught on its own.
+pub const DEGRADE_AFTER: u32 = 3;
+
+/// Health of one extension: consecutive failures and whether it was degraded.
+#[derive(Default, Clone, Debug)]
+struct ExtHealth {
+    errors: u32,
+    degraded: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtError {
@@ -121,6 +134,15 @@ struct Shared {
     /// `shrike.host.openUrl`: the host adapter's "open in the default browser",
     /// when it has one.
     open_url: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// Per-extension health: consecutive failures, degraded flag.
+    health: std::collections::HashMap<String, ExtHealth>,
+    /// True when the phone app's draw failed this tick (the last good frame
+    /// is put back on the glass instead of a half-drawn one).
+    draw_failed: bool,
+    /// The last phone glass frame that drew without failing (its commands
+    /// only: the images stay in the frame) and the app it belonged to.
+    last_good: Vec<DrawCmd>,
+    last_good_app: String,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -144,6 +166,56 @@ fn drain(ctx: &rquickjs::Ctx<'_>, shared: &std::rc::Rc<std::cell::RefCell<Shared
 }
 
 impl Shared {
+    /// Record a failure of extension `ext` (`kind`: "tick", "draw", "bus",
+    /// "resume"). Returns the log lines: the error itself, and once more the
+    /// notice that the extension was degraded after [`DEGRADE_AFTER`]
+    /// failures in a row. A failed draw marks this tick's phone frame failed.
+    fn fail(&mut self, ext: &str, kind: &str, message: &str) -> Vec<String> {
+        let key = if ext.is_empty() { "(unknown)" } else { ext };
+        let entry = self.health.entry(key.to_string()).or_default();
+        entry.errors = entry.errors.saturating_add(1);
+        if kind == "draw" {
+            self.draw_failed = true;
+        }
+        let mut lines = vec![match kind {
+            "tick" => format!("tick error: {key}: {message}"),
+            // A draw message already names the app ("phone app <id> error:
+            // ..." / "phone screen: draw failed: ...").
+            "draw" => message.to_string(),
+            other => format!("{other} error: {key}: {message}"),
+        }];
+        if entry.errors >= DEGRADE_AFTER && !entry.degraded {
+            entry.degraded = true;
+            lines.push(format!(
+                "extension {key} degraded after {} consecutive {kind} failures: its {kind} is skipped until it is reloaded",
+                entry.errors
+            ));
+            self.toasts.push((
+                format!(
+                    "Extension {key} disabled ({kind} failed {} times, see log)",
+                    entry.errors
+                ),
+                "error".to_string(),
+            ));
+        }
+        lines
+    }
+
+    /// A clean call of `ext`: its consecutive failure count goes back to 0.
+    /// A degraded extension stays degraded until it is loaded again.
+    fn ok(&mut self, ext: &str) {
+        if let Some(entry) = self.health.get_mut(ext) {
+            if !entry.degraded {
+                entry.errors = 0;
+            }
+        }
+    }
+
+    /// True when `ext` was degraded: its tick / draw is skipped.
+    fn degraded(&self, ext: &str) -> bool {
+        self.health.get(ext).is_some_and(|h| h.degraded)
+    }
+
     /// Microseconds since the runtime was created (the clock of `shrike.now()`).
     fn clock_us(&self) -> u64 {
         self.origin.map(|o| o.elapsed().as_micros() as u64).unwrap_or(0)
@@ -232,11 +304,31 @@ fn exception_detail(ctx: &rquickjs::Ctx<'_>) -> String {
     out
 }
 
+/// QuickJS ties its stack limit to the stack it was created on: `JS_NewRuntime`
+/// records the stack pointer there and every call that would run below
+/// `stack_top - stack_size` fails with "Maximum call stack size exceeded"
+/// before a line of the function runs. VISE creates the plugin on one thread
+/// and ticks it on the game's script thread (a different stack), so the stack
+/// top is moved to the stack we are on now before every entry into JS. (This
+/// is what rquickjs's `parallel` feature does on each `Context::with`; without
+/// it the recorded top goes stale as soon as the caller's stack differs.)
+fn refresh_stack_top(ctx: &rquickjs::Ctx<'_>) {
+    unsafe {
+        let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        if !rt.is_null() {
+            rquickjs::qjs::JS_UpdateStackTop(rt);
+        }
+    }
+}
+
 /// A QuickJS runtime holding all loaded extensions.
 pub struct ExtRuntime {
     _rt: Runtime,
     ctx: Context,
     shared: Rc<RefCell<Shared>>,
+    /// The phone display: its glass frame is where the apps draw, and where
+    /// the last good frame is put back when a draw fails.
+    phone: Arc<PhoneShared>,
 }
 
 impl ExtRuntime {
@@ -277,6 +369,7 @@ impl ExtRuntime {
             _rt: rt,
             ctx,
             shared,
+            phone,
         })
     }
 
@@ -299,8 +392,15 @@ impl ExtRuntime {
     /// Evaluate an extension bundle. Errors are returned, not thrown.
     pub fn load(&self, name: &str, source: &str) -> Result<(), ExtError> {
         self.begin();
-        self.shared.borrow_mut().cur_ext = name.to_string();
+        {
+            let mut s = self.shared.borrow_mut();
+            s.cur_ext = name.to_string();
+            // A reloaded extension gets a clean slate: not degraded, no
+            // failure count carried over from the old bundle.
+            s.health.remove(name);
+        }
         let result = self.ctx.with(|ctx| {
+            refresh_stack_top(&ctx);
             // Tell the shim which bundle is loading, so its `onTick`
             // callbacks are attributed to this extension.
             let _ = ctx.eval::<Value, _>(format!("shrike._enter({})", js_string(name)));
@@ -335,6 +435,7 @@ impl ExtRuntime {
     pub fn tick(&self, dt: f64) -> TickOutcome {
         self.begin();
         let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            refresh_stack_top(&ctx);
             let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
             let tick: Function = shrike.get("_tick")?;
             tick.call::<_, ()>((dt,))?;
@@ -344,8 +445,13 @@ impl ExtRuntime {
         let (interrupted, mut spans) = {
             let mut s = self.shared.borrow_mut();
             if s.interrupted {
-                s.logs
-                    .push(format!("extension tick interrupted after {BUDGET_MS} ms"));
+                // The budget ran out inside one extension's callback (QuickJS
+                // raises an uncatchable error): count it against the extension
+                // that was running, so a runaway one is put out of service.
+                let ext = s.cur_ext.clone();
+                let message = format!("interrupted after {BUDGET_MS} ms (runaway extension?)");
+                let lines = s.fail(&ext, "tick", &message);
+                s.logs.extend(lines);
             }
             (s.interrupted, std::mem::take(&mut s.spans))
         };
@@ -357,9 +463,16 @@ impl ExtRuntime {
             } else {
                 e.to_string()
             };
-            self.shared.borrow_mut().logs.push(format!(
-                "extension tick failed: {detail}"
-            ));
+            let mut s = self.shared.borrow_mut();
+            if !interrupted {
+                let ext = s.cur_ext.clone();
+                if ext.is_empty() {
+                    s.logs.push(format!("extension tick failed: {detail}"));
+                } else {
+                    let lines = s.fail(&ext, "tick", &detail);
+                    s.logs.extend(lines);
+                }
+            }
         }
         self.end();
         spans.sort_by_key(|s| (s.depth, s.start_us));
@@ -371,38 +484,79 @@ impl ExtRuntime {
     /// when the call went through.
     pub fn phone_tick(&self) -> bool {
         self.begin();
+        self.shared.borrow_mut().draw_failed = false;
+        // While the draw callbacks run the ui ops go to the phone's glass.
+        self.phone.drawing.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            refresh_stack_top(&ctx);
             let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
             let tick: Function = shrike.get("_phoneTick")?;
             tick.call::<_, ()>(())?;
             drain(&ctx, &self.shared);
             Ok(())
         });
+        self.phone.drawing.store(false, std::sync::atomic::Ordering::SeqCst);
         let interrupted = self.shared.borrow().interrupted;
-        if let Err(e) = &result {
+        if interrupted || result.is_err() {
             // A draw that throws (or runs past the budget: QuickJS raises an
             // uncatchable exception) must not vanish: without this line the
-            // app screen simply stays blank and nothing says why.
-            let line = if interrupted {
+            // app screen simply stays blank and nothing says why. It counts
+            // against the app's extension; after DEGRADE_AFTER failures in a
+            // row the extension is degraded (its app screen closes) until it
+            // is reloaded.
+            let detail = if interrupted {
                 format!("phone screen: draw interrupted after {BUDGET_MS} ms")
             } else {
-                let detail = if matches!(e, rquickjs::Error::Exception) {
+                let e = result.as_ref().err().expect("checked above");
+                let d = if matches!(e, rquickjs::Error::Exception) {
                     self.ctx.with(|ctx| exception_detail(&ctx))
                 } else {
                     e.to_string()
                 };
-                format!("phone screen: draw failed: {detail}")
+                format!("phone screen: draw failed: {d}")
             };
-            self.shared.borrow_mut().logs.push(line);
+            let mut s = self.shared.borrow_mut();
+            // `cur_ext` is the app id while a phone app draws: its owner is
+            // the extension that registered it.
+            let ext = s
+                .app_ext
+                .get(&s.cur_ext)
+                .cloned()
+                .unwrap_or_else(|| s.cur_ext.clone());
+            let lines = s.fail(&ext, "draw", &detail);
+            s.logs.extend(lines);
+        }
+        // Phone display: a failed draw puts the last good frame of that app
+        // back on the glass (no half-drawn screen, no closed screen); a clean
+        // draw becomes the new last good frame.
+        let failed = self.shared.borrow().draw_failed;
+        let active = self.phone.active().unwrap_or_default();
+        {
+            let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.shared.borrow_mut();
+            if failed {
+                if s.last_good_app == active && !s.last_good.is_empty() {
+                    frame.cmds = s.last_good.clone();
+                } else {
+                    frame.cmds.clear();
+                }
+            } else if frame.cmds.is_empty() {
+                s.last_good.clear();
+                s.last_good_app.clear();
+            } else {
+                s.last_good = frame.cmds.clone();
+                s.last_good_app = active;
+            }
         }
         self.end();
-        result.is_ok()
+        result.is_ok() && !failed
     }
 
     /// Run the `shrike.onResume` callbacks (the pause menu closed).
     pub fn fire_resumed(&self) {
         self.begin();
         let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            refresh_stack_top(&ctx);
             let shrike: rquickjs::Object = ctx.globals().get("shrike")?;
             let f: Function = shrike.get("_resumed")?;
             f.call::<_, ()>(())?;
@@ -449,6 +603,7 @@ impl ExtRuntime {
     pub fn eval(&self, code: &str) -> String {
         self.begin();
         let result = self.ctx.with(|ctx| -> rquickjs::Result<String> {
+            refresh_stack_top(&ctx);
             let value: Value = ctx.eval(code)?;
             drain(&ctx, &self.shared);
             match ctx.json_stringify(value)? {
@@ -467,6 +622,7 @@ impl ExtRuntime {
     pub fn tick_listeners(&self) -> usize {
         self.ctx
             .with(|ctx| -> rquickjs::Result<usize> {
+                refresh_stack_top(&ctx);
                 ctx.eval::<usize, _>("shrike._count()")
             })
             .unwrap_or(0)

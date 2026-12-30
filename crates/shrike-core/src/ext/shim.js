@@ -31,7 +31,7 @@ var shrike = (function () {
         if (!busMatch(p, ev.key)) continue;
         var list = mine[p];
         for (var j = 0; j < list.length; j++) {
-          try { list[j](ev.key, ev.value, ev.from); } catch (e) { __shrike_log("bus handler error: " + e); }
+          try { list[j](ev.key, ev.value, ev.from); } catch (e) { __shrike_ext_error(cur, "bus", String(e)); }
         }
       }
     }
@@ -292,27 +292,29 @@ var shrike = (function () {
       // file cannot be opened.
       audio: function (id, file) {
         var sid = String(id);
-        var text = __shrike_phone_audio(cur, sid, String(file));
+        // The extension that called: every extension has its own track.
+        var ext = cur;
+        var text = __shrike_phone_audio(ext, sid, String(file));
         if (!text) return null;
         var info = JSON.parse(text);
         return {
           id: sid,
           duration: info.duration,
           state: function () {
-            var t = __shrike_phone_audio_state(sid);
+            var t = __shrike_phone_audio_state(ext, sid);
             return t ? JSON.parse(t) : null;
           },
           // Spectrum bands (0..1) of the open file, for audio visualizers.
           bands: function (count) {
-            var t = __shrike_phone_audio_bands(sid, Number(count) || 16);
+            var t = __shrike_phone_audio_bands(ext, sid, Number(count) || 16);
             return t ? JSON.parse(t) : [];
           },
-          play: function () { __shrike_phone_audio_control(sid, "play", 0); },
-          pause: function () { __shrike_phone_audio_control(sid, "pause", 0); },
-          toggle: function () { __shrike_phone_audio_control(sid, "toggle", 0); },
-          seek: function (seconds) { __shrike_phone_audio_control(sid, "seek", Number(seconds) || 0); },
-          stop: function () { __shrike_phone_audio_control(sid, "stop", 0); },
-          close: function () { __shrike_phone_audio_control(sid, "close", 0); }
+          play: function () { __shrike_phone_audio_control(ext, sid, "play", 0); },
+          pause: function () { __shrike_phone_audio_control(ext, sid, "pause", 0); },
+          toggle: function () { __shrike_phone_audio_control(ext, sid, "toggle", 0); },
+          seek: function (seconds) { __shrike_phone_audio_control(ext, sid, "seek", Number(seconds) || 0); },
+          stop: function () { __shrike_phone_audio_control(ext, sid, "stop", 0); },
+          close: function () { __shrike_phone_audio_control(ext, sid, "close", 0); }
         };
       },
       // Register an app: a tile `label` on the phone home grid plus `draw(w, h, taps)`,
@@ -583,6 +585,8 @@ var shrike = (function () {
         var t = ticks[i];
         // Paused with the game's menu open and no background capability: idle.
         if (!__shrike_ext_runs(t.name)) continue;
+        // Degraded (failed too many times in a row): skipped until reloaded.
+        if (__shrike_ext_degraded(t.name)) continue;
         var prev = cur;
         cur = t.name;
         __shrike_ext_begin(t.name);
@@ -591,7 +595,8 @@ var shrike = (function () {
           t.fn(dt);
           // Promise continuations run while this extension is current.
           __shrike_jobs();
-        } catch (e) { __shrike_log("tick error: " + e); } finally { __shrike_ext_end(); cur = prev; }
+          __shrike_ext_ok(t.name);
+        } catch (e) { __shrike_ext_error(t.name, "tick", String(e)); } finally { __shrike_ext_end(); cur = prev; }
       }
     },
     _phoneTick: function () {
@@ -610,19 +615,34 @@ var shrike = (function () {
         // Paused with the menu open: keep the last frame on the glass and do
         // not call draw (so the screen stays "live" as it was).
         if (!__shrike_ext_runs(a.ext || "")) return;
+        // Failed its draw too many times in a row: the app is out of service
+        // until its extension is reloaded; the screen goes back to home.
+        if (__shrike_ext_degraded(a.ext || "")) {
+          __shrike_phone_done(a.id);
+          lastActive = "";
+          return;
+        }
         var taps = __shrike_phone_taps(a.id);
         var before = __shrike_phone_ops();
         var prev = cur;
         cur = a.ext || prev;
         __shrike_ext_begin("phone:" + a.id);
+        var failed = false;
         try {
           deliverBus();
           if (typeof a.draw === "function") a.draw(size[0], size[1], taps, opened);
           __shrike_jobs();
+          __shrike_ext_ok(a.ext || "");
         } catch (e) {
-          __shrike_log("phone app " + a.id + " error: " + e);
+          // Isolated to this app: the other apps and Core carry on. Core puts
+          // the last good frame back on the glass (no half-drawn screen).
+          failed = true;
+          __shrike_ext_error(a.ext || "", "draw", "phone app " + a.id + " error: " + String(e));
         } finally { __shrike_ext_end(); cur = prev; }
-        if (__shrike_phone_ops() === before) {
+        if (failed) {
+          // Try again next tick as a fresh opening (opened = true).
+          lastActive = "";
+        } else if (__shrike_phone_ops() === before) {
           __shrike_phone_done(a.id);
           lastActive = "";
         }

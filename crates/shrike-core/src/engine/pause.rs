@@ -50,15 +50,17 @@ impl<H: Host> Engine<H> {
             let frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
             self.paused_glass = frame.cmds.clone();
         }
-        if let Some((id, ext)) = self.apps.audio_owner() {
-            if !self.apps.caps(&ext).bg_audio {
-                let audio = self.phone.audio();
-                if audio.id() == id && audio.state().0 {
-                    audio.pause();
-                    self.resume_audio = true;
-                }
+        // Every track that is playing and whose owner did not declare
+        // `background: [audio]` pauses (one extension's track never silences
+        // another's: each has its own).
+        let mut paused = Vec::new();
+        for (owner, track) in self.phone.open_tracks() {
+            if !self.apps.caps(&owner).bg_audio && track.state().0 {
+                track.pause();
+                paused.push(owner);
             }
         }
+        self.paused_audio = paused;
         let mut videos = self.phone.videos.lock().unwrap_or_else(|e| e.into_inner());
         for (id, v) in videos.iter_mut() {
             if !v.is_playing() {
@@ -77,11 +79,11 @@ impl<H: Host> Engine<H> {
     }
 
     fn resume_after_menu(&mut self) {
-        if self.resume_audio {
-            self.resume_audio = false;
-            let audio = self.phone.audio();
-            if !audio.state().0 {
-                audio.resume();
+        for owner in std::mem::take(&mut self.paused_audio) {
+            if let Some(track) = self.phone.track(&owner) {
+                if !track.state().0 {
+                    track.resume();
+                }
             }
         }
         if !self.paused_videos.is_empty() {

@@ -92,8 +92,11 @@ pub struct PhoneShared {
     pub active: Mutex<Option<String>>,
     /// Videos opened by extensions (`shrike.phone.video`), by id.
     pub videos: Mutex<std::collections::HashMap<String, crate::video::Video>>,
-    /// The audio player (`shrike.phone.audio`), created on first use.
-    pub audio: std::sync::OnceLock<std::sync::Arc<crate::audio::Audio>>,
+    /// The one output device every audio track mixes into.
+    pub mixer: std::sync::Arc<crate::audio::Mixer>,
+    /// Audio tracks by owner (extension id, or `srk:<module id>`), created on
+    /// first use: `shrike.phone.audio` gives each extension its own.
+    pub tracks: Mutex<std::collections::HashMap<String, std::sync::Arc<crate::audio::Audio>>>,
     /// Raw keys held down right now (Win32 VK codes, one bit per key): the
     /// host reports them every tick; an SRK module with the `input`
     /// permission reads them through its `SrkContext`.
@@ -123,7 +126,8 @@ impl PhoneShared {
             text_focus: AtomicBool::new(false),
             active: Mutex::new(None),
             videos: Mutex::new(std::collections::HashMap::new()),
-            audio: std::sync::OnceLock::new(),
+            mixer: crate::audio::Mixer::new(),
+            tracks: Mutex::new(std::collections::HashMap::new()),
             held_keys: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -345,11 +349,42 @@ impl PhoneShared {
         self.open.load(Ordering::SeqCst)
     }
 
-    /// The audio player, created on first use (the audio thread only opens
-    /// the output device when a file is actually played).
-    pub fn audio(&self) -> &std::sync::Arc<crate::audio::Audio> {
-        self.audio
-            .get_or_init(|| std::sync::Arc::new(crate::audio::Audio::new()))
+    /// The audio track of `owner` (created on first use; the track's thread
+    /// only opens the output device when a file is actually played).
+    pub fn audio_for(&self, owner: &str) -> std::sync::Arc<crate::audio::Audio> {
+        let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        tracks
+            .entry(owner.to_string())
+            .or_insert_with(|| std::sync::Arc::new(crate::audio::Audio::new(self.mixer.clone())))
+            .clone()
+    }
+
+    /// The audio track of `owner`, when it ever opened one.
+    pub fn track(&self, owner: &str) -> Option<std::sync::Arc<crate::audio::Audio>> {
+        self.tracks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(owner)
+            .cloned()
+    }
+
+    /// The tracks that have a file open: (owner, track).
+    pub fn open_tracks(&self) -> Vec<(String, std::sync::Arc<crate::audio::Audio>)> {
+        let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        tracks
+            .iter()
+            .filter(|(_, track)| !track.id().is_empty())
+            .map(|(owner, track)| (owner.clone(), track.clone()))
+            .collect()
+    }
+
+    /// Silence (`true`) or restore every track's output. Decoding, the clock
+    /// and the spectrum keep running (the dev page can take over the sound).
+    pub fn set_audio_muted(&self, muted: bool) {
+        let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        for track in tracks.values() {
+            track.set_muted(muted);
+        }
     }
 
     /// The normalized phone screen rect, x y w h.

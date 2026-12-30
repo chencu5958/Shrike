@@ -108,6 +108,9 @@ pub struct PhoneDisplay {
     /// pixels look like the last upload (the picture from the previous
     /// opening must not be shown).
     fresh: bool,
+    /// True while the app screen is mirrored on the in-game phone (the dev
+    /// page's switch; default on).
+    mirror: bool,
     /// Times the game's own target was found on the phone again (throttled
     /// log: the first and then every [`REASSERT_LOG_EVERY`]).
     reasserts: u32,
@@ -138,6 +141,10 @@ pub struct PhoneDisplay {
     /// Screen uploads since the last "N upload(s)" log line and its time.
     uploads: u32,
     uploads_at: f64,
+    /// Video-layer picture uploads since the last log line, and the serial of
+    /// the last one (diagnostics: is the module's frame still arriving?).
+    video_uploads: u32,
+    video_last_serial: u64,
     /// Picture key of the uploaded screen image.
     picture_key: Option<u64>,
     /// True when the host refused a screen picture: the atlas sprites remain.
@@ -200,6 +207,7 @@ impl PhoneDisplay {
             was: -1,
             warm: 0,
             fresh: false,
+            mirror: true,
             reasserts: 0,
             fails: 0,
             atlas: None,
@@ -214,6 +222,8 @@ impl PhoneDisplay {
             uploaded: Vec::new(),
             uploads: 0,
             uploads_at: 0.0,
+            video_uploads: 0,
+            video_last_serial: 0,
             picture_key: None,
             picture_failed: false,
             told_picture: false,
@@ -237,6 +247,18 @@ impl PhoneDisplay {
     /// True while our target is bound to the phone.
     pub fn is_on_glass(&self) -> bool {
         self.bound
+    }
+
+    /// True while the app screen is mirrored on the in-game phone (default).
+    /// Off: the dev page shows the screen itself and the in-game phone keeps
+    /// its own target (nothing is uploaded or drawn there).
+    pub fn mirror(&self) -> bool {
+        self.mirror
+    }
+
+    /// Turn mirroring the app screen on the in-game phone on / off.
+    pub fn set_mirror(&mut self, on: bool) {
+        self.mirror = on;
     }
 
     /// Use `upload` instead of `picture_rgba` for every picture upload: the
@@ -277,6 +299,15 @@ impl PhoneDisplay {
     /// `frame` is the phone glass draw list (coordinates in display pixels,
     /// `GLASS_W` x `GLASS_H`). Returns true when the screen is on the glass.
     pub fn tick(&mut self, host: &ViseHost, now: f64, live: bool, frame: &SharedUi) -> bool {
+        if !self.mirror {
+            // The dev page asked for the screen itself: give the phone its
+            // own target back (once) and stay off it.
+            if self.on_glass || self.bound {
+                self.detach(host, now);
+            }
+            self.on_glass = false;
+            return false;
+        }
         if !live {
             self.detach(host, now);
             self.on_glass = false;
@@ -525,6 +556,16 @@ impl PhoneDisplay {
                     ),
                 );
             }
+            if self.video_uploads > 0 {
+                host.log(
+                    VISE_LOG_INFO,
+                    &format!(
+                        "phone display: {} video picture upload(s) in the last {:.0} s (last serial {})",
+                        self.video_uploads, UPLOAD_LOG_S, self.video_last_serial
+                    ),
+                );
+            }
+            self.video_uploads = 0;
             self.uploads = 0;
             self.uploads_at = now;
         }

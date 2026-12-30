@@ -211,7 +211,16 @@ fn dev_server_serves_extensions_and_evaluates_code() {
     let dir = std::env::temp_dir().join("shrike_dev_server_test");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    write_package(&dir, "ok", r#"shrike.onTick(function () {});"#);
+    write_package(
+        &dir,
+        "ok",
+        r#"
+        shrike.onTick(function () {});
+        shrike.phone.app("okapp", "Ok App", function (w, h) {
+          shrike.ui.rect(0, 0, 10, 10, 1, 0, 0, 1, 0);
+        });
+        "#,
+    );
 
     let mut engine = Engine::new(TestHost::new());
     set_viewport(&engine);
@@ -230,8 +239,36 @@ fn dev_server_serves_extensions_and_evaluates_code() {
     );
     assert!(state.contains(r#""viewport":[1920,1080]"#), "{state}");
 
-    let bundle = http_request(port, "GET /ext/ok HTTP/1.1\r\nHost: x\r\n\r\n");
-    assert!(bundle.contains("shrike.onTick"), "{bundle}");
+    // The browser runs nothing itself any more: it shows the frames the game
+    // sends. The bundle endpoint is gone, the page has the two switches.
+    let page = http_request(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(page.contains("Shrike Dev"), "{page}");
+    assert!(page.contains("id=\"mirror\""), "{page}");
+    assert!(page.contains("id=\"takeover\""), "{page}");
+    assert!(http_request(port, "GET /ext/ok HTTP/1.1\r\nHost: x\r\n\r\n").contains("404"));
+
+    // The switches: the in-game phone mirror and the browser audio takeover.
+    assert!(engine.dev_mirror(), "mirrored by default");
+    assert!(!engine.dev_audio_takeover());
+    let _ = http_request(port, "POST /api/mirror HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff");
+    let _ = http_request(port, "POST /api/audio HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non");
+    assert!(!engine.dev_mirror());
+    assert!(engine.dev_audio_takeover());
+    let _ = http_request(port, "POST /api/audio HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff");
+
+    // A tap from the page launches the app in the game (the phone is open).
+    engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine.tick(0.1);
+    assert!(engine.phone_active().is_none());
+    let _ = http_request(port, "POST /api/tap HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nokapp");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("okapp"));
+    engine.tick(0.1);
+    assert!(
+        !engine.phone_glass().lock().unwrap().cmds.is_empty(),
+        "the launched app drew its screen"
+    );
+    let _ = http_request(port, "POST /api/mirror HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non");
 
     // /eval runs in the QuickJS runtime; the tick thread answers it.
     let handle = std::thread::spawn(move || {

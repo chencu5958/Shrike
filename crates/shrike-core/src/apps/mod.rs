@@ -116,8 +116,6 @@ pub struct Apps {
     paused: AtomicBool,
     caps: Mutex<HashMap<String, ExtCaps>>,
     bus: Mutex<Bus>,
-    /// (audio id, extension) of the file the phone audio player opened.
-    audio_owner: Mutex<Option<(String, String)>>,
     /// video id -> extension that opened it.
     video_owner: Mutex<HashMap<String, String>>,
 }
@@ -134,7 +132,6 @@ impl Apps {
             paused: AtomicBool::new(false),
             caps: Mutex::new(HashMap::new()),
             bus: Mutex::new(Bus::default()),
-            audio_owner: Mutex::new(None),
             video_owner: Mutex::new(HashMap::new()),
         }
     }
@@ -177,20 +174,7 @@ impl Apps {
         self.caps(ext).runs_while_paused()
     }
 
-    // -- owners (who opened the audio / a video) ---------------------------
-
-    pub fn audio_opened(&self, ext: &str, id: &str) {
-        *self.audio_owner.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((id.to_string(), ext.to_string()));
-    }
-
-    /// (audio id, extension) of the current player, if any.
-    pub fn audio_owner(&self) -> Option<(String, String)> {
-        self.audio_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
+    // -- owners (who opened a video) ---------------------------------------
 
     pub fn video_opened(&self, ext: &str, id: &str) {
         self.video_owner

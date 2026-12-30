@@ -112,6 +112,8 @@ impl PhoneDisplay {
                         layer.image_id,
                         (layer.serial, (x, y, w, h), key, name.clone()),
                     );
+                    self.video_uploads = self.video_uploads.saturating_add(1);
+                    self.video_last_serial = layer.serial;
                     sprites.push((layer.image_id, key, name, x, y, w, h));
                 }
                 None => {

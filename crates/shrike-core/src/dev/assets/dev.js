@@ -1,19 +1,25 @@
-// Dev page logic: runs the extension bundles in the browser (against shim.js)
-// and mirrors the game frame coming from the dev server over SSE.
+// Dev page logic: shows the frames the running game sends over SSE (the phone
+// app screen and the overlay) and drives the two dev switches: whether the
+// in-game phone mirrors the app screen, and whether the browser takes over
+// the audio.
 (function () {
-	const S = globalThis.__shrike;
-	const preview = document.getElementById("preview");
-	const live = document.getElementById("live");
 	const phoneCanvas = document.getElementById("phone");
-	const pctx = preview.getContext("2d");
-	const lctx = live.getContext("2d");
-	const phctx = phoneCanvas.getContext("2d");
+	const liveCanvas = document.getElementById("live");
+	const pctx = phoneCanvas.getContext("2d");
+	const lctx = liveCanvas.getContext("2d");
 	const statusEl = document.getElementById("status");
-	const toggle = document.getElementById("toggle");
+	const mirrorBox = document.getElementById("mirror");
+	const takeoverBox = document.getElementById("takeover");
 
 	let liveOps = null;
 	let liveSize = [1280, 720];
-	let running = false;
+	let phoneOps = null;
+	let phoneSize = [690, 1206];
+	let phoneActive = "";
+	let phoneLive = false;
+	// The browser may only start audio from a user gesture: unlocked by a
+	// click on the takeover switch or anywhere on the page.
+	let audioUnlocked = false;
 
 	// --- adaptive sizing: the canvases fill their grid column, keep the game's
 	// aspect ratio, and back themselves at device pixel resolution ---
@@ -35,6 +41,28 @@
 			const ratio = w + " / " + h;
 			if (canvas.style.aspectRatio !== ratio) canvas.style.aspectRatio = ratio;
 		}
+	}
+
+	// --- images of the phone frame: id -> { serial, canvas } ---
+
+	const images = new Map();
+	const loading = new Set();
+
+	function requestImage(id, serial, w, h) {
+		if (loading.has(id)) return;
+		loading.add(id);
+		fetch(`/phone/image?id=${encodeURIComponent(id)}&serial=${serial}`)
+			.then((r) => (r.ok ? r.arrayBuffer() : null))
+			.then((buf) => {
+				if (!buf || buf.byteLength !== w * h * 4) return;
+				const c = document.createElement("canvas");
+				c.width = w;
+				c.height = h;
+				c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0);
+				images.set(id, { serial, canvas: c });
+			})
+			.catch(() => {})
+			.finally(() => loading.delete(id));
 	}
 
 	// --- ops renderer: the same op list the game replays on its overlay ---
@@ -123,33 +151,97 @@
 						clips--;
 					}
 					break;
+				case "image": {
+					const img = images.get(String(o.id));
+					if (!img) break;
+					ctx.globalAlpha = Math.max(0, Math.min(1, o.a === undefined ? 1 : o.a));
+					ctx.imageSmoothingEnabled = true;
+					ctx.drawImage(img.canvas, o.x, o.y, o.w, o.h);
+					ctx.globalAlpha = 1;
+					break;
+				}
 			}
 		}
 		while (clips-- > 0) ctx.restore();
 	}
 
-	// --- phone apps: one button per shrike.phone.app, a click is a tile tap ---
+	// --- audio: one <audio> element per open track (owner) ---
+
+	const tracks = new Map(); // owner -> { el, url }
+
+	function syncAudio(data) {
+		const list = (data && data.tracks) || [];
+		const seen = new Set();
+		for (const t of list) {
+			seen.add(t.owner);
+			let tr = tracks.get(t.owner);
+			if (!tr) {
+				const el = new Audio();
+				el.preload = "auto";
+				tr = { el, url: "" };
+				tracks.set(t.owner, tr);
+			}
+			if (tr.url !== t.url) {
+				tr.url = t.url;
+				tr.el.src = t.url;
+				tr.el.load();
+				tr.el.currentTime = t.position || 0;
+			}
+			if (t.playing) {
+				if (tr.el.paused && audioUnlocked) {
+					tr.el.play().catch(() => {});
+				}
+				if (Math.abs(tr.el.currentTime - (t.position || 0)) > 0.8) tr.el.currentTime = t.position || 0;
+			} else {
+				if (!tr.el.paused) tr.el.pause();
+				if (Math.abs(tr.el.currentTime - (t.position || 0)) > 0.5) tr.el.currentTime = t.position || 0;
+			}
+		}
+		for (const [owner, tr] of tracks) {
+			if (seen.has(owner)) continue;
+			tr.el.pause();
+			tr.el.removeAttribute("src");
+			tr.el.load();
+			tracks.delete(owner);
+		}
+		renderAudioStatus(list);
+	}
+
+	function renderAudioStatus(list) {
+		const out = document.getElementById("audio");
+		if (!list.length) {
+			out.textContent = "nothing playing";
+			return;
+		}
+		out.textContent = list
+			.map((t) => {
+				const sec = (v) => Number(v || 0).toFixed(1);
+				const state = t.playing ? "playing" : "paused";
+				const where = takeoverBox.checked ? "here" : "in game";
+				return `${t.owner}: ${t.id} - ${state} ${sec(t.position)}/${sec(t.duration)} s (${where})`;
+			})
+			.join("\n");
+	}
+
+	// --- phone apps: one button per shrike.phone.app, a click launches it in
+	// the game (POST /api/tap) ---
 
 	let appsShown = "";
-	function renderPhoneApps() {
-		const key = S.apps.map((a) => a.id + "|" + a.label).join(",");
+	function renderPhoneApps(apps, active) {
+		const key = active + "|" + apps.map((a) => a.id + "|" + a.label).join(",");
 		if (key === appsShown) return;
 		appsShown = key;
 		const box = document.getElementById("phoneApps");
 		box.innerHTML = "";
-		if (!S.apps.length) {
+		if (!apps.length) {
 			box.textContent = "no phone apps registered";
 			return;
 		}
-		for (const a of S.apps) {
+		for (const a of apps) {
 			const button = document.createElement("button");
 			button.textContent = a.label || a.id;
-			button.style.margin = "0 6px 6px 0";
-			button.onclick = () => {
-				S.open = true;
-				toggle.textContent = "Phone: open";
-				S.taps[a.id] = (S.taps[a.id] || 0) + 1;
-			};
+			if (a.id === active) button.className = "on";
+			button.onclick = () => post("/api/tap", a.id);
 			box.appendChild(button);
 		}
 	}
@@ -166,23 +258,27 @@
 			list.appendChild(li);
 		}
 		if (st.tick !== undefined) document.getElementById("tick").textContent = "tick " + st.tick;
-		document.getElementById("logs").textContent = (st.logs || []).join("\n");
+		if (st.mirror !== undefined) mirrorBox.checked = !!st.mirror;
+		if (st.audio !== undefined) takeoverBox.checked = !!st.audio;
+		if (st.apps) renderPhoneApps(st.apps, st.active || "");
+		if (st.logs) document.getElementById("logs").textContent = st.logs.join("\n");
 	}
 
 	// --- frame loop ---
 
-	let last = performance.now();
-	function frame(ts) {
-		const dt = Math.min(0.1, Math.max(0, (ts - last) / 1000));
-		last = ts;
-		if (S.ticks.length) globalThis.__shrikeTick(dt);
-		fitCanvas(preview);
-		fitCanvas(live);
+	function frame() {
+		fitCanvas(liveCanvas);
 		fitCanvas(phoneCanvas);
-		renderOps(pctx, S.ops, preview.width, preview.height, S.vw, S.vh);
-		renderOps(lctx, liveOps, live.width, live.height, liveSize[0], liveSize[1]);
-		renderOps(phctx, S.glass, phoneCanvas.width, phoneCanvas.height, 690, 1206);
-		renderPhoneApps();
+		renderOps(lctx, liveOps, liveCanvas.width, liveCanvas.height, liveSize[0], liveSize[1]);
+		renderOps(pctx, phoneOps, phoneCanvas.width, phoneCanvas.height, phoneSize[0], phoneSize[1]);
+		if (!phoneLive || !phoneOps || !phoneOps.length) {
+			pctx.setTransform(1, 0, 0, 1, 0, 0);
+			pctx.fillStyle = "rgba(139,150,168,0.8)";
+			pctx.font = `${Math.max(12, Math.round(phoneCanvas.height * 0.025))}px "Segoe UI", sans-serif`;
+			pctx.textAlign = "center";
+			pctx.textBaseline = "middle";
+			pctx.fillText(phoneActive ? "no screen drawn by " + phoneActive : "no app screen (phone home)", phoneCanvas.width / 2, phoneCanvas.height / 2);
+		}
 		requestAnimationFrame(frame);
 	}
 
@@ -190,44 +286,24 @@
 		statusEl.textContent = text;
 	}
 
-	async function boot() {
-		let st;
+	async function post(url, body) {
 		try {
-			st = await (await fetch("/api/state")).json();
+			await fetch(url, { method: "POST", body });
+		} catch (e) {
+			console.warn(url, e);
+		}
+	}
+
+	async function boot() {
+		try {
+			const st = await (await fetch("/api/state")).json();
+			setAspect(liveCanvas, st.viewport[0], st.viewport[1]);
+			renderState(st);
 		} catch (e) {
 			setStatus("not connected");
-			return;
 		}
-		try {
-			const bytes = await (await fetch("/shrike_layout.wasm")).arrayBuffer();
-			const ex = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
-			globalThis.__shrikeWasm(ex);
-		} catch (e) {
-			console.warn("layout wasm failed to load", e);
-		}
-		renderState(st);
-		if (st.viewport[0] > 0 && st.viewport[1] > 0) {
-			liveSize = st.viewport;
-			S.vw = st.viewport[0];
-			S.vh = st.viewport[1];
-		}
-		setAspect(preview, S.vw, S.vh);
-		setAspect(live, liveSize[0], liveSize[1]);
 		setAspect(phoneCanvas, 690, 1206);
-		for (const e of st.exts) {
-			if (e.error) continue;
-			await new Promise((resolve) => {
-				const script = document.createElement("script");
-				script.src = "/ext/" + encodeURIComponent(e.id) + "?t=" + Date.now();
-				script.onload = resolve;
-				script.onerror = resolve;
-				document.head.appendChild(script);
-			});
-		}
-		if (!running) {
-			running = true;
-			requestAnimationFrame(frame);
-		}
+		requestAnimationFrame(frame);
 	}
 
 	const events = new EventSource("/events");
@@ -240,17 +316,37 @@
 		liveOps = data.ops;
 		if (data.w > 0 && data.h > 0) {
 			liveSize = [data.w, data.h];
-			S.vw = data.w;
-			S.vh = data.h;
-			setAspect(preview, S.vw, S.vh);
-			setAspect(live, data.w, data.h);
+			setAspect(liveCanvas, data.w, data.h);
 		}
 	});
+	events.addEventListener("phone", (ev) => {
+		const data = JSON.parse(ev.data);
+		phoneOps = data.ops;
+		phoneActive = data.active || "";
+		phoneLive = !!data.live;
+		if (data.w > 0 && data.h > 0) {
+			phoneSize = [data.w, data.h];
+			setAspect(phoneCanvas, data.w, data.h);
+		}
+		for (const img of data.images || []) {
+			const id = String(img.id);
+			const cached = images.get(id);
+			if (!cached || cached.serial !== img.serial) requestImage(id, img.serial, img.w, img.h);
+		}
+	});
+	events.addEventListener("audio", (ev) => syncAudio(JSON.parse(ev.data)));
 
-	toggle.onclick = () => {
-		S.open = !S.open;
-		toggle.textContent = "Phone: " + (S.open ? "open" : "closed");
+	mirrorBox.onchange = () => post("/api/mirror", mirrorBox.checked ? "on" : "off");
+	takeoverBox.onchange = () => {
+		// A user gesture: from here on the page may start the audio elements.
+		audioUnlocked = takeoverBox.checked || audioUnlocked;
+		if (takeoverBox.checked) for (const tr of tracks.values()) tr.el.play().catch(() => {});
+		else for (const tr of tracks.values()) tr.el.pause();
+		post("/api/audio", takeoverBox.checked ? "on" : "off");
 	};
+	document.addEventListener("pointerdown", () => {
+		audioUnlocked = true;
+	});
 	document.getElementById("reload").onclick = () => location.reload();
 	document.getElementById("evalForm").onsubmit = async (ev) => {
 		ev.preventDefault();

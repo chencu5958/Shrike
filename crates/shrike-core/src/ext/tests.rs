@@ -17,6 +17,33 @@ fn new_test_runtime() -> ExtRuntime {
 }
 
 #[test]
+fn js_runs_on_a_stack_other_than_the_one_the_runtime_was_created_on() {
+    // QuickJS remembers the stack pointer of the thread that created the
+    // runtime and refuses calls below it - 1 MiB with "Maximum call stack
+    // size exceeded". VISE creates the plugin on one thread and ticks it on
+    // the game's script thread (another stack): every entry into JS failed
+    // that way. A 1.5 MiB frame puts this tick well below the creation stack.
+    let ext = new_test_runtime();
+    ext.load(
+        "probe",
+        "shrike.onTick(function (dt) { shrike.log('ticked ' + dt); });",
+    )
+    .unwrap();
+    let _ = ext.take_logs();
+    fn deep(ext: &ExtRuntime) -> Vec<String> {
+        let pad = [0u8; 1536 * 1024];
+        std::hint::black_box(&pad);
+        ext.tick(0.5);
+        ext.take_logs()
+    }
+    let logs = deep(&ext);
+    assert!(
+        logs.iter().any(|l| l == "ticked 0.5"),
+        "the tick ran on the other stack: {logs:?}"
+    );
+}
+
+#[test]
 fn game_language_is_read_from_core_and_follows_a_change() {
     let ext = new_test_runtime();
     let probe = r#"shrike.log("lang " + shrike.game.language());"#;
@@ -351,7 +378,7 @@ fn resolves_big_media_from_the_packages_textures_dir() {
     assert_eq!(resolve_asset(&shared, "small.txt"), Some(own.join("small.txt")));
     assert_eq!(resolve_asset(&shared, "nope.bin"), None);
     let _ = std::fs::remove_dir_all(&dir);
-}
+}
 
 #[test]
 fn animations_are_evaluated_in_core() {
@@ -395,7 +422,7 @@ fn a_promise_job_is_attributed_to_its_own_extension() {
         "{logs:?}"
     );
     assert!(!logs.iter().any(|l| l.starts_with("ext b http:")), "{logs:?}");
-}
+}
 
 #[test]
 fn shrike_anim_is_the_native_animation_api() {
@@ -442,7 +469,7 @@ fn shrike_anim_is_the_native_animation_api() {
             "forgotten 0",
         ]
     );
-}
+}
 
 #[test]
 fn storage_plain_is_per_extension_and_secure_needs_a_grant() {
@@ -479,7 +506,7 @@ fn storage_plain_is_per_extension_and_secure_needs_a_grant() {
     )
     .unwrap();
     assert_eq!(ext.take_logs(), vec!["secure abc"]);
-}
+}
 
 #[test]
 fn host_open_url_only_hands_http_and_https_to_the_host() {
@@ -598,4 +625,164 @@ fn the_kestrel_ui_testkit_bundle_loads_and_draws() {
 		logs.is_empty(),
 		"the phone home screen logged draw errors: {logs:?}"
 	);
+}
+
+#[test]
+fn a_throwing_extension_is_degraded_without_stopping_the_others() {
+    let ext = new_test_runtime();
+    ext.load(
+        "bad",
+        r#"shrike.onTick(function () { throw new Error("boom"); });"#,
+    )
+    .unwrap();
+    ext.load(
+        "good",
+        r#"shrike.onTick(function (dt) { shrike.log("good ticked " + dt); });"#,
+    )
+    .unwrap();
+    let _ = ext.take_logs();
+    for i in 0..3 {
+        ext.tick(0.5);
+        let logs = ext.take_logs();
+        assert!(
+            logs.iter().any(|l| l.contains("tick error: bad:") && l.contains("boom")),
+            "tick {i}: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|l| l == "good ticked 0.5"),
+            "tick {i}: the other extension still runs: {logs:?}"
+        );
+        // The third failure in a row degrades "bad": said once in the log.
+        assert_eq!(
+            logs.iter()
+                .any(|l| l.contains("extension bad degraded after 3 consecutive tick failures")),
+            i == 2,
+            "tick {i}: {logs:?}"
+        );
+    }
+    // ... and toasted.
+    assert!(
+        ext.take_toasts()
+            .iter()
+            .any(|(text, kind)| kind == "error" && text.contains("Extension bad disabled")),
+        "a degraded extension is toasted"
+    );
+    // From now on "bad" is not called any more; "good" still runs.
+    ext.tick(0.5);
+    let logs = ext.take_logs();
+    assert!(!logs.iter().any(|l| l.contains("tick error")), "{logs:?}");
+    assert!(logs.iter().any(|l| l == "good ticked 0.5"), "{logs:?}");
+    // Loading the extension again gives it a clean slate.
+    ext.load(
+        "bad",
+        r#"shrike.onTick(function () { shrike.log("bad fixed"); });"#,
+    )
+    .unwrap();
+    let _ = ext.take_logs();
+    ext.tick(0.5);
+    let logs = ext.take_logs();
+    assert!(logs.iter().any(|l| l == "bad fixed"), "{logs:?}");
+}
+
+#[test]
+fn a_throwing_app_draw_keeps_the_last_good_frame_and_degrades_the_app() {
+    let phone = Arc::new(PhoneShared::new());
+    let ext = ExtRuntime::new(
+        crate::ui::shared(),
+        phone.clone(),
+        Arc::new(crate::apps::Apps::new()),
+        Arc::new(crate::storage::Storage::new(
+            std::env::temp_dir().join("shrike-ext-failsoft-storage"),
+        )),
+        Some(Arc::new(|url: &str| url.starts_with("https://"))),
+        &crate::api::GameLanguage::english(),
+        crate::srk::SrkRegistry::new_shared(),
+    )
+    .unwrap();
+    ext.load(
+        "flaky",
+        r#"
+        var n = 0;
+        shrike.phone.app("flaky", "Flaky", function (w, h) {
+          n++;
+          shrike.ui.rect(0, 0, 100, 100, 1, 0, 0, 1, 0);
+          if (n >= 2 && n <= 4) throw new Error("boom " + n);
+          shrike.ui.rect(0, 100, 50, 50, 0, 1, 0, 1, 0);
+        });
+        "#,
+    )
+    .unwrap();
+    ext.load(
+        "calm",
+        r#"
+        shrike.phone.app("calm", "Calm", function (w, h) {
+          shrike.ui.rect(0, 0, w, h, 0, 0, 1, 1, 0);
+        });
+        "#,
+    )
+    .unwrap();
+    let _ = ext.take_logs();
+    let glass_len = |phone: &PhoneShared| {
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cmds
+            .len()
+    };
+    // The engine clears the glass frame at the start of every tick.
+    let tick = |ext: &ExtRuntime, phone: &PhoneShared| {
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        ext.phone_tick()
+    };
+
+    phone.set_active("flaky");
+    // Tick 1: a clean draw of two rects; it becomes the last good frame.
+    assert!(tick(&ext, &phone));
+    assert_eq!(glass_len(&phone), 2);
+
+    // Tick 2: draws one rect, then throws. The half-drawn frame is replaced
+    // by the last good one and the app screen stays open.
+    assert!(!tick(&ext, &phone), "the draw failed");
+    let logs = ext.take_logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("phone app flaky error: Error: boom 2")),
+        "{logs:?}"
+    );
+    assert_eq!(glass_len(&phone), 2, "the last good frame, not the half-drawn one");
+    assert_eq!(phone.active().as_deref(), Some("flaky"), "the screen stays open");
+
+    // Ticks 3 and 4: the third failure in a row degrades the extension.
+    assert!(!tick(&ext, &phone));
+    let _ = ext.take_logs();
+    assert!(!tick(&ext, &phone));
+    let logs = ext.take_logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("extension flaky degraded after 3 consecutive draw failures")),
+        "{logs:?}"
+    );
+    assert!(
+        ext.take_toasts()
+            .iter()
+            .any(|(text, kind)| kind == "error" && text.contains("Extension flaky disabled")),
+        "the degraded extension is toasted"
+    );
+
+    // The next tick does not call the degraded app any more: the screen goes
+    // back to the phone home, and the other app still draws.
+    assert!(tick(&ext, &phone));
+    let logs = ext.take_logs();
+    assert!(!logs.iter().any(|l| l.contains("flaky")), "{logs:?}");
+    assert_eq!(phone.active(), None, "the degraded app's screen closed");
+    assert_eq!(glass_len(&phone), 0);
+    phone.set_active("calm");
+    assert!(tick(&ext, &phone));
+    assert_eq!(glass_len(&phone), 1, "the other app still draws");
+    assert!(ext.take_logs().is_empty());
 }

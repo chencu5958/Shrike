@@ -205,6 +205,14 @@ impl SrkRegistry {
             .map(str::to_string)
     }
 
+    /// True when the module whose app screen is `app` may read held keys
+    /// (`input` permission): its app takes every keyboard key.
+    pub fn app_reads_input(&self, app: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.module.app() == app && e.module.permissions().contains(&SrkPermission::Input)
+        })
+    }
+
     /// The JSON the shim builds `shrike.srk` from: every module id and the
     /// functions it exposes.
     pub fn manifest_json(&self) -> String {
@@ -294,9 +302,7 @@ impl SrkRegistry {
                 continue;
             }
             let id = entry.module.id().to_string();
-            let SrkEntry {
-                module, frame, ..
-            } = entry;
+            let SrkEntry { module, frame, .. } = entry;
             let mut ctx = SrkContext {
                 phone,
                 ui,
@@ -424,15 +430,21 @@ impl<'a> SrkContext<'a> {
     /// Open the audio file `file` (resolved like any other asset) under `id`
     /// and start playing it: its length in seconds (needs
     /// [`SrkPermission::Sound`]). `None` when refused, not found, not
-    /// decodable or there is no output device. Opening another sound
-    /// replaces the one the phone is playing.
+    /// decodable or there is no output device. The module has its own track
+    /// (mixed with the extensions' audio): opening another sound replaces the
+    /// one this module played, not anyone else's.
     pub fn sound_open(&mut self, id: &str, file: &str) -> Option<f64> {
         if !self.allowed(SrkPermission::Sound) {
             self.refuse(SrkPermission::Sound);
             return None;
         }
         let path = self.resolve_asset(file)?;
-        self.phone.audio().open(id, &path)
+        self.phone.audio_for(&self.sound_owner()).open(id, &path)
+    }
+
+    /// The module's own audio track key (`srk:<module id>`).
+    fn sound_owner(&self) -> String {
+        format!("srk:{}", self.id)
     }
 
     /// Pause / resume / toggle / stop / close the phone's sound (needs
@@ -442,7 +454,7 @@ impl<'a> SrkContext<'a> {
             self.refuse(SrkPermission::Sound);
             return false;
         }
-        let audio = self.phone.audio();
+        let audio = self.phone.audio_for(&self.sound_owner());
         match op {
             SoundOp::Pause => audio.pause(),
             SoundOp::Resume => audio.resume(),
@@ -460,7 +472,7 @@ impl<'a> SrkContext<'a> {
             self.refuse(SrkPermission::Sound);
             return None;
         }
-        Some(self.phone.audio().state())
+        Some(self.phone.audio_for(&self.sound_owner()).state())
     }
 
     /// The module's id.

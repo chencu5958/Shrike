@@ -31,7 +31,7 @@ impl<H: Host> Engine<H> {
     /// Start the local dev server on `127.0.0.1:port` (`0` = any free port).
     /// Returns the bound port.
     pub fn start_dev(&mut self, port: u16) -> Result<u16, String> {
-        let server = dev::DevServer::start(self.ui.clone(), port)?;
+        let server = dev::DevServer::start(self.ui.clone(), self.phone.clone(), port)?;
         let bound = server.port;
         self.dev = Some(server);
         Ok(bound)
@@ -40,5 +40,23 @@ impl<H: Host> Engine<H> {
     /// URL of the dev server, when one is running.
     pub fn dev_url(&self) -> Option<String> {
         self.dev.as_ref().map(|server| server.url())
+    }
+
+    /// True while the dev page mirrors the phone app screen on the in-game
+    /// phone (the default when no dev page is attached).
+    pub fn dev_mirror(&self) -> bool {
+        self.dev
+            .as_ref()
+            .map(|server| server.mirror())
+            .unwrap_or(true)
+    }
+
+    /// True while the dev page takes over the audio: the game's tracks are
+    /// muted (still decoding: their clock and spectrum stay live).
+    pub fn dev_audio_takeover(&self) -> bool {
+        self.dev
+            .as_ref()
+            .map(|server| server.audio_takeover())
+            .unwrap_or(false)
     }
 }

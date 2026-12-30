@@ -9,15 +9,16 @@
   * { box-sizing: border-box; }
   html, body { min-height: 100%; }
   body { margin: 0; background: #0d1015; color: #d8dee9; font: 13px/1.5 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 16px; background: #12161d; border-bottom: 1px solid #222936; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; background: #12161d; border-bottom: 1px solid #222936; }
   header b { color: #ffb840; font-size: 15px; }
   header span { color: #8b96a8; }
   header .spacer { flex: 1 1 auto; }
+  header label { display: inline-flex; align-items: center; gap: 6px; color: #d8dee9; cursor: pointer; user-select: none; }
   button { background: #1d2531; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
   button:hover { background: #263040; }
   main { flex: 1; min-height: 0; display: grid; gap: 16px; padding: 16px; align-items: start;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) clamp(150px, 14vw, 220px) clamp(240px, 22vw, 360px); }
-  canvas#phone { max-width: 220px; margin: 0 auto; }
+    grid-template-columns: clamp(200px, 22vw, 300px) minmax(0, 1fr) clamp(240px, 22vw, 360px); }
+  canvas#phone { max-width: 100%; margin: 0 auto; }
   section { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
   h2 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #8b96a8; }
   canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #15181e; border: 1px solid #222936; border-radius: 6px; }
@@ -28,12 +29,12 @@
   li.bad { color: #f25454; }
   pre { margin: 0; padding: 8px; background: #12161d; border: 1px solid #222936; border-radius: 6px; max-height: min(260px, 30vh); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; }
   form { display: flex; gap: 6px; min-width: 0; }
-  input { flex: 1; min-width: 0; background: #12161d; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
-  /* Narrow window: preview + live side by side, panel below; then a single column. */
-  @media (max-width: 1180px) {
-    main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  input[type="text"], input:not([type]) { flex: 1; min-width: 0; background: #12161d; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
+  #phoneApps button { margin: 0 6px 6px 0; }
+  #phoneApps button.on { border-color: #ffb840; color: #ffb840; }
+  @media (max-width: 1100px) {
+    main { grid-template-columns: clamp(180px, 28vw, 260px) minmax(0, 1fr); }
     aside { grid-column: 1 / -1; }
-    canvas#phone { max-width: 180px; }
   }
   @media (max-width: 720px) {
     main { grid-template-columns: minmax(0, 1fr); }
@@ -47,16 +48,13 @@
   <span id="status">connecting...</span>
   <span id="tick"></span>
   <span class="spacer"></span>
-  <button id="toggle">Phone: closed</button>
+  <label title="Show the app screen on the in-game phone too (off: only here)"><input type="checkbox" id="mirror" checked> Mirror UI in game</label>
+  <label title="Play the audio here and mute the game (the game keeps decoding: clock + spectrum stay live)"><input type="checkbox" id="takeover"> Browser takes over audio</label>
   <button id="reload" title="Reload the page">Reload</button>
 </header>
 <main>
   <section>
-    <h2>Browser preview - extensions run here against a shrike shim</h2>
-    <canvas id="preview"></canvas>
-  </section>
-  <section>
-    <h2>Phone display - shrike.phone.app screens (690 x 1206)</h2>
+    <h2>Phone display - the app screen the game draws (690 x 1206)</h2>
     <canvas id="phone"></canvas>
   </section>
   <section>
@@ -66,8 +64,10 @@
   <aside>
     <h2>Extensions</h2>
     <ul id="exts"></ul>
-    <h2>Phone apps - tap to open</h2>
+    <h2>Phone apps - tap to launch in game</h2>
     <div id="phoneApps"></div>
+    <h2>Audio</h2>
+    <pre id="audio">nothing playing</pre>
     <h2>Console</h2>
     <form id="evalForm">
       <input id="evalInput" placeholder="shrike.toast('hi')  /  1 + 1">
@@ -78,7 +78,6 @@
     <pre id="logs"></pre>
   </aside>
 </main>
-<script src="/shim.js"></script>
 <script src="/dev.js"></script>
 </body>
 </html>

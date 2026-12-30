@@ -78,6 +78,39 @@ pub(super) fn install(
             })?,
         )?;
     }
+    // Per-extension fail-soft: a callback that throws is reported with its
+    // extension (counted; DEGRADE_AFTER failures in a row put the extension
+    // out of service), a clean call resets the count, and the shim asks
+    // before calling a degraded extension again.
+    {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_ext_error",
+            Function::new(ctx.clone(), move |name: String, kind: String, message: String| {
+                let mut s = s.borrow_mut();
+                let lines = s.fail(&name, &kind, &message);
+                s.logs.extend(lines);
+            })?,
+        )?;
+    }
+    {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_ext_ok",
+            Function::new(ctx.clone(), move |name: String| {
+                s.borrow_mut().ok(&name);
+            })?,
+        )?;
+    }
+    {
+        let s = shared.clone();
+        globals.set(
+            "__shrike_ext_degraded",
+            Function::new(ctx.clone(), move |name: String| -> bool {
+                s.borrow().degraded(&name)
+            })?,
+        )?;
+    }
     {
         let s = shared.clone();
         globals.set(
@@ -734,18 +767,16 @@ pub(super) fn install(
     {
         let phone = phone.clone();
         let shared = shared.clone();
-        let apps = apps.clone();
         globals.set(
             "__shrike_phone_audio",
             Function::new(ctx.clone(), move |ext: String, id: String, file: String| -> String {
                 let Some(path) = resolve_asset(&shared.borrow(), &file) else {
                     return String::new();
                 };
-                match phone.audio().open(&id, &path) {
-                    Some(duration) => {
-                        apps.audio_opened(&ext, &id);
-                        format!("{{\"duration\":{duration}}}")
-                    }
+                // Each extension has its own track: one owner's song never
+                // replaces another's.
+                match phone.audio_for(&ext).open(&id, &path) {
+                    Some(duration) => format!("{{\"duration\":{duration}}}"),
                     None => String::new(),
                 }
             })?,
@@ -755,8 +786,10 @@ pub(super) fn install(
         let phone = phone.clone();
         globals.set(
             "__shrike_phone_audio_state",
-            Function::new(ctx.clone(), move |id: String| -> String {
-                let audio = phone.audio();
+            Function::new(ctx.clone(), move |ext: String, id: String| -> String {
+                let Some(audio) = phone.track(&ext) else {
+                    return String::new();
+                };
                 if audio.id() != id {
                     return String::new();
                 }
@@ -771,8 +804,10 @@ pub(super) fn install(
         let phone = phone.clone();
         globals.set(
             "__shrike_phone_audio_bands",
-            Function::new(ctx.clone(), move |id: String, count: f64| -> String {
-                let audio = phone.audio();
+            Function::new(ctx.clone(), move |ext: String, id: String, count: f64| -> String {
+                let Some(audio) = phone.track(&ext) else {
+                    return String::new();
+                };
                 if audio.id() != id {
                     return String::new();
                 }
@@ -794,8 +829,10 @@ pub(super) fn install(
         let phone = phone.clone();
         globals.set(
             "__shrike_phone_audio_control",
-            Function::new(ctx.clone(), move |id: String, action: String, value: f64| {
-                let audio = phone.audio();
+            Function::new(ctx.clone(), move |ext: String, id: String, action: String, value: f64| {
+                let Some(audio) = phone.track(&ext) else {
+                    return;
+                };
                 if audio.id() != id && action != "close" {
                     return;
                 }

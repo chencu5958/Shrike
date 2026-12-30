@@ -477,3 +477,31 @@ fn the_shipped_doom_module_is_audited_loaded_from_modules_and_runs() {
         "the app drew it"
     );
 }
+
+#[test]
+fn a_module_that_reads_held_keys_makes_its_app_take_every_keyboard_key() {
+    let mut engine = Engine::new(TestHost::new());
+    let rec = Rc::new(RefCell::new(Rec::default()));
+    engine.register_srk_module(Box::new(fake(
+        vec![SrkPermission::Input, SrkPermission::Screen],
+        &rec,
+    )));
+    engine.load_extension("srk-test", APP_SCRIPT).unwrap();
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_fakeapp");
+    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("fakeapp"));
+    let (all, _) = engine.phone_keys_taken();
+    assert!(all, "the module declared input: every keyboard key is the app's");
+    // Without `input` only the app's own navigation keys are taken.
+    let mut engine = Engine::new(TestHost::new());
+    let rec = Rc::new(RefCell::new(Rec::default()));
+    engine.register_srk_module(Box::new(fake(vec![SrkPermission::Screen], &rec)));
+    engine.load_extension("srk-test", APP_SCRIPT).unwrap();
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_fakeapp");
+    engine.tick(0.1);
+    let (all, keys) = engine.phone_keys_taken();
+    assert!(!all);
+    assert_eq!(keys, vec![0x0D, 0x25, 0x26, 0x27, 0x28]);
+}

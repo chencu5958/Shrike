@@ -730,12 +730,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shrike-common"
+version = "0.1.0"
+
+[[package]]
 name = "shrike-core"
 version = "0.1.0"
 dependencies = [
  "rodio",
  "rquickjs",
+ "shrike-common",
  "shrike-layout",
+ "srk-abi",
  "windows",
 ]
 
@@ -744,6 +750,7 @@ name = "shrike-layout"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "shrike-common",
  "taffy",
 ]
 
@@ -783,6 +790,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
 dependencies = [
  "version_check",
+]
+
+[[package]]
+name = "srk-abi"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "srk-doom"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "shrike-common",
+ "srk-abi",
+]
+
+[[package]]
+name = "srk-pack"
+version = "0.1.0"
+dependencies = [
+ "shrike-common",
 ]
 
 [[package]]

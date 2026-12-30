@@ -80,8 +80,11 @@ fn is_shift(vk: u32) -> bool {
 
 /// The character a key press types in a plain ASCII field (`None` for keys
 /// that type nothing: arrows, Enter, F-keys...). Shift picks capitals and
-/// the shifted symbol row of a US keyboard.
-fn typed_char(vk: u32, modifiers: u32) -> Option<char> {
+/// the shifted symbol row of a US keyboard; CapsLock swaps the case of the
+/// letters only (digits and symbols follow Shift alone); NumLock decides
+/// whether the numpad types its digits and decimal point (`/ * - +` type
+/// either way).
+fn typed_char(vk: u32, modifiers: u32, caps: bool, num: bool) -> Option<char> {
     let shift = modifiers & VISE_KEY_MOD_SHIFT != 0;
     let c = match vk {
         0x08 => '\u{8}', // Backspace: the app drops its last character
@@ -94,7 +97,7 @@ fn typed_char(vk: u32, modifiers: u32) -> Option<char> {
                 (b'0' + d as u8) as char
             }
         }
-        0x41..=0x5A => (if shift { b'A' } else { b'a' } + (vk - 0x41) as u8) as char,
+        0x41..=0x5A => (if shift != caps { b'A' } else { b'a' } + (vk - 0x41) as u8) as char,
         0xBA => if shift { ':' } else { ';' },
         0xBB => if shift { '+' } else { '=' },
         0xBC => if shift { '<' } else { ',' },
@@ -106,9 +109,63 @@ fn typed_char(vk: u32, modifiers: u32) -> Option<char> {
         0xDC => if shift { '|' } else { '\\' },
         0xDD => if shift { '}' } else { ']' },
         0xDE => if shift { '"' } else { '\'' },
+        0x60..=0x69 if num => (b'0' + (vk - 0x60) as u8) as char, // numpad 0-9
+        0x6E if num => '.',                                        // numpad decimal
+        0x6A => '*',
+        0x6B => '+',
+        0x6D => '-',
+        0x6F => '/',
         _ => return None,
     };
     Some(c)
+}
+
+/// CapsLock toggled on. VISE's key callback carries only Shift, Ctrl and
+/// Alt, so the two lock keys are read here with GetKeyState (its low bit is
+/// the toggle state) on the game window thread, where VISE's hook runs and
+/// the key state is current.
+#[cfg(windows)]
+fn caps_lock_on() -> bool {
+    #[cfg(test)]
+    if let Some(locks) = test_locks() {
+        return locks & 1 != 0;
+    }
+    let vk = windows::Win32::UI::Input::KeyboardAndMouse::VK_CAPITAL.0 as i32;
+    unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) & 1) != 0 }
+}
+
+/// NumLock toggled on (see [`caps_lock_on`]).
+#[cfg(windows)]
+fn num_lock_on() -> bool {
+    #[cfg(test)]
+    if let Some(locks) = test_locks() {
+        return locks & 2 != 0;
+    }
+    let vk = windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMLOCK.0 as i32;
+    unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) & 1) != 0 }
+}
+
+#[cfg(not(windows))]
+fn caps_lock_on() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn num_lock_on() -> bool {
+    false
+}
+
+// CapsLock / NumLock pinned by a test (`u32::MAX`: read the real state),
+// per test thread so parallel tests do not see each other's locks.
+#[cfg(all(test, windows))]
+thread_local! {
+    static TEST_LOCK_STATE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+#[cfg(all(test, windows))]
+fn test_locks() -> Option<u32> {
+    let locks = TEST_LOCK_STATE.with(|locks| locks.get());
+    (locks != u32::MAX).then_some(locks)
 }
 
 /// The game's phone navigation actions (up, down, left, right, accept in the
@@ -123,48 +180,58 @@ pub const PHONE_NAV_BLOCK: [u32; 15] = [
     0x43DBF61F, 0x37933367, 0xC7B5340A, // accept
 ];
 
-/// Gameplay actions switched off on pad 0 every tick while an app screen has
-/// the keys (the same list `ui_kit_game.luau` blocks while its menus are up).
-/// Without this the game still answers the keys the app is using: typing a
-/// search box moves the player, arrows trigger gameplay actions. None of
-/// these is one [`PHONE_NAV_BLOCK`] covers.
-pub const GAMEPLAY_BLOCK: [u32; 40] = [
-    0x4CF871D0, // phone
-    0x0F39B3D4, // radar mode
-    0x972F8D1E, // character wheel
-    0xE8342FF2, // multiplayer info
-    0x580C4473, // HUD special
-    0xF1301666, // vehicle headlight
-    0xAC4BD4F1, // wheel menu
-    0xD9D0E1C0, // jump
-    0x8FFC75D6, // sprint
-    0xCEFD9220, // enter vehicle
-    0x07CE1E61, // attack
-    0xF84FA74F, // aim
-    0xB2F377E8, // melee
-    0xE30CD707, // reload
-    0xDE794E3E, // cover
-    0xDB096B85, // duck
-    0x06052D11, // dive
-    0x7DCA9C75, // talk
-    0xB73BCA77, // context
-    0xF19BE385, // context secondary
-    0x9469BE68, // draw weapon
-    0xCEE12B50, // special ability
-    0xD0842EDF, // next weapon
-    0xF78D7337, // previous weapon
-    0x7F8D09B8, // next camera
-    0x9959A6F0, // look behind
-    0xF8982F00, // lock-on
-    0xF63A17F9, 0x26A18F47, 0x09A92B8B, // lock-on options
-    0xF6BB7378, 0x424BD2D2, // interact
-    0xFEFAB9B4, // vehicle exit
-    0x63A0D258, // horn
-    0x65D24C98, // handbrake
-    0x22E0F7E7, 0x9785CE13, // radio
-    0x889A626F, // vehicle weapon
-    0x4D8FB4C1, 0xFDA83190, // move
+/// The keys of a full-size keyboard (Win32 VK codes, 108 of them): Esc,
+/// F1-F12, the typing block, the navigation cluster with the arrows, the
+/// numpad and the five extra keys 108-key boards carry. Every keyboard key
+/// the game binds a control to is in this table; the key block is computed
+/// from the keys an app took and the controls they trigger
+/// ([`blocked_controls`]).
+pub const KEYBOARD_KEYS: [u32; 108] = [
+    // Esc, F1-F12
+    0x1B, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+    // ` 1-0 - = Backspace
+    0xC0, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xBD, 0xBB, 0x08,
+    // Tab Q-P [ ] \
+    0x09, 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xDB, 0xDD, 0xDC,
+    // Caps A-L ; ' Enter
+    0x14, 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xBA, 0xDE, 0x0D,
+    // LShift Z-M , . / RShift
+    0xA0, 0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBF, 0xA1,
+    // LCtrl LWin LAlt Space RAlt RWin Menu RCtrl
+    0xA2, 0x5B, 0xA4, 0x20, 0xA5, 0x5C, 0x5D, 0xA3,
+    // PrintScreen ScrollLock Pause | Insert Home PgUp | Delete End PgDn | arrows
+    0x2C, 0x91, 0x13, 0x2D, 0x24, 0x21, 0x2E, 0x23, 0x22, 0x25, 0x26, 0x27, 0x28,
+    // NumLock / * - + | 0-9 | . (numpad Enter is the main Enter key)
+    0x90, 0x6F, 0x6A, 0x6D, 0x6B, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6E,
+    // the extra keys of 108-key boards (mail, media, app1, app2, sleep)
+    0xB4, 0xB5, 0xB6, 0xB7, 0x5F,
 ];
+
+/// The game controls switched off on pad 0 this tick for the keys the app
+/// screen took: the phone's navigation families plus every control whose
+/// default keyboard key is one of `taken` ([`controls::CONTROL_KEYS`]). `all`
+/// (the app's SRK module may read held keys) takes the whole
+/// [`KEYBOARD_KEYS`] table and so blocks every keyboard-bound control.
+/// Nothing else is blocked: the rest of the game's controls stay live while
+/// the app screen is up.
+pub fn blocked_controls(all: bool, taken: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = PHONE_NAV_BLOCK.to_vec();
+    for (hash, keys) in super::controls::CONTROL_KEYS {
+        let hit = keys.iter().any(|vk| {
+            if all {
+                KEYBOARD_KEYS.contains(vk)
+            } else {
+                taken.contains(vk)
+            }
+        });
+        if hit {
+            out.push(*hash);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 /// Record one key transition from the game window thread. Auto-repeat events
 /// are ignored, so holding F3 does not flicker the panel.
@@ -199,7 +266,7 @@ pub fn key_event(vk: u32, down: bool, modifiers: u32) {
             SHIFT_USED.store(true, Ordering::SeqCst);
         }
         RAW_KEYS[(vk / 32) as usize].fetch_or(1 << (vk % 32), Ordering::SeqCst);
-        if let Some(ch) = typed_char(vk, modifiers) {
+        if let Some(ch) = typed_char(vk, modifiers, caps_lock_on(), num_lock_on()) {
             TYPED.lock().unwrap_or_else(|e| e.into_inner()).push(ch);
         }
     }
@@ -276,6 +343,9 @@ pub struct ShrikePlugin {
     /// True while an app screen has the phone's navigation keys (the game's
     /// own phone controls are off).
     nav_blocked: bool,
+    /// The game controls switched off last tick (see [`blocked_controls`]):
+    /// a control that leaves this set is released.
+    blocked_controls: Vec<u32>,
 }
 
 // VISE serialises tick / event / init calls (all on the script tick thread),
@@ -336,21 +406,41 @@ impl VisePlugin for ShrikePlugin {
         let override_nav = self.engine.phone_nav_override();
         // While the menu is open its own keys belong to the game: do not
         // switch the phone's navigation controls off then.
-        if override_nav && !paused {
-            for hash in PHONE_NAV_BLOCK {
-                let _ = native::call(
-                    host,
-                    native::DISABLE_CONTROL_ACTION,
-                    NativeCall::new().i32(0).i32(hash as i32).bool(false),
-                );
-            }
-            // The app owns the keys: the game's own gameplay actions answer
-            // to the same keys otherwise (typing moves the player).
-            for hash in GAMEPLAY_BLOCK {
-                let _ = native::call(
-                    host,
-                    native::DISABLE_CONTROL_ACTION,
-                    NativeCall::new().i32(0).i32(hash as i32).bool(false),
+        // Only the game controls the keys the app took would trigger are
+        // switched off (the module that reads held keys takes every keyboard
+        // key); the rest of the controls stay live. The disable is per frame:
+        // a control that leaves the set is simply not called again, which
+        // releases it.
+        let (all_keys, taken) = self.engine.phone_keys_taken();
+        let blocked = if override_nav && !paused {
+            blocked_controls(all_keys, &taken)
+        } else {
+            Vec::new()
+        };
+        for hash in &blocked {
+            let _ = native::call(
+                host,
+                native::DISABLE_CONTROL_ACTION,
+                NativeCall::new().i32(0).i32(*hash as i32).bool(false),
+            );
+        }
+        if blocked != self.blocked_controls {
+            let released = self
+                .blocked_controls
+                .iter()
+                .filter(|hash| !blocked.contains(hash))
+                .count();
+            self.blocked_controls = blocked.clone();
+            if !blocked.is_empty() || released > 0 {
+                host.log(
+                    VISE_LOG_INFO,
+                    &format!(
+                        "phone display: key block: {} game control(s) off for {} key(s) the app took{}; {} released",
+                        blocked.len(),
+                        taken.len(),
+                        if all_keys { " (the module reads held keys)" } else { "" },
+                        released
+                    ),
                 );
             }
         }
@@ -379,7 +469,20 @@ impl VisePlugin for ShrikePlugin {
         }
 
         // Phone display: when an app drew a screen this tick, draw the same
-        // list on the phone's own render target (1:1 with the glass).
+        // list on the phone's own render target (1:1 with the glass). The dev
+        // page can take the screen over: then the in-game phone is left alone.
+        let mirror = self.engine.dev_mirror();
+        if mirror != self.display.mirror() {
+            self.display.set_mirror(mirror);
+            host.log(
+                VISE_LOG_INFO,
+                if mirror {
+                    "phone display: mirroring the app screen in game again (dev page)"
+                } else {
+                    "phone display: the dev page shows the app screen; the in-game phone is left alone"
+                },
+            );
+        }
         let glass = self.engine.phone_glass();
         let live = self.engine.phone_glass_live();
         let now = self.engine.now();
@@ -581,6 +684,7 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
         overlay_token: 0,
         shell_told: false,
         nav_blocked: false,
+        blocked_controls: Vec::new(),
     }
 }
 
@@ -739,6 +843,7 @@ mod tests {
 
     #[test]
     fn typed_text_goes_to_core_and_never_includes_navigation_keys() {
+        force_locks(false, false);
         let _ = take_typed();
         let _ = take_raw_keys();
         key_event(0x48, true, 0); // h
@@ -772,6 +877,52 @@ mod tests {
         let _ = take_raw_keys();
     }
 
+    #[cfg(windows)]
+    fn force_locks(caps: bool, num: bool) {
+        super::TEST_LOCK_STATE.with(|locks| locks.set(caps as u32 | ((num as u32) << 1)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn caps_lock_swaps_letter_case_and_num_lock_opens_the_numpad() {
+        // CapsLock on: letters come out upper-case, symbols still follow Shift.
+        force_locks(true, false);
+        let _ = take_typed();
+        key_event(0x48, true, 0); // h -> H
+        key_event(0x48, false, 0);
+        key_event(0x31, true, 0); // 1 stays 1 (CapsLock does not shift symbols)
+        key_event(0x31, false, 0);
+        key_event(0x31, true, VISE_KEY_MOD_SHIFT); // Shift + 1 -> !
+        key_event(0x31, false, VISE_KEY_MOD_SHIFT);
+        assert_eq!(take_typed(), "H1!");
+        // CapsLock + Shift: letters come out lower-case.
+        let _ = take_typed();
+        key_event(0x49, true, VISE_KEY_MOD_SHIFT); // Shift + i -> i
+        key_event(0x49, false, VISE_KEY_MOD_SHIFT);
+        assert_eq!(take_typed(), "i");
+        // NumLock off: the numpad types nothing; `/ * - +` still type.
+        let _ = take_typed();
+        key_event(0x60, true, 0); // numpad 0
+        key_event(0x6E, true, 0); // numpad .
+        key_event(0x6B, true, 0); // numpad +
+        assert_eq!(take_typed(), "+");
+        // NumLock on: numpad digits and decimal point type.
+        force_locks(false, true);
+        let _ = take_typed();
+        key_event(0x65, true, 0); // numpad 5
+        key_event(0x6E, true, 0); // numpad .
+        key_event(0x61, true, 0); // numpad 1
+        key_event(0x6A, true, 0); // numpad *
+        assert_eq!(take_typed(), "5.1*");
+        // Letters follow Shift alone when CapsLock is off.
+        let _ = take_typed();
+        key_event(0x48, true, 0); // h
+        key_event(0x48, true, VISE_KEY_MOD_SHIFT); // Shift + h -> H
+        assert_eq!(take_typed(), "hH");
+        force_locks(false, false);
+        let _ = take_raw_keys();
+    }
+
     #[test]
     fn the_core_tile_token_comes_from_the_plugins_own_tile() {
         let tiles = vec![("shrike_phone_test".to_string(), 7u32)];
@@ -786,20 +937,54 @@ mod tests {
     }
 
     #[test]
-    fn the_blocked_gameplay_actions_never_cover_a_phone_navigation_action() {
-        // A gameplay action blocked twice does nothing extra, and blocking
-        // one of the actions the phone home reads would make the home grid
-        // freeze under an app screen.
-        for nav in PHONE_NAV_BLOCK {
-            assert!(
-                !GAMEPLAY_BLOCK.contains(&nav),
-                "phone navigation hash {nav:#x} must not be blocked as gameplay"
-            );
+    fn the_keyboard_table_covers_the_108_keys_of_a_full_keyboard() {
+        let mut keys = KEYBOARD_KEYS.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 108, "108 distinct keys");
+        for vk in [0x1B, 0x41, 0x30, 0x26, 0x28, 0x25, 0x27, 0x20, 0x0D, 0x09, 0x08, 0x60, 0x69, 0x6B] {
+            assert!(keys.contains(&vk), "{vk:#x} expected on the keyboard");
         }
-        // The gameplay list is what `ui_kit_game.luau` blocks while its
-        // menus are up: the movement keys the player answers with are in it.
-        for key in [0x4D8FB4C1, 0xFDA83190, 0x07CE1E61, 0xF84FA74F] {
-            assert!(GAMEPLAY_BLOCK.contains(&key), "{key:#x} expected in the list");
+        // Every key the game binds a control to is on the keyboard, so a
+        // module that reads held keys blocks every keyboard-bound control.
+        for (hash, bound) in crate::bridge::vise::controls::CONTROL_KEYS {
+            for vk in *bound {
+                assert!(
+                    keys.contains(vk),
+                    "control {hash:#x} is bound to {vk:#x}, which is not on the 108-key keyboard"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn only_the_controls_the_taken_keys_trigger_are_blocked() {
+        // An app that took only the arrows and Enter: the phone navigation
+        // families are off, movement (W A S D), jump (Space) and interact (E)
+        // stay live.
+        let nav = blocked_controls(false, &[0x26, 0x28, 0x25, 0x27, 0x0D]);
+        assert!(nav.contains(&0x911CB09E), "the phone navigation family is always off");
+        assert!(!nav.contains(&0x4D8FB4C1) && !nav.contains(&0xFDA83190), "move stays live");
+        assert!(!nav.contains(&0xD9D0E1C0), "jump (Space) stays live");
+        assert!(!nav.contains(&0xB73BCA77), "interact (E) stays live");
+        // A text field took the typing keys: what W A S D and Space trigger
+        // is switched off, what they do not trigger stays live.
+        let typed = blocked_controls(false, &[0x57, 0x41, 0x53, 0x44, 0x20, 0x45]);
+        assert!(typed.contains(&0x4D8FB4C1) && typed.contains(&0xFDA83190), "move off");
+        assert!(typed.contains(&0xD9D0E1C0), "jump off");
+        assert!(typed.contains(&0xB73BCA77), "interact off");
+        assert!(!typed.contains(&0xE30CD707), "reload (R) was not taken");
+        // A module that reads held keys takes every keyboard key: every
+        // keyboard-bound control is off.
+        let all = blocked_controls(true, &[]);
+        assert!(all.len() > 150, "every keyboard-bound control: {}", all.len());
+        for hash in [0x4D8FB4C1, 0xFDA83190, 0xD9D0E1C0, 0x8FFC75D6, 0xCEFD9220, 0xE30CD707] {
+            assert!(all.contains(&hash), "{hash:#x} expected off");
+        }
+        // Nothing is ever listed twice.
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, all);
     }
 }

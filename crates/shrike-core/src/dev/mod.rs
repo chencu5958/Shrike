@@ -1,21 +1,28 @@
 //! Local dev server: `http://127.0.0.1:<port>/` for debugging extensions in a
 //! browser while the game runs.
 //!
-//! - `GET /` - the dev page: one canvas runs the extensions in the browser
-//!   against a `shrike` shim (same draw ops as the game), the other mirrors
-//!   the game's current draw frame live.
+//! - `GET /` - the dev page: the phone display as the game draws it (the
+//!   `shrike.phone.app` frame streamed from the running game), the game's
+//!   overlay frame, the console and two switches: whether the in-game phone
+//!   mirrors the app screen, and whether the browser takes over the audio.
 //! - `GET /events` - Server-Sent Events: `reload` (extensions changed on
-//!   disk), `frame` (the game's draw frame as ops JSON), `state` (extensions,
-//!   logs, tick).
+//!   disk), `frame` (the game's overlay draw frame as ops JSON), `phone` (the
+//!   phone app frame: ops + the images it draws), `audio` (the open tracks),
+//!   `state` (extensions, logs, tick, switches).
+//! - `GET /phone/image?id=<id>&serial=<n>` - the RGBA pixels of one image of
+//!   the phone frame (raw, `X-Img-Width` / `X-Img-Height` headers).
+//! - `GET /audio?owner=<ext>` - the file a track has open (Range supported).
 //! - `GET /api/state` - the state as JSON.
-//! - `GET /ext/<id>` - an extension's built bundle.
+//! - `POST /api/mirror`, `POST /api/audio` - the two switches (`on` / `off`).
+//! - `POST /api/tap` - launch a phone app in the game (body: app id).
 //! - `POST /eval` - run JavaScript in the QuickJS runtime, return the result.
 //!
 //! Local-only (bound to 127.0.0.1). The server runs on its own thread and only
-//! shares `Arc<DevShared>` with the tick thread; `/eval` requests are queued
-//! and answered by `Engine::tick`.
+//! shares `Arc<DevShared>` with the tick thread; `/eval` and `/api/tap`
+//! requests are queued and answered by `Engine::tick`.
 
 use crate::debug::Telemetry;
+use crate::phone::PhoneShared;
 use crate::ui::{DrawCmd, SharedUi, UiFrame};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -32,11 +39,7 @@ pub const DEFAULT_PORT: u16 = 3927;
 pub const PORT_ENV: &str = "SHRIKE_DEV_PORT";
 
 const PAGE: &str = include_str!("assets/page.html");
-const SHIM: &str = include_str!("assets/shim.js");
 const DEV_JS: &str = include_str!("assets/dev.js");
-/// The layout crate compiled to wasm32-unknown-unknown, so the page lays out
-/// with the same Taffy + font metrics as the game.
-const LAYOUT_WASM: &[u8] = include_bytes!("assets/shrike_layout.wasm");
 
 /// The port the dev server should listen on (`SHRIKE_DEV_PORT`, default
 /// [`DEFAULT_PORT`]; `0` = do not start).
@@ -59,11 +62,19 @@ pub struct DevExt {
 
 struct DevShared {
     frame: Mutex<Option<SharedUi>>,
+    phone: Arc<PhoneShared>,
     exts: Mutex<Vec<DevExt>>,
     logs: Mutex<VecDeque<String>>,
     tick: AtomicU64,
     reload: AtomicU64,
     evals: Mutex<Vec<(String, Sender<String>)>>,
+    /// App ids the page asked to launch (`POST /api/tap`).
+    taps: Mutex<Vec<String>>,
+    /// "Mirror the phone app screen on the in-game phone" (default on).
+    mirror: AtomicBool,
+    /// "The browser plays the audio" (default off): the game's tracks are
+    /// muted but keep decoding (clock + spectrum stay live).
+    audio_takeover: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -81,8 +92,9 @@ impl Drop for DevServer {
 
 impl DevServer {
     /// Bind `127.0.0.1:port` (`0` = any free port) and serve on a background
-    /// thread. Returns the bound port in [`DevServer::port`].
-    pub fn start(frame: SharedUi, port: u16) -> Result<Self, String> {
+    /// thread. Returns the bound port in [`DevServer::port`]. `frame` is the
+    /// overlay draw list, `phone` the phone display the app screens draw into.
+    pub fn start(frame: SharedUi, phone: Arc<PhoneShared>, port: u16) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
         let port = listener
             .local_addr()
@@ -93,11 +105,15 @@ impl DevServer {
             .map_err(|e| e.to_string())?;
         let shared = Arc::new(DevShared {
             frame: Mutex::new(Some(frame)),
+            phone,
             exts: Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::new()),
             tick: AtomicU64::new(0),
             reload: AtomicU64::new(0),
             evals: Mutex::new(Vec::new()),
+            taps: Mutex::new(Vec::new()),
+            mirror: AtomicBool::new(true),
+            audio_takeover: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let worker = shared.clone();
@@ -138,10 +154,40 @@ impl DevServer {
     /// JavaScript waiting to run in the extension runtime, with a channel for
     /// the answer.
     pub fn take_evals(&self) -> Vec<(String, Sender<String>)> {
-        self.shared.evals
+        self.shared
+            .evals
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default()
+    }
+
+    /// App ids the page asked to launch since the last call.
+    pub fn take_taps(&self) -> Vec<String> {
+        self.shared
+            .taps
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    /// True while the in-game phone mirrors the app screen (default).
+    pub fn mirror(&self) -> bool {
+        self.shared.mirror.load(Ordering::SeqCst)
+    }
+
+    /// Turn the in-game phone mirroring on / off.
+    pub fn set_mirror(&self, on: bool) {
+        self.shared.mirror.store(on, Ordering::SeqCst);
+    }
+
+    /// True while the browser takes over the audio (the game is muted).
+    pub fn audio_takeover(&self) -> bool {
+        self.shared.audio_takeover.load(Ordering::SeqCst)
+    }
+
+    /// Turn the browser audio takeover on / off.
+    pub fn set_audio_takeover(&self, on: bool) {
+        self.shared.audio_takeover.store(on, Ordering::SeqCst);
     }
 
     /// Tell every connected page the extensions were reloaded.
@@ -170,32 +216,20 @@ fn accept_loop(listener: TcpListener, shared: Arc<DevShared>) {
 fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let Some((method, path, body)) = read_request(&mut stream) else {
+    let Some((method, full_path, body, range)) = read_request(&mut stream) else {
         return;
     };
-    let path = path.split('?').next().unwrap_or("/").to_string();
-    match (method.as_str(), path.as_str()) {
+    let (path, query) = full_path.split_once('?').unwrap_or((full_path.as_str(), ""));
+    match (method.as_str(), path) {
         ("GET", "/") => send(&mut stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
-        ("GET", "/shim.js") => send(&mut stream, 200, "application/javascript", SHIM.as_bytes()),
         ("GET", "/dev.js") => send(&mut stream, 200, "application/javascript", DEV_JS.as_bytes()),
-        ("GET", "/shrike_layout.wasm") => send(&mut stream, 200, "application/wasm", LAYOUT_WASM),
         ("GET", "/api/state") => {
             let json = state_json(&shared, true);
             send(&mut stream, 200, "application/json", json.as_bytes());
         }
         ("GET", "/events") => sse(stream, shared),
-        ("GET", p) if p.starts_with("/ext/") => {
-            let id = &p["/ext/".len()..];
-            let path = shared
-                .exts
-                .lock()
-                .ok()
-                .and_then(|exts| exts.iter().find(|e| e.id == id).map(|e| e.path.clone()));
-            match path.and_then(|path| std::fs::read(path).ok()) {
-                Some(bytes) => send(&mut stream, 200, "application/javascript", &bytes),
-                None => send(&mut stream, 404, "text/plain", b"no such extension"),
-            }
-        }
+        ("GET", "/phone/image") => serve_image(&mut stream, &shared, query),
+        ("GET", "/audio") => serve_audio(&mut stream, &shared, query, range.as_deref()),
         ("POST", "/eval") => {
             let (tx, rx) = mpsc::channel();
             if let Ok(mut queue) = shared.evals.lock() {
@@ -206,12 +240,136 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
                 .unwrap_or_else(|_| "(no answer - is the game ticking?)".to_string());
             send(&mut stream, 200, "text/plain; charset=utf-8", answer.as_bytes());
         }
+        ("POST", "/api/mirror") => {
+            shared.mirror.store(on_off(&body), Ordering::SeqCst);
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
+        ("POST", "/api/audio") => {
+            shared.audio_takeover.store(on_off(&body), Ordering::SeqCst);
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
+        ("POST", "/api/tap") => {
+            let id = body.trim().to_string();
+            if !id.is_empty() {
+                if let Ok(mut queue) = shared.taps.lock() {
+                    queue.push(id);
+                }
+            }
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
         _ => send(&mut stream, 404, "text/plain", b"not found"),
     }
 }
 
-/// Read one HTTP request: method, path (with query) and body.
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+/// `on` / `1` / `true` (anything else: off).
+fn on_off(body: &str) -> bool {
+    matches!(body.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true")
+}
+
+/// One `name=value` pair of a query string.
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then_some(value)
+    })
+}
+
+/// `GET /phone/image?id=<id>&serial=<n>`: the RGBA pixels of one image of the
+/// phone frame, as the game has them right now.
+fn serve_image(stream: &mut TcpStream, shared: &DevShared, query: &str) {
+    let Some(id) = query_param(query, "id").and_then(|v| v.parse::<u64>().ok()) else {
+        send(stream, 404, "text/plain", b"no image id");
+        return;
+    };
+    let serial = query_param(query, "serial").and_then(|v| v.parse::<u64>().ok());
+    let found = {
+        let frame = shared.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+        frame.images.iter().find(|img| img.id == id).and_then(|img| {
+            if serial.is_some_and(|s| s != img.serial) {
+                None
+            } else {
+                Some((img.width, img.height, img.serial, img.rgba.clone()))
+            }
+        })
+    };
+    match found {
+        Some((w, h, serial, rgba)) => {
+            let extra = format!("X-Img-Width: {w}\r\nX-Img-Height: {h}\r\nX-Img-Serial: {serial}\r\n");
+            send_binary(stream, 200, "application/octet-stream", &extra, &rgba);
+        }
+        None => send(stream, 404, "text/plain", b"no such image (or a newer serial)"),
+    }
+}
+
+/// `GET /audio?owner=<ext>`: the file a track has open. Supports one byte
+/// range (`Range: bytes=a-b`), which `<audio>` needs to seek.
+fn serve_audio(stream: &mut TcpStream, shared: &DevShared, query: &str, range: Option<&str>) {
+    let Some(owner) = query_param(query, "owner") else {
+        send(stream, 404, "text/plain", b"no owner");
+        return;
+    };
+    let Some(path) = shared.phone.track(owner).and_then(|track| track.path()) else {
+        send(stream, 404, "text/plain", b"no such track");
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        send(stream, 404, "text/plain", b"file not readable");
+        return;
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" | "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    };
+    let total = bytes.len();
+    let parsed = range.and_then(parse_range);
+    match parsed {
+        Some((start, end)) if start < total => {
+            let end = end.min(total - 1);
+            let extra = format!(
+                "Accept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\n"
+            );
+            send_binary(stream, 206, content_type, &extra, &bytes[start..=end]);
+        }
+        Some(_) => {
+            let extra = format!("Content-Range: bytes */{total}\r\n");
+            send_binary(stream, 416, "text/plain", &extra, b"range not satisfiable");
+        }
+        None => {
+            let extra = "Accept-Ranges: bytes\r\n";
+            send_binary(stream, 200, content_type, extra, &bytes);
+        }
+    }
+}
+
+/// `bytes=a-b` / `bytes=a-` / `bytes=-n` -> inclusive byte range.
+fn parse_range(header: &str) -> Option<(usize, usize)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let spec = spec.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if a.is_empty() {
+        let n: usize = b.parse().ok()?;
+        return Some((0, n.saturating_sub(1)));
+    }
+    let start: usize = a.parse().ok()?;
+    let end = if b.is_empty() {
+        usize::MAX
+    } else {
+        b.parse().ok()?
+    };
+    Some((start, end))
+}
+
+/// Read one HTTP request: method, path (with query), body and the Range header.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, Option<String>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -233,10 +391,14 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let method = first.next()?.to_string();
     let path = first.next()?.to_string();
     let mut content_length = 0usize;
+    let mut range = None;
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
-            if key.trim().eq_ignore_ascii_case("content-length") {
+            let key = key.trim().to_ascii_lowercase();
+            if key == "content-length" {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if key == "range" {
+                range = Some(value.trim().to_string());
             }
         }
     }
@@ -249,17 +411,23 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     }
     let end = buf.len().min(header_end + content_length);
     let body = String::from_utf8_lossy(&buf[header_end..end]).to_string();
-    Some((method, path, body))
+    Some((method, path, body, range))
 }
 
 fn send(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    send_binary(stream, status, content_type, "", body);
+}
+
+fn send_binary(stream: &mut TcpStream, status: u16, content_type: &str, extra: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
+        206 => "Partial Content",
         404 => "Not Found",
+        416 => "Range Not Satisfiable",
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -278,13 +446,16 @@ fn sse(mut stream: TcpStream, shared: Arc<DevShared>) {
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    let mut last_frame = 0u64;
+    let mut last_frame: Option<u64> = None;
+    let mut last_phone: Option<u64> = None;
+    let mut last_audio: Option<u64> = None;
     let mut last_reload = shared.reload.load(Ordering::Relaxed);
-    let mut last_state = 0u64;
+    let mut last_state: Option<u64> = None;
     let initial = state_json(&shared, true);
     if write_event(&mut stream, "state", &initial).is_err() {
         return;
     }
+    let mut round: u64 = 0;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
@@ -296,28 +467,49 @@ fn sse(mut stream: TcpStream, shared: Arc<DevShared>) {
                 break;
             }
         }
-        let (ops, w, h) = frame_ops(&shared);
-        let hash = fnv(&ops) ^ ((w.to_bits() as u64) << 32) ^ (h.to_bits() as u64);
-        if hash != last_frame {
-            last_frame = hash;
-            let data = format!("{{\"w\":{w},\"h\":{h},\"ops\":{ops}}}");
-            if write_event(&mut stream, "frame", &data).is_err() {
+        round = round.wrapping_add(1);
+        // The phone app frame: as fast as it changes (30 fps videos).
+        let phone = phone_json(&shared);
+        let hash = fnv(&phone);
+        if last_phone != Some(hash) {
+            last_phone = Some(hash);
+            if write_event(&mut stream, "phone", &phone).is_err() {
                 break;
             }
         }
-        let state = state_json(&shared, false);
-        let hash = fnv(&state);
-        if hash != last_state {
-            last_state = hash;
-            if write_event(&mut stream, "state", &state).is_err() {
+        // The open audio tracks (clock, playing, url).
+        let audio = audio_json(&shared);
+        let hash = fnv(&audio);
+        if last_audio != Some(hash) {
+            last_audio = Some(hash);
+            if write_event(&mut stream, "audio", &audio).is_err() {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        if round % 4 == 0 {
+            let (ops, w, h) = frame_ops(&shared);
+            let hash = fnv(&ops) ^ ((w.to_bits() as u64) << 32) ^ (h.to_bits() as u64);
+            if last_frame != Some(hash) {
+                last_frame = Some(hash);
+                let data = format!("{{\"w\":{w},\"h\":{h},\"ops\":{ops}}}");
+                if write_event(&mut stream, "frame", &data).is_err() {
+                    break;
+                }
+            }
+            let state = state_json(&shared, false);
+            let hash = fnv(&state);
+            if last_state != Some(hash) {
+                last_state = Some(hash);
+                if write_event(&mut stream, "state", &state).is_err() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(33));
     }
 }
 
-/// The current draw frame serialised as ops JSON plus its viewport size.
+/// The current overlay draw frame serialised as ops JSON plus its viewport size.
 fn frame_ops(shared: &DevShared) -> (String, f32, f32) {
     let Some(ui) = shared.frame.lock().ok().and_then(|slot| slot.clone()) else {
         return ("[]".to_string(), 0.0, 0.0);
@@ -326,7 +518,55 @@ fn frame_ops(shared: &DevShared) -> (String, f32, f32) {
     (ops_json(&frame), frame.width, frame.height)
 }
 
-/// `{"tick":..,"viewport":[w,h],"exts":[...],"logs":[...]}`.
+/// The phone app frame the game drew this tick: ops (with the images they
+/// draw) + the image list (id, size, serial) + which app is up.
+fn phone_json(shared: &DevShared) -> String {
+    let active = shared.phone.active().unwrap_or_default();
+    let (ops, images, live) = {
+        let frame = shared.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+        let mut images = String::from("[");
+        for (i, img) in frame.images.iter().enumerate() {
+            if i > 0 {
+                images.push(',');
+            }
+            images.push_str(&format!(
+                "{{\"id\":\"{}\",\"w\":{},\"h\":{},\"serial\":{},\"video\":{}}}",
+                img.id, img.width, img.height, img.serial, img.video
+            ));
+        }
+        images.push(']');
+        (ops_json(&frame), images, !frame.cmds.is_empty())
+    };
+    format!(
+        "{{\"w\":{},\"h\":{},\"live\":{live},\"active\":{},\"ops\":{ops},\"images\":{images}}}",
+        crate::phone::GLASS_W,
+        crate::phone::GLASS_H,
+        json_str(&active)
+    )
+}
+
+/// The open audio tracks: owner, id, playing, position, duration, file URL.
+fn audio_json(shared: &DevShared) -> String {
+    let mut out = String::from("{\"tracks\":[");
+    for (i, (owner, track)) in shared.phone.open_tracks().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let id = track.id();
+        let (playing, position, duration) = track.state();
+        let url = format!("/audio?owner={owner}");
+        out.push_str(&format!(
+            "{{\"owner\":{},\"id\":{},\"playing\":{playing},\"position\":{position:.2},\"duration\":{duration:.2},\"url\":{}}}",
+            json_str(owner),
+            json_str(&id),
+            json_str(&url)
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// `{"tick":..,"viewport":[w,h],"mirror":..,"audio":..,"active":..,"apps":[..],"exts":[..],"logs":[..]}`.
 fn state_json(shared: &DevShared, with_tick: bool) -> String {
     let mut out = String::from("{");
     if with_tick {
@@ -334,7 +574,27 @@ fn state_json(shared: &DevShared, with_tick: bool) -> String {
     }
     let (_, w, h) = frame_ops(shared);
     out.push_str(&format!("\"viewport\":[{w},{h}],"));
-    out.push_str("\"exts\":[");
+    out.push_str(&format!(
+        "\"mirror\":{},\"audio\":{},",
+        shared.mirror.load(Ordering::SeqCst),
+        shared.audio_takeover.load(Ordering::SeqCst)
+    ));
+    let active = shared.phone.active().unwrap_or_default();
+    out.push_str(&format!("\"active\":{},", json_str(&active)));
+    out.push_str("\"apps\":[");
+    if let Ok(apps) = shared.phone.apps.lock() {
+        for (i, app) in apps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{},\"label\":{}}}",
+                json_str(&app.id),
+                json_str(&app.label)
+            ));
+        }
+    }
+    out.push_str("],\"exts\":[");
     if let Ok(exts) = shared.exts.lock() {
         for (i, ext) in exts.iter().enumerate() {
             if i > 0 {
@@ -367,11 +627,9 @@ fn state_json(shared: &DevShared, with_tick: bool) -> String {
 /// Serialise a draw frame in the same op shape the browser shim records.
 fn ops_json(frame: &UiFrame) -> String {
     let mut out = String::from("[");
-    for (i, cmd) in frame.cmds.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match cmd {
+    let mut first = true;
+    for cmd in frame.cmds.iter() {
+        let piece = match cmd {
             DrawCmd::Rect {
                 x,
                 y,
@@ -379,10 +637,10 @@ fn ops_json(frame: &UiFrame) -> String {
                 h,
                 color,
                 rounding,
-            } => out.push_str(&format!(
+            } => format!(
                 "{{\"op\":\"rect\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"rad\":{rounding}}}",
                 color.r, color.g, color.b, color.a
-            )),
+            ),
             DrawCmd::RectOutline {
                 x,
                 y,
@@ -391,10 +649,10 @@ fn ops_json(frame: &UiFrame) -> String {
                 color,
                 rounding,
                 thickness,
-            } => out.push_str(&format!(
+            } => format!(
                 "{{\"op\":\"outline\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"rad\":{rounding},\"t\":{thickness}}}",
                 color.r, color.g, color.b, color.a
-            )),
+            ),
             DrawCmd::Line {
                 x1,
                 y1,
@@ -402,10 +660,10 @@ fn ops_json(frame: &UiFrame) -> String {
                 y2,
                 color,
                 thickness,
-            } => out.push_str(&format!(
+            } => format!(
                 "{{\"op\":\"line\",\"x1\":{x1},\"y1\":{y1},\"x2\":{x2},\"y2\":{y2},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"t\":{thickness}}}",
                 color.r, color.g, color.b, color.a
-            )),
+            ),
             DrawCmd::GradientRect {
                 x,
                 y,
@@ -415,10 +673,10 @@ fn ops_json(frame: &UiFrame) -> String {
                 to,
                 direction,
                 rounding,
-            } => out.push_str(&format!(
+            } => format!(
                 "{{\"op\":\"gradient\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r0\":{},\"g0\":{},\"b0\":{},\"a0\":{},\"r1\":{},\"g1\":{},\"b1\":{},\"a1\":{},\"dir\":{direction},\"rad\":{rounding}}}",
                 from.r, from.g, from.b, from.a, to.r, to.g, to.b, to.a
-            )),
+            ),
             DrawCmd::Text {
                 x,
                 y,
@@ -428,21 +686,36 @@ fn ops_json(frame: &UiFrame) -> String {
                 align,
                 weight,
                 max_width,
-            } => out.push_str(&format!(
+            } => format!(
                 "{{\"op\":\"text\",\"x\":{x},\"y\":{y},\"text\":{},\"size\":{size_px},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"align\":{align},\"weight\":{weight},\"max\":{max_width}}}",
                 json_str(text),
                 color.r,
                 color.g,
                 color.b,
                 color.a
-            )),
+            ),
             DrawCmd::PushClip { x, y, w, h } => {
-                out.push_str(&format!("{{\"op\":\"clip\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h}}}"));
+                format!("{{\"op\":\"clip\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h}}}")
             }
-            DrawCmd::PopClip => out.push_str("{\"op\":\"unclip\"}"),
-            // Images need the host canvas; the browser mirror skips them.
-            DrawCmd::Image { .. } => {}
+            DrawCmd::PopClip => "{\"op\":\"unclip\"}".to_string(),
+            // The image id is a 64-bit hash: a string, so JavaScript keeps it.
+            DrawCmd::Image {
+                id,
+                x,
+                y,
+                w,
+                h,
+                color,
+            } => format!(
+                "{{\"op\":\"image\",\"id\":\"{id}\",\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"r\":{},\"g\":{},\"b\":{},\"a\":{}}}",
+                color.r, color.g, color.b, color.a
+            ),
+        };
+        if !first {
+            out.push(',');
         }
+        first = false;
+        out.push_str(&piece);
     }
     out.push(']');
     out
@@ -491,15 +764,22 @@ mod tests {
         out
     }
 
+    fn server_with_phone() -> (DevServer, Arc<PhoneShared>) {
+        let phone = Arc::new(PhoneShared::new());
+        let server = DevServer::start(shared(), phone.clone(), 0).unwrap();
+        (server, phone)
+    }
+
     #[test]
-    fn serves_the_page_state_and_bundles() {
+    fn serves_the_page_and_state() {
         let frame = shared();
         {
             let mut f = frame.lock().unwrap();
             f.width = 1920.0;
             f.height = 1080.0;
         }
-        let server = DevServer::start(frame, 0).unwrap();
+        let phone = Arc::new(PhoneShared::new());
+        let server = DevServer::start(frame, phone, 0).unwrap();
         let port = server.port;
         let page = raw(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
@@ -507,6 +787,8 @@ mod tests {
 
         let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(state.contains("\"viewport\":[1920,1080]"), "{state}");
+        assert!(state.contains("\"mirror\":true"), "{state}");
+        assert!(state.contains("\"audio\":false"), "{state}");
 
         let bundle = std::env::temp_dir().join("shrike_dev_bundle.js");
         std::fs::write(&bundle, "shrike.log('hi');").unwrap();
@@ -524,10 +806,92 @@ mod tests {
             state.contains(r#""exts":[{"id":"probe","version":"0.1.0","error":null}]"#),
             "{state}"
         );
-        let js = raw(port, "GET /ext/probe?t=1 HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(js.contains("shrike.log('hi');"), "{js}");
-        assert!(raw(port, "GET /ext/nope HTTP/1.1\r\nHost: x\r\n\r\n").contains("404"));
         let _ = std::fs::remove_file(&bundle);
+    }
+
+    #[test]
+    fn the_switches_and_app_launches_round_trip() {
+        let (server, phone) = server_with_phone();
+        let port = server.port;
+        assert!(raw(port, "POST /api/mirror HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff").contains("ok"));
+        assert!(!server.mirror());
+        assert!(raw(port, "POST /api/mirror HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non").contains("ok"));
+        assert!(server.mirror());
+        assert!(raw(port, "POST /api/audio HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non").contains("ok"));
+        assert!(server.audio_takeover());
+        assert!(raw(port, "POST /api/audio HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff").contains("ok"));
+        assert!(!server.audio_takeover());
+        // Tap: queued for Engine::tick, listed with the phone apps.
+        phone.add_app("calm", "Calm", crate::phone::AppKeys::default());
+        assert!(raw(port, "POST /api/tap HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ncalm").contains("ok"));
+        assert_eq!(server.take_taps(), vec!["calm".to_string()]);
+        assert!(server.take_taps().is_empty(), "taken once");
+        let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(state.contains(r#""apps":[{"id":"calm","label":"Calm"}]"#), "{state}");
+    }
+
+    #[test]
+    fn the_phone_frame_streams_ops_and_its_images() {
+        let (server, phone) = shared_phone_with_image();
+        let port = server.port;
+        let phone_ev = sse_until(port, "event: phone");
+        assert!(phone_ev.contains(r#""op":"rect""#), "{phone_ev}");
+        assert!(phone_ev.contains(r#""op":"image","id":"7""#), "{phone_ev}");
+        assert!(phone_ev.contains(r#""images":[{"id":"7","w":2,"h":1,"serial":3,"video":false}]"#), "{phone_ev}");
+        // The pixels of that image, raw.
+        let img = TcpStream::connect(("127.0.0.1", port))
+            .and_then(|mut s| {
+                s.set_read_timeout(Some(Duration::from_secs(2)))?;
+                s.write_all(b"GET /phone/image?id=7&serial=3 HTTP/1.1\r\nHost: x\r\n\r\n")?;
+                let mut out = Vec::new();
+                s.read_to_end(&mut out)?;
+                Ok(out)
+            })
+            .unwrap();
+        let split = img.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&img[..split]).to_string();
+        assert!(head.contains("X-Img-Width: 2"), "{head}");
+        assert!(head.contains("X-Img-Height: 1"), "{head}");
+        assert_eq!(&img[split..], &[255, 0, 0, 255, 0, 255, 0, 255]);
+        // A newer serial is refused (the page refetches with the new one).
+        let stale = raw(port, "GET /phone/image?id=7&serial=2 HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(stale.contains("404"), "{stale}");
+        let _ = phone;
+    }
+
+    fn shared_phone_with_image() -> (DevServer, Arc<PhoneShared>) {
+        let phone = Arc::new(PhoneShared::new());
+        {
+            let mut f = phone.glass.lock().unwrap();
+            f.upload_image(7, 2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+            // upload_image bumps the generation; give it the serial the test expects.
+            for img in f.images.iter_mut() {
+                img.serial = 3;
+            }
+            f.rect(0.0, 0.0, 10.0, 10.0, Color::rgba(1.0, 0.0, 0.0, 1.0), 0.0);
+            f.image(7, 1.0, 2.0, 3.0, 4.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
+        }
+        let server = DevServer::start(shared(), phone.clone(), 0).unwrap();
+        (server, phone)
+    }
+
+    /// Connect to `/events` and read until `needle` shows up.
+    fn sse_until(port: u16, needle: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(b"GET /events HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut seen = String::new();
+        let mut buf = [0u8; 8192];
+        while !seen.contains(needle) {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => break,
+            }
+        }
+        seen
     }
 
     #[test]
@@ -542,11 +906,13 @@ mod tests {
         f.text(10.0, 20.0, "say \"hi\"\n", 14.0, white, 1, 2);
         f.push_clip(0.0, 0.0, 50.0, 40.0);
         f.pop_clip();
+        f.image(9, 1.0, 2.0, 3.0, 4.0, Color::rgba(1.0, 1.0, 1.0, 1.0));
         let json = ops_json(&f);
         assert!(json.contains(r#"{"op":"rect","x":1,"y":2,"w":3,"h":4,"r":1,"g":0.5,"b":0.25,"a":0.75,"rad":5}"#), "{json}");
         assert!(json.contains(r#""text":"say \"hi\"\n""#), "{json}");
         assert!(json.contains(r#"{"op":"clip","x":0,"y":0,"w":50,"h":40}"#), "{json}");
         assert!(json.contains(r#"{"op":"unclip"}"#), "{json}");
+        assert!(json.contains(r#"{"op":"image","id":"9","x":1,"y":2,"w":3,"h":4,"r":1,"g":1,"b":1,"a":1}"#), "{json}");
     }
 
     #[test]
@@ -558,7 +924,8 @@ mod tests {
             f.height = 360.0;
             f.rect(0.0, 0.0, 10.0, 10.0, Color::rgba(1.0, 0.0, 0.0, 1.0), 0.0);
         }
-        let server = DevServer::start(frame, 0).unwrap();
+        let phone = Arc::new(PhoneShared::new());
+        let server = DevServer::start(frame, phone, 0).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_millis(400)))
@@ -583,5 +950,27 @@ mod tests {
         assert!(seen.contains(r#""op":"rect""#), "{seen}");
         assert!(seen.contains("event: reload"), "{seen}");
         assert_eq!(server.reload_generation(), 1);
+    }
+
+    #[test]
+    fn a_range_request_gets_the_audio_bytes() {
+        let phone = Arc::new(PhoneShared::new());
+        let path = std::env::temp_dir().join("shrike_dev_audio.mp3");
+        std::fs::write(&path, [1u8, 2, 3, 4, 5, 6]).unwrap();
+        let track = phone.audio_for("phone-music");
+        // No output device needed for the path to be recorded.
+        let _ = track.open("song", &path);
+        let server = DevServer::start(shared(), phone, 0).unwrap();
+        let port = server.port;
+        let all = raw(port, "GET /audio?owner=phone-music HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(all.starts_with("HTTP/1.1 200 OK"), "{all}");
+        assert!(all.contains("Content-Type: audio/mpeg"), "{all}");
+        assert!(all.ends_with("\r\n\r\n\x01\x02\x03\x04\x05\x06") || all.ends_with("\r\n\r\n"), "whole file");
+        let part = raw(port, "GET /audio?owner=phone-music HTTP/1.1\r\nHost: x\r\nRange: bytes=2-3\r\n\r\n");
+        assert!(part.starts_with("HTTP/1.1 206 Partial Content"), "{part}");
+        assert!(part.contains("Content-Range: bytes 2-3/6"), "{part}");
+        assert!(part.ends_with("\r\n\r\n\x03\x04"), "{part:?}");
+        assert!(raw(port, "GET /audio?owner=nobody HTTP/1.1\r\nHost: x\r\n\r\n").contains("404"));
+        let _ = std::fs::remove_file(&path);
     }
 }

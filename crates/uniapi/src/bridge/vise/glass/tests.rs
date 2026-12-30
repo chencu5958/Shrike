@@ -954,3 +954,46 @@ fn a_localized_change_uploads_the_same_picture_a_full_repaint_would() {
     assert!(d.tick(&vh, 3.0, true, &glass));
     assert_eq!(uploads.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
 }
+
+#[test]
+fn the_dev_page_can_take_the_screen_over_from_the_in_game_phone() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(AtomicU32::new(0));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::ZERO)
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(0x7777)
+        });
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert!(d.is_on_glass());
+    let uploaded = uploads.load(Ordering::SeqCst);
+    assert_eq!(uploaded, 1);
+
+    // The dev page shows the screen itself: the in-game phone is left alone
+    // (its own target back, nothing uploaded or drawn).
+    d.set_mirror(false);
+    assert!(!d.tick(&vh, 1.1, true, &glass));
+    assert!(!d.is_on_glass(), "the phone's own target is back");
+    assert_eq!(uploads.load(Ordering::SeqCst), uploaded, "no upload while not mirroring");
+    glass
+        .lock()
+        .unwrap()
+        .rect(5.0, 5.0, 30.0, 30.0, Color::rgba(1.0, 0.0, 0.0, 1.0), 4.0);
+    assert!(!d.tick(&vh, 1.2, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), uploaded, "still nothing");
+
+    // Mirroring again: the screen comes back with one fresh full upload.
+    d.set_mirror(true);
+    assert!(d.tick(&vh, 1.3, true, &glass));
+    assert!(d.is_on_glass());
+    assert_eq!(uploads.load(Ordering::SeqCst), uploaded + 1, "one fresh upload on return");
+}

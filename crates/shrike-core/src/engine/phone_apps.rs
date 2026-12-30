@@ -52,6 +52,20 @@ impl<H: Host> Engine<H> {
         self.phone.clear_active();
     }
 
+    /// Launch the app `id` from outside the phone shell (the dev page's app
+    /// buttons): its screen goes up with one tap, like a tile launch.
+    pub fn phone_launch(&mut self, id: &str) {
+        if id == phone::CORE_APP {
+            self.phone_tapped();
+            return;
+        }
+        if self.phone.active().as_deref() != Some(id) {
+            self.screen_left_stop_media();
+        }
+        self.phone.set_active(id);
+        self.phone.add_taps(id, 1);
+    }
+
     /// The app screen went away (Back to the home grid, another app
     /// launched, the phone re-opened): media the leaving screen owned stops
     /// unless its manifest declares the background capability.
@@ -60,12 +74,11 @@ impl<H: Host> Engine<H> {
     /// (phone-music's now playing); everything else pauses here, so an app
     /// that forgot to stop its own media cannot keep playing.
     pub fn screen_left_stop_media(&mut self) {
-        if let Some((id, ext)) = self.apps.audio_owner() {
-            if !self.apps.caps(&ext).bg_audio {
-                let audio = self.phone.audio();
-                if audio.id() == id && audio.state().0 {
-                    audio.pause();
-                }
+        // Every track whose owner did not declare `background: [audio]`
+        // pauses (each owner has its own track).
+        for (owner, track) in self.phone.open_tracks() {
+            if !self.apps.caps(&owner).bg_audio && track.state().0 {
+                track.pause();
             }
         }
         let mut videos = self.phone.videos.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,6 +177,32 @@ impl<H: Host> Engine<H> {
     /// True while the active app has a text field focused.
     pub fn phone_text_focused(&self) -> bool {
         self.phone.text_focused()
+    }
+
+    /// The keyboard keys (Win32 VK codes) the active app screen takes from
+    /// the game: its navigation key map, the typing keys while a text field
+    /// is focused, and — when the active app's SRK module may read held keys
+    /// (`input` permission) — every key (`true`). The host switches off only
+    /// the game controls those keys would trigger and leaves the rest alone.
+    pub fn phone_keys_taken(&self) -> (bool, Vec<u32>) {
+        let Some(active) = self.phone.active() else {
+            return (false, Vec::new());
+        };
+        let mut keys = Vec::new();
+        if let Some(crate::phone::AppKeys::App(map)) = self.phone.app_keys(&active) {
+            keys.extend(map.vk.iter().copied().filter(|vk| *vk != crate::phone::VK_UNBOUND));
+        }
+        if self.phone.text_focused() {
+            keys.extend_from_slice(&crate::phone::TYPED_KEYS);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let all = self
+            .srk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .app_reads_input(&active);
+        (all, keys)
     }
 
     /// Advance Core by `dt` seconds. The host advances the game world separately.

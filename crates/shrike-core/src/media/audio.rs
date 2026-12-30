@@ -1,9 +1,13 @@
-//! Audio playback for extensions (`shrike.phone.audio`): one mp3/wav file at a
-//! time through the default output device (rodio).
+//! Audio playback for extensions (`shrike.phone.audio`) and SRK modules
+//! (`shrike.srk` sound): one mp3/wav/mp4 file at a time **per owner** (the
+//! extension or module that opened it), all mixed into the one default output
+//! device (rodio).
 //!
-//! A dedicated thread owns the output stream and the sink, so opening the
-//! device (and the blocking decoder) never runs on the game's tick thread.
-//! The engine side only sends commands and reads the shared state.
+//! [`Mixer`] owns the output stream (opened on first use) and hands each
+//! [`Audio`] track its own rodio `Player` on that stream. Every track has its
+//! own thread, so opening a file (and the blocking decoder) never runs on the
+//! game's tick thread, and one owner's music never stops another's. The
+//! engine side only sends commands and reads the shared state.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -246,26 +250,84 @@ enum Cmd {
     Seek(f64),
     Stop,
     Close,
+    /// Silence this track without stopping it: the file keeps decoding, so
+    /// its clock and spectrum stay live (the dev page plays the sound itself
+    /// while the game keeps the state).
+    Mute(bool),
 }
 
+/// The one output device of the process: every [`Audio`] track mixes into it.
+/// Opened lazily on the first `connect` (so a session that never plays
+/// anything never opens the device).
+pub struct Mixer {
+    sink: Mutex<Option<rodio::stream::MixerDeviceSink>>,
+}
+
+impl Mixer {
+    pub fn new() -> Arc<Mixer> {
+        Arc::new(Mixer {
+            sink: Mutex::new(None),
+        })
+    }
+
+    /// A new player mixed into the shared output device. `None` when there is
+    /// no output device.
+    pub fn connect(&self) -> Option<rodio::Player> {
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if sink.is_none() {
+            match rodio::stream::DeviceSinkBuilder::open_default_sink() {
+                Ok(s) => *sink = Some(s),
+                Err(_) => return None,
+            }
+        }
+        let s = sink.as_ref()?;
+        Some(rodio::Player::connect_new(s.mixer()))
+    }
+
+    /// True once an output device is open.
+    pub fn is_open(&self) -> bool {
+        self.sink.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Mixer {
+            sink: Mutex::new(None),
+        }
+    }
+}
+
+/// One owner's audio track (an extension, or an SRK module).
 pub struct Audio {
     tx: Sender<Cmd>,
     state: Arc<Mutex<AudioState>>,
     /// Recent samples for the spectrum visualizer.
     ring: Arc<Mutex<Ring>>,
+    /// The output device shared with the other tracks.
+    mixer: Arc<Mixer>,
+    /// The file last opened (for the dev page's browser audio takeover).
+    path: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Audio {
-    pub fn new() -> Audio {
+    pub fn new(mixer: Arc<Mixer>) -> Audio {
         let (tx, rx) = channel::<Cmd>();
         let state = Arc::new(Mutex::new(AudioState::default()));
         let ring = Arc::new(Mutex::new(Ring::new()));
         let thread_state = state.clone();
         let thread_ring = ring.clone();
+        let thread_mixer = mixer.clone();
         let _ = std::thread::Builder::new()
             .name("shrike-audio".to_string())
-            .spawn(move || run(rx, thread_state, thread_ring));
-        Audio { tx, state, ring }
+            .spawn(move || run(rx, thread_state, thread_ring, thread_mixer));
+        Audio {
+            tx,
+            state,
+            ring,
+            mixer,
+            path: Mutex::new(None),
+        }
     }
 
     /// `count` spectrum bands (0..1) of the open file, for visualizers.
@@ -277,6 +339,7 @@ impl Audio {
     /// Open `path` under `id` and start playing. Returns the length in seconds
     /// (None when the file cannot be decoded or there is no output device).
     pub fn open(&self, id: &str, path: &std::path::Path) -> Option<f64> {
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
         let (reply, rx) = channel();
         self.tx
             .send(Cmd::Open {
@@ -309,7 +372,24 @@ impl Audio {
     }
 
     pub fn close(&self) {
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.tx.send(Cmd::Close);
+    }
+
+    /// Silence (`true`) or restore this track's output. Decoding, the clock
+    /// and the spectrum keep running while muted.
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.tx.send(Cmd::Mute(muted));
+    }
+
+    /// The file this track last opened.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The output device this track mixes into.
+    pub fn mixer(&self) -> Arc<Mixer> {
+        self.mixer.clone()
     }
 
     /// (playing, position seconds, duration seconds) of the open file.
@@ -335,35 +415,32 @@ impl Audio {
 
 impl Default for Audio {
     fn default() -> Self {
-        Self::new()
+        Self::new(Mixer::new())
     }
 }
 
-fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>) {
-    use rodio::stream::DeviceSinkBuilder;
+fn run(
+    rx: Receiver<Cmd>,
+    state: Arc<Mutex<AudioState>>,
+    ring: Arc<Mutex<Ring>>,
+    mixer: Arc<Mixer>,
+) {
     use rodio::{Decoder, Player, Source};
 
-    let mut sink: Option<(rodio::stream::MixerDeviceSink, Player)> = None;
+    let mut sink: Option<Player> = None;
+    let mut muted = false;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Open { id, path, reply } => {
                 if sink.is_none() {
-                    match DeviceSinkBuilder::open_default_sink() {
-                        Ok(s) => {
-                            let k = Player::connect_new(s.mixer());
-                            sink = Some((s, k));
-                        }
-                        Err(_) => {
-                            let _ = reply.send(None);
-                            continue;
-                        }
-                    }
+                    sink = mixer.connect();
                 }
-                let Some((_, k)) = sink.as_ref() else {
+                let Some(k) = sink.as_ref() else {
                     let _ = reply.send(None);
                     continue;
                 };
                 k.stop();
+                k.set_volume(if muted { 0.0 } else { 1.0 });
                 let decoded = std::fs::File::open(&path)
                     .ok()
                     .and_then(|f| Decoder::try_from(f).ok());
@@ -391,7 +468,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 }
             }
             Cmd::Pause => {
-                if let Some((_, k)) = sink.as_ref() {
+                if let Some(k) = sink.as_ref() {
                     k.pause();
                 }
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +479,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 }
             }
             Cmd::Play => {
-                if let Some((_, k)) = sink.as_ref() {
+                if let Some(k) = sink.as_ref() {
                     k.play();
                 }
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -417,7 +494,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
             Cmd::Toggle => {
                 let playing = state.lock().unwrap_or_else(|e| e.into_inner()).playing;
                 if playing {
-                    if let Some((_, k)) = sink.as_ref() {
+                    if let Some(k) = sink.as_ref() {
                         k.pause();
                     }
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -427,7 +504,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                         st.at = None;
                     }
                 } else {
-                    if let Some((_, k)) = sink.as_ref() {
+                    if let Some(k) = sink.as_ref() {
                         k.play();
                     }
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,7 +518,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 }
             }
             Cmd::Seek(secs) => {
-                if let Some((_, k)) = sink.as_ref() {
+                if let Some(k) = sink.as_ref() {
                     let _ = k.try_seek(std::time::Duration::from_secs_f64(secs.max(0.0)));
                 }
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,7 +528,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 }
             }
             Cmd::Stop => {
-                if let Some((_, k)) = sink.as_ref() {
+                if let Some(k) = sink.as_ref() {
                     k.stop();
                 }
                 ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -461,7 +538,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 st.at = None;
             }
             Cmd::Close => {
-                if let Some((_, k)) = sink.as_ref() {
+                if let Some(k) = sink.as_ref() {
                     k.stop();
                 }
                 ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -471,6 +548,12 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<AudioState>>, ring: Arc<Mutex<Ring>>)
                 st.playing = false;
                 st.base = 0.0;
                 st.at = None;
+            }
+            Cmd::Mute(on) => {
+                muted = on;
+                if let Some(k) = sink.as_ref() {
+                    k.set_volume(if on { 0.0 } else { 1.0 });
+                }
             }
         }
     }
@@ -543,8 +626,36 @@ mod tests {
 
     #[test]
     fn opening_a_missing_file_returns_none_and_leaves_no_id() {
-        let audio = Audio::new();
+        let audio = Audio::new(Mixer::new());
         assert_eq!(audio.open("x", std::path::Path::new("no-such-file.mp3")), None);
         assert_eq!(audio.id(), "");
+    }
+
+    #[test]
+    fn every_owner_has_its_own_track_on_the_shared_mixer() {
+        let phone = crate::phone::PhoneShared::new();
+        let a = phone.audio_for("phone-music");
+        let b = phone.audio_for("shrike-911");
+        assert!(!Arc::ptr_eq(&a, &b), "two owners, two tracks");
+        assert!(
+            Arc::ptr_eq(&a, &phone.audio_for("phone-music")),
+            "the same owner keeps its track"
+        );
+        assert!(phone.track("phone-music").is_some());
+        assert!(phone.track("nobody").is_none());
+        assert!(phone.open_tracks().is_empty(), "nothing is open yet");
+        assert!(!phone.mixer.is_open(), "no output device before anything plays");
+        // A missing file leaves the track without an id (so it is not an open
+        // track), but the track remembers what it tried to open.
+        let missing = std::path::Path::new("no-such-file.mp3");
+        assert_eq!(a.open("song", missing), None);
+        assert_eq!(a.id(), "");
+        assert_eq!(a.path().as_deref(), Some(missing));
+        assert!(phone.open_tracks().is_empty());
+        a.close();
+        assert_eq!(a.path(), None);
+        // Muting every track touches both without opening the device.
+        phone.set_audio_muted(true);
+        phone.set_audio_muted(false);
     }
 }

@@ -31,6 +31,7 @@
 pub mod abi;
 pub mod bus_abi;
 pub mod build;
+pub mod controls;
 pub mod entry;
 pub mod gameui;
 pub mod glass;
