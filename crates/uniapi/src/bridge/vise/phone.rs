@@ -8,9 +8,9 @@
 //! [`PhoneTile::poll`]; opening the tile is up to the caller.
 
 use super::host::{VISE_LOG_INFO, ViseHost};
-use super::gameui::{GameUi, generated_icon};
+use super::gameui::GameUi;
+use shrike_core::media::logo;
 
-const ICON_SIZE: u32 = 64;
 const RETRY_SECS: f64 = 2.0;
 
 pub struct PhoneTile {
@@ -58,7 +58,12 @@ impl PhoneTile {
                 }
             }
             if let Some(ui) = &self.gameui {
-                match ui.picture_rgba(self.icon, ICON_SIZE, ICON_SIZE, &generated_icon()) {
+                match ui.picture_rgba(
+                    self.icon,
+                    logo::ICON_SIZE,
+                    logo::ICON_SIZE,
+                    &logo::logo_rgba(),
+                ) {
                     Some(key) => match ui.phone_app_add(self.name, self.label, key) {
                         Some(id) => {
                             self.tile_id = Some(id);

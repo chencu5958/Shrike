@@ -1,3 +1,11 @@
+# Shrike logo
+
+`logo.png` (140x140 RGBA) is the Shrike logo. Core embeds it
+(`shrike_common::assets::media::LOGO`) and shows it as its own icon: the
+toast badge (`Shrike Core: Init OK`, warnings, errors raised by Core) and the
+default tile icon for apps that bring none (`shrike_core::media::logo`,
+decoded once and scaled to 64x64). Swap the file to change all of them.
+
 # Test card video
 
 `testcard.mp4` is a generated TV test card: 120 s, 640x480, 30 fps H.264

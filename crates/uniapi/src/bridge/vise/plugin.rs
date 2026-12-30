@@ -6,7 +6,6 @@
 //! [`super::build`]; this module is what that entry point hands to
 //! [`super::entry::init`].
 
-use super::gameui::generated_icon;
 use super::glass::{PhoneDebug, PhoneDisplay};
 use super::hud;
 use super::native::{self, NativeCall};
@@ -17,6 +16,7 @@ use super::{
     VISE_OK,
 };
 use shrike_core::Engine;
+use shrike_core::media::logo;
 use shrike_core::ui::ToastKind;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -614,8 +614,8 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
             .log(VISE_LOG_INFO, "module path unavailable: no extensions loaded");
     }
 
-    // The toast badge shows Shrike's own 64x64 icon.
-    engine.upload_image(TOAST_ICON, 64, 64, generated_icon());
+    // The toast badge shows Shrike's own icon (the logo, 64x64).
+    engine.upload_image(TOAST_ICON, logo::ICON_SIZE, logo::ICON_SIZE, logo::logo_rgba());
     let failed = engine.ext_failures();
     if failed > 0 {
         engine.toast_kind_icon(

@@ -49,4 +49,12 @@ pub mod media {
     /// The generated test card (video + audio): the generic media asset the
     /// media tests decode and `phone-test` plays.
     pub const TESTCARD_FILE: &str = "media/testcard.mp4";
+
+    /// The Shrike logo on disk.
+    pub const LOGO_FILE: &str = "media/logo.png";
+
+    /// The Shrike logo embedded in the binaries: the toast badge icon and the
+    /// default tile icon for apps that bring none (decoded by Core's
+    /// `media::logo`, which scales it to the 64x64 icon slot).
+    pub static LOGO: &[u8] = include_bytes!("../assets/media/logo.png");
 }

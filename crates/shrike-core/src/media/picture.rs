@@ -38,57 +38,119 @@ pub fn decode_rgba(
             )
             .map_err(|e| format!("open image {}: {e}", path.display()))?;
         let frame = decoder.GetFrame(0).map_err(|e| format!("image frame: {e}"))?;
-        let mut src_w = 0u32;
-        let mut src_h = 0u32;
-        frame.GetSize(&mut src_w, &mut src_h).map_err(|e| format!("image size: {e}"))?;
-        if src_w == 0 || src_h == 0 {
-            return Err("empty image".to_string());
-        }
+        frame_to_rgba(&factory, &frame, max_side)
+    }
+}
 
-        let converter = factory.CreateFormatConverter().map_err(|e| format!("WIC converter: {e}"))?;
+/// Decode an in-memory image file (PNG, JPEG, ...) into (width, height, RGBA8),
+/// scaled down to `max_side` exactly like [`decode_rgba`]. Used for the logo
+/// embedded in the binaries.
+#[cfg(windows)]
+pub fn decode_rgba_bytes(
+    bytes: &[u8],
+    max_side: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::*;
+
+    if bytes.is_empty() {
+        return Err("empty image".to_string());
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory: {e}"))?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
+            .map_err(|e| format!("WIC stream: {e}"))?;
+        let mut written = 0u32;
+        stream
+            .Write(bytes.as_ptr() as *const core::ffi::c_void, bytes.len() as u32, Some(&mut written))
+            .ok()
+            .map_err(|e| format!("WIC stream write: {e}"))?;
+        stream
+            .Seek(0, STREAM_SEEK_SET, None)
+            .map_err(|e| format!("WIC stream seek: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("image decoder: {e}"))?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("image frame: {e}"))?;
+        frame_to_rgba(&factory, &frame, max_side)
+    }
+}
+
+/// The shared tail of both decoders: the frame converted to RGBA8, scaled
+/// down to `max_side` when it is larger.
+#[cfg(windows)]
+fn frame_to_rgba(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+    max_side: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::Win32::Graphics::Imaging::*;
+
+    unsafe {
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    frame.GetSize(&mut src_w, &mut src_h).map_err(|e| format!("image size: {e}"))?;
+    if src_w == 0 || src_h == 0 {
+        return Err("empty image".to_string());
+    }
+
+    let converter = factory.CreateFormatConverter().map_err(|e| format!("WIC converter: {e}"))?;
+    converter
+        .Initialize(
+            frame,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .map_err(|e| format!("image format: {e}"))?;
+
+    let (out_w, out_h) = if max_side > 0 && (src_w > max_side || src_h > max_side) {
+        let scale = max_side as f64 / src_w.max(src_h) as f64;
+        (
+            ((src_w as f64 * scale).round() as u32).max(1),
+            ((src_h as f64 * scale).round() as u32).max(1),
+        )
+    } else {
+        (src_w, src_h)
+    };
+
+    let stride = out_w * 4;
+    let mut rgba = vec![0u8; (stride * out_h) as usize];
+    if (out_w, out_h) == (src_w, src_h) {
         converter
-            .Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppRGBA,
-                WICBitmapDitherTypeNone,
-                None::<&IWICPalette>,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(|e| format!("image format: {e}"))?;
-
-        let (out_w, out_h) = if max_side > 0 && (src_w > max_side || src_h > max_side) {
-            let scale = max_side as f64 / src_w.max(src_h) as f64;
-            (
-                ((src_w as f64 * scale).round() as u32).max(1),
-                ((src_h as f64 * scale).round() as u32).max(1),
-            )
-        } else {
-            (src_w, src_h)
-        };
-
-        let stride = out_w * 4;
-        let mut rgba = vec![0u8; (stride * out_h) as usize];
-        if (out_w, out_h) == (src_w, src_h) {
-            converter
-                .CopyPixels(std::ptr::null(), stride, &mut rgba)
-                .map_err(|e| format!("image pixels: {e}"))?;
-        } else {
-            let scaler = factory.CreateBitmapScaler().map_err(|e| format!("WIC scaler: {e}"))?;
-            scaler
-                .Initialize(&converter, out_w, out_h, WICBitmapInterpolationModeLinear)
-                .map_err(|e| format!("scale: {e}"))?;
-            scaler
-                .CopyPixels(std::ptr::null(), stride, &mut rgba)
-                .map_err(|e| format!("image pixels: {e}"))?;
-        }
-        Ok((out_w, out_h, rgba))
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| format!("image pixels: {e}"))?;
+    } else {
+        let scaler = factory.CreateBitmapScaler().map_err(|e| format!("WIC scaler: {e}"))?;
+        scaler
+            .Initialize(&converter, out_w, out_h, WICBitmapInterpolationModeLinear)
+            .map_err(|e| format!("scale: {e}"))?;
+        scaler
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| format!("image pixels: {e}"))?;
+    }
+    Ok((out_w, out_h, rgba))
     }
 }
 
 #[cfg(not(windows))]
 pub fn decode_rgba(
     _path: &std::path::Path,
+    _max_side: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    Err("image decoding is only implemented on Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn decode_rgba_bytes(
+    _bytes: &[u8],
     _max_side: u32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     Err("image decoding is only implemented on Windows".to_string())

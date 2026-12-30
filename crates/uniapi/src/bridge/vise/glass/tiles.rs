@@ -91,9 +91,9 @@ impl Tiles {
                         None => {
                             let key = ui.picture_rgba(
                                 "shrike_tile_icon",
-                                64,
-                                64,
-                                &crate::bridge::vise::gameui::generated_icon(),
+                                shrike_core::media::logo::ICON_SIZE,
+                                shrike_core::media::logo::ICON_SIZE,
+                                &shrike_core::media::logo::logo_rgba(),
                             )?;
                             self.icon = Some(key);
                             key
