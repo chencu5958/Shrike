@@ -125,7 +125,7 @@ impl Http {
         cache_dir: Option<&Path>,
         policy: &NetPolicy,
     ) -> Result<String, String> {
-        let opts = shrike_layout::json::parse(opts_json)
+        let opts = crate::json::parse(opts_json)
             .map_err(|e| format!("bad http options: {e}"))?;
         let url = opts.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if url.is_empty() {
@@ -148,7 +148,7 @@ impl Http {
             .trim()
             .to_ascii_uppercase();
         let mut headers = Vec::new();
-        if let Some(shrike_layout::json::Json::Object(map)) = opts.get("headers") {
+        if let Some(crate::json::Json::Object(map)) = opts.get("headers") {
             for (k, v) in map {
                 if let Some(s) = v.as_str() {
                     headers.push((k.clone(), s.to_string()));

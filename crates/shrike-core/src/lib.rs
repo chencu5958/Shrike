@@ -15,6 +15,7 @@ pub mod media;
 pub mod net;
 pub mod phone;
 pub mod raster;
+pub mod srk;
 pub mod storage;
 pub mod ui;
 
@@ -23,7 +24,8 @@ pub use engine::{Engine, Incident, Unit, UnitState};
 pub use loader::extpkg;
 pub use media::{audio, video};
 pub use shrike_layout::layout;
-pub use shrike_layout::{font, json};
+pub use shrike_common::json;
+pub use shrike_layout::font;
 
 /// Public ABI version exposed to Rust/C++ extensions and host adapters.
 pub const ABI_VERSION: u32 = 1;

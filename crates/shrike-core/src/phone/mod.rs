@@ -94,6 +94,10 @@ pub struct PhoneShared {
     pub videos: Mutex<std::collections::HashMap<String, crate::video::Video>>,
     /// The audio player (`shrike.phone.audio`), created on first use.
     pub audio: std::sync::OnceLock<std::sync::Arc<crate::audio::Audio>>,
+    /// Raw keys held down right now (Win32 VK codes, one bit per key): the
+    /// host reports them every tick; an SRK module with the `input`
+    /// permission reads them through its `SrkContext`.
+    pub held_keys: [AtomicU32; 8],
 }
 
 impl PhoneShared {
@@ -120,6 +124,7 @@ impl PhoneShared {
             active: Mutex::new(None),
             videos: Mutex::new(std::collections::HashMap::new()),
             audio: std::sync::OnceLock::new(),
+            held_keys: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -237,13 +242,46 @@ impl PhoneShared {
         out
     }
 
+    /// Record which raw keys are held down right now (Win32 VK codes). Called
+    /// once per tick by the host adapter; codes outside 0..255 are ignored.
+    pub fn set_held_keys(&self, vks: &[u32]) {
+        let mut words = [0u32; 8];
+        for vk in vks {
+            if *vk < 256 {
+                words[(vk / 32) as usize] |= 1 << (vk % 32);
+            }
+        }
+        for (word, bits) in self.held_keys.iter().zip(words) {
+            word.store(bits, Ordering::SeqCst);
+        }
+    }
+
+    /// The raw keys held down right now (Win32 VK codes), ascending.
+    pub fn held_keys(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (i, word) in self.held_keys.iter().enumerate() {
+            let mut bits = word.load(Ordering::SeqCst);
+            while bits != 0 {
+                out.push(i as u32 * 32 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+
     /// Record characters typed on the host keyboard (`shrike.phone.text`).
+    /// An app that never reads the text (the keyboard is its own controller)
+    /// must not grow this buffer without bound: the last 256 characters are
+    /// kept.
     pub fn push_typed(&self, text: &str) {
         if !text.is_empty() {
-            self.typed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_str(text);
+            let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+            typed.push_str(text);
+            let len = typed.chars().count();
+            if len > 256 {
+                let keep: String = typed.chars().skip(len - 256).collect();
+                *typed = keep;
+            }
         }
     }
 

@@ -29,6 +29,7 @@ pub mod dispatch;
 mod extensions;
 mod pause;
 mod phone_apps;
+mod srk;
 #[cfg(test)]
 mod tests;
 
@@ -108,6 +109,10 @@ pub struct Engine<H: Host> {
     /// The game's world clock as the host last reported it (`None` until it
     /// answers once): `shrike.game.clock()`.
     game_time: Option<GameTime>,
+    /// SRK modules registered with Core (`srk`): the host adapter registers
+    /// the native capabilities it ships; extensions see them as
+    /// `shrike.srk.<id>.<fn>`.
+    srk: crate::srk::SrkShared,
 }
 
 impl<H: Host> Engine<H> {
@@ -145,6 +150,7 @@ impl<H: Host> Engine<H> {
             storage: std::sync::Arc::new(storage::Storage::new(std::path::PathBuf::from("data"))),
             data_dir_set: false,
             open_url: None,
+            srk: crate::srk::SrkRegistry::new_shared(),
         }
     }
 
@@ -464,6 +470,11 @@ impl<H: Host> Engine<H> {
         // Phone apps: register missing tiles and collect their launches before
         // the extensions tick, so a tap is answered in the same tick.
         self.poll_phone_apps();
+
+        // SRK modules (native capabilities, not Core): tick the one whose app
+        // screen is up before the apps draw, so the frame it presents this
+        // tick is the one the app draws.
+        self.srk_tick(dt);
 
         // Extend layer: run JavaScript tick callbacks, then fold what they
         // logged/emitted back into Core's event stream.

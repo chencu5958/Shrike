@@ -13,7 +13,7 @@
 //! holds the wrapped lines of every text leaf at its final width.
 
 use crate::font;
-use crate::json::{self, Json};
+use shrike_common::json::{self, Json};
 use taffy::prelude::*;
 
 /// A text leaf: what to lay out and how to measure it.

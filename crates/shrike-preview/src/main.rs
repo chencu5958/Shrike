@@ -4,7 +4,7 @@
 //!
 //! This is a debugging/preview tool, not a second runtime: the bundles, the
 //! shim, the layout and the rasterizer are the production code paths, so
-//! what renders here is what the 3D phone glass shows in-game.
+//! what renders here is what the 3D phone glass shows in-game.f
 //!
 //! Usage:
 //!   shrike-preview [--ext <packages/shrike/extensions>] [--lang zh-CN]
@@ -13,8 +13,9 @@
 //!                                                   writes PPM frames)
 //!
 //! Window: click = in-app tap (or launch a tile on the preview home),
-//! 1..9 = launch the n-th app, Esc/Back = close the app screen,
-//! arrows/Enter = the app's own D-pad keys.
+//! 1..9 = launch the n-th app, Esc = close the app screen,
+//! arrows/Enter = the app's own D-pad keys, every other key is held down for
+//! the app's SRK module (`keys()` for the edges).
 
 use shrike_core::api::{
     Capabilities, EntityId, GameLanguage, GameTime, Host, HostError, PhoneState, PlayerState,
@@ -141,6 +142,7 @@ impl Host for PreviewHost {
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.clone())
     }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -286,13 +288,16 @@ fn write_ppm(path: &Path, rgba: &[u8]) -> std::io::Result<()> {
 enum Input {
     /// Click at glass coordinates.
     Tap(f32, f32),
-    /// Win32 virtual-key code.
+    /// Win32 virtual-key code pressed.
     Key(u32),
+    /// Win32 virtual-key code released.
+    KeyUp(u32),
 }
 
 static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
 
 struct Shared {
+    /// Blit-ready frame in BGRA byte order (StretchDIBits layout).
     rgba: Vec<u8>,
     scale: f32,
     input: Vec<Input>,
@@ -315,9 +320,10 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
-        ext: PathBuf::from("packages/shrike/extensions"),
+        ext: find_ext_dir().unwrap_or_else(|| PathBuf::from("packages/shrike/extensions")),
         lang: "zh-CN".into(),
-        scale: 0.75,
+        scale: 0.0, // 0 = fit the primary screen height
+
         quiet: false,
         dump: None,
         out: PathBuf::from("preview-dump"),
@@ -358,6 +364,24 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// Find the packages dir by walking up from the working directory and the
+/// exe's own directory: double-clicking the exe must work too, not only
+/// running it from the repo root.
+fn find_ext_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+    for start in [std::env::current_dir().ok(), exe_dir].into_iter().flatten() {
+        for dir in start.ancestors() {
+            let candidate = dir.join("packages/shrike/extensions");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// The CJK fallback the uniapi bridge loads in-game (`HarmonyOS Sans SC`).
@@ -403,6 +427,8 @@ fn boot_engine(args: &Args) -> Result<Engine<PreviewHost>, String> {
         .unwrap_or_else(|| PathBuf::from("preview-data"));
     std::fs::create_dir_all(&data).ok();
     let mut engine = Engine::new(PreviewHost::new(&args.lang, data));
+    // SRK modules are DLLs in the package's `modules/` folder: Core loads and
+    // audits them itself when the extensions are loaded.
     let loaded = engine.load_extensions_dir(&ext_dir);
     let mut events = engine.take_events();
     for line in &events {
@@ -421,14 +447,15 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}\n\nsee the module docs for usage");
-            std::process::exit(2);
+            wait_before_exit();
         }
     };
+
     let mut engine = match boot_engine(&args) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(1);
+            wait_before_exit();
         }
     };
 
@@ -436,6 +463,15 @@ fn main() {
         Some(frames) => dump(&mut engine, &args, frames),
         None => windowed(&mut engine, &args),
     }
+}
+
+/// A double-clicked exe's console closes instantly on an error; keep it up
+/// so the message is readable.
+fn wait_before_exit() -> ! {
+    eprintln!("\npress Enter to close...");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    std::process::exit(1);
 }
 
 fn drain_events(engine: &mut Engine<PreviewHost>, quiet: bool) {
@@ -490,16 +526,22 @@ mod win {
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, EndPaint, InvalidateRect, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        COLORONCOLOR, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, PeekMessageW,
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+        GetSystemMetrics, PeekMessageW,
         PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-        CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CW_USEDEFAULT, MSG, PM_REMOVE, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_KEYDOWN, WM_KEYUP,
+        WM_DESTROY, WM_LBUTTONDOWN, WM_PAINT, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
     };
 
     pub const K_BACK: u32 = 0x08;
@@ -514,6 +556,9 @@ mod win {
     /// procedure and the main loop.
     pub static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
 
+    /// The window procedure. NOTE: every arm must be a real constant — a
+    /// bare identifier in a match pattern silently becomes a NEW BINDING
+    /// that matches ANY message (the WM_PAINT/WM_DESTROY flash-close bug).
     unsafe extern "system" fn wndproc(
         hwnd: HWND,
         msg: u32,
@@ -546,6 +591,16 @@ mod win {
                 }
                 LRESULT(0)
             }
+            WM_KEYUP => {
+                if let Some(shared) = SHARED.lock().unwrap().as_ref() {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .input
+                        .push(Input::KeyUp(wparam.0 as u32));
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -554,6 +609,9 @@ mod win {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     if !s.rgba.is_empty() {
+                        // Nearest-neighbour stretch: sharp at any scale (no
+                        // GDI smoothing blur); 1:1 is pixel-exact anyway.
+                        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
                         let bmi = BITMAPINFO {
                             bmiHeader: BITMAPINFOHEADER {
                                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -596,11 +654,31 @@ mod win {
 
     pub struct Window {
         pub hwnd: HWND,
+        pub scale: f32,
     }
 
     impl Window {
+        /// A DPI-aware window whose CLIENT area is exactly `scale * glass`
+        /// (physical pixels): the phone aspect 690:1206 holds whatever the
+        /// monitor scale factor is. `scale` 0 = fit the primary screen.
         pub fn new(scale: f32) -> Result<Self, String> {
             unsafe {
+                // Without this Windows bitmap-scales the whole window by the
+                // monitor scale factor: the blur the first build had.
+                let _ = SetProcessDpiAwarenessContext(
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                );
+                // 0 = fit the primary screen; otherwise clamp the requested
+                // zoom. Round to 0.01 steps (NOT /100-round: that sent an
+                // explicit 0.75 to zero and the window collapsed to its
+                // title bar).
+                let scale = if scale > 0.0 {
+                    scale.clamp(0.2, 2.0)
+                } else {
+                    // Fit the screen height (minus taskbar/title bar margins).
+                    let sh = GetSystemMetrics(SM_CYSCREEN) as f32;
+                    ((sh - 140.0) / GLASS_H).clamp(0.25, 1.0).mul_add(100.0, 0.0).round() / 100.0
+                };
                 let hinstance = GetModuleHandleW(None)
                     .map_err(|e| format!("GetModuleHandleW: {e}"))?
                     .into();
@@ -616,26 +694,45 @@ mod win {
                 if RegisterClassExW(&wc) == 0 {
                     return Err("RegisterClassExW failed".into());
                 }
-                // Client area exactly scale * glass.
-                let cw = (GLASS_W as f32 * scale) as i32;
-                let ch = (GLASS_H as f32 * scale) as i32;
+                // Client area exactly scale * glass: AdjustWindowRectEx grows
+                // the rect by the title bar / borders.
+                let style = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0);
+                let mut rc = windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: (GLASS_W * scale) as i32,
+                    bottom: (GLASS_H * scale) as i32,
+                };
+                let _ = AdjustWindowRectEx(&mut rc, style, false, WINDOW_EX_STYLE::default());
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
                 let hwnd = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
-                    w!("Shrike Preview — Core runtime, production raster"),
-                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0),
+                    w!("Shrike Preview - Core runtime, production raster"),
+                    style,
                     CW_USEDEFAULT,
                     CW_USEDEFAULT,
-                    cw,
-                    ch,
+                    w,
+                    h,
                     None,
                     None,
                     Some(hinstance),
                     None,
                 )
-                .map_err(|e| format!("CreateWindowExW: {e}"))?;
+                .map_err(|e| {
+                    let last = windows::Win32::Foundation::GetLastError();
+                    format!("CreateWindowExW: {e} (GetLastError {last:?})")
+                })?;
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                Ok(Self { hwnd })
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                println!(
+                    "window client: {}x{} (scale {scale:.2}, glass aspect {:#.3})",
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    GLASS_W / GLASS_H
+                );
+                Ok(Self { hwnd, scale })
             }
         }
 
@@ -674,6 +771,10 @@ mod win {
 fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
     use win::*;
 
+    println!(
+        "shrike preview: click = tap / tile, 1-9 = app, Esc = back, arrows/Enter = app keys\n\
+         (windowed mode; use --dump N for headless frames)"
+    );
     let window = match Window::new(args.scale) {
         Ok(w) => w,
         Err(e) => {
@@ -683,13 +784,17 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
     };
     let shared = Arc::new(Mutex::new(Shared {
         rgba: Vec::new(),
-        scale: args.scale,
+        scale: window.scale,
         input: Vec::new(),
     }));
     *SHARED.lock().unwrap() = Some(shared.clone());
 
     let mut buf = Vec::new();
     let mut last = Instant::now();
+    // Keys held down right now (Win32 VK codes): an app's SRK module reads
+    // them through its `input` permission (Doom's movement and run keys are
+    // held, not tapped).
+    let mut held: Vec<u32> = Vec::new();
     loop {
         if !window.pump() {
             break;
@@ -710,30 +815,36 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
                     }
                 }
                 Input::Key(vk) => match vk {
-                    K_ESC | K_BACK => {
+                    K_ESC => {
                         if engine.phone_active().is_some() {
                             engine.phone_close_app();
                         } else {
                             quit = true;
                         }
                     }
-                    K_RETURN | K_LEFT | K_UP | K_RIGHT | K_DOWN => {
-                        engine.phone_raw_keys(&[vk]);
-                    }
-                    v @ (0x31..=0x39) => {
+                    // With an app screen up every key belongs to the app
+                    // (digits are Doom's weapon keys, not tile shortcuts).
+                    v @ (0x31..=0x39) if engine.phone_active().is_none() => {
                         let i = (v - 0x31) as usize;
                         let tiles = engine.host().tile_labels();
                         if let Some((name, _)) = tiles.get(i) {
                             engine.host_mut().tap_tile(name);
                         }
                     }
-                    _ => {}
+                    v => {
+                        if !held.contains(&v) {
+                            held.push(v);
+                        }
+                        engine.phone_raw_keys(&[v]);
+                    }
                 },
+                Input::KeyUp(vk) => held.retain(|k| *k != vk),
             }
         }
         if quit {
             break;
         }
+        engine.phone_held_keys(&held);
 
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().clamp(0.001, 0.05);
@@ -744,6 +855,11 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
         {
             let mut s = shared.lock().unwrap();
             s.rgba = rgba;
+            // GDI's 32bpp BI_RGB DIBs are BGRA; the rasterizer produces RGBA
+            // (the accent colour came out orange before this swap).
+            for px in s.rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
         }
         window.invalidate();
         // ~60 fps cap.

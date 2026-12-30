@@ -443,8 +443,7 @@ mod tests {
     /// fallback included) instead of the host's ASCII-only overlay font.
     #[test]
     fn toast_image_is_transparent_and_draws_chinese() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/shrike-common/assets/fonts/HarmonyOS_Sans_SC.ttf");
+        let path = shrike_common::assets::path(shrike_common::assets::fonts::CJK_FILE);
         if path.is_file() {
             crate::load_cjk_font(&path);
         }
@@ -490,8 +489,7 @@ mod tests {
     /// whole, CJK anywhere) and the card grows with it.
     #[test]
     fn a_long_message_wraps_and_the_card_grows() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/shrike-common/assets/fonts/HarmonyOS_Sans_SC.ttf");
+        let path = shrike_common::assets::path(shrike_common::assets::fonts::CJK_FILE);
         if path.is_file() {
             crate::load_cjk_font(&path);
         }

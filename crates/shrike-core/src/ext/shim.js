@@ -5,6 +5,10 @@ var shrike = (function () {
   var lastActive = "";
   // shrike.onResume callbacks and the bus subscriptions: ext -> pattern -> [fn].
   var resumes = [];
+  // `shrike.srk`: the manifest text it was built from and the object (rebuilt
+  // only when the manifest changed: a module registered later shows up).
+  var srkText = null;
+  var srkMods = {};
   var busSubs = {};
   function busMatch(pattern, key) {
     if (pattern === key) return true;
@@ -323,6 +327,38 @@ var shrike = (function () {
         apps.push({ id: sid, label: text, draw: draw, ext: cur });
         __shrike_phone_app(sid, text, phoneKeyMap(options));
       }
+    },
+    // SRK modules: native capabilities the host adapter registered with Core
+    // (a game engine, a device, ...). This namespace is the only place a
+    // module's API can live — `shrike.srk.<id>.<fn>` — and it holds exactly
+    // the functions each module declared; Core checks every call against the
+    // permissions the module declared. Nothing else of a module is reachable.
+    get srk() {
+      var text;
+      try { text = __shrike_srk_modules(); } catch (e) { text = "[]"; }
+      if (text !== srkText) {
+        srkText = text;
+        srkMods = {};
+        var list;
+        try { list = JSON.parse(text); } catch (e) { list = []; }
+        for (var i = 0; i < list.length; i++) {
+          var m = list[i];
+          var api = {};
+          for (var j = 0; j < m.functions.length; j++) {
+            (function (id, fn) {
+              api[fn] = function () {
+                var args = [];
+                for (var k = 0; k < arguments.length; k++) args.push(arguments[k]);
+                var r = __shrike_srk_call(id, fn, JSON.stringify(args));
+                if (r === "" || r === undefined || r === null) return undefined;
+                try { return JSON.parse(r); } catch (e) { return r; }
+              };
+            })(m.id, m.functions[j]);
+          }
+          srkMods[m.id] = api;
+        }
+      }
+      return srkMods;
     },
     // HTTP: `fetch(url, options)` resolves on a later tick with
     // { ok, status, size, type, path, text(), json() }; a network failure or

@@ -17,8 +17,8 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 
 /// The font file (HarmonyOS Sans, variable; see `assets/fonts/README.md`).
 /// It only carries the ASCII face (342 KB): the plugin binary and the wasm
-/// preview stay small.
-pub static FONT_BYTES: &[u8] = include_bytes!("../../shrike-common/assets/fonts/HarmonyOS_Sans.ttf");
+/// preview stay small. The file is named in `shrike_common::assets::fonts`.
+pub static FONT_BYTES: &[u8] = shrike_common::assets::fonts::UI;
 
 /// The optional CJK face, loaded at run time by [`load_fallback`]: a
 /// HarmonyOS Sans SC subset (GB2312 + punctuation, ~4.4 MB) that the package

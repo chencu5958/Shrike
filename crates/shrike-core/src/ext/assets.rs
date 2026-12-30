@@ -23,14 +23,24 @@ pub(super) fn target(ui: &SharedUi, phone: &Arc<PhoneShared>) -> SharedUi {
 /// directories `stream/ textures/ patches/ overrides/` get 2 GiB. The
 /// `textures/` scanner only reads `*.dgtex`, so other files there are inert.
 pub(super) fn resolve_asset(shared: &Shared, file: &str) -> Option<std::path::PathBuf> {
+    resolve_asset_in(shared.ext_dir.as_ref()?, &shared.cur_ext, file)
+}
+
+/// [`resolve_asset`] without the runtime state: `root` is the package's
+/// `extensions/` folder, `cur_ext` the running extension (or `phone:<app>`).
+/// SRK modules resolve their files through the same rules.
+pub fn resolve_asset_in(
+    root: &std::path::Path,
+    cur_ext: &str,
+    file: &str,
+) -> Option<std::path::PathBuf> {
     // An absolute path is taken as it is: `shrike.http` reports saved files as
     // absolute paths in the package's cache folder (`textures/media/cache`).
     if std::path::Path::new(file).is_absolute() && std::path::Path::new(file).is_file() {
         return Some(std::path::PathBuf::from(file));
     }
-    let root = shared.ext_dir.as_ref()?;
     let rel = file.trim_start_matches(['/', '\\']);
-    let ext = shared.cur_ext.trim_start_matches("phone:");
+    let ext = cur_ext.trim_start_matches("phone:");
     let mut candidates = vec![
         root.join(ext).join("assets").join(rel),
         root.join(ext).join(rel),

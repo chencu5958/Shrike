@@ -1,0 +1,11 @@
+[package]
+name = "srk-abi"
+version = "0.1.0"
+edition = "2024"
+description = "The C ABI between Shrike Core and SRK module DLLs (<package>/modules/<id>/*.dll); srk_abi.h is its C / C++ spelling"
+
+[lib]
+crate-type = ["rlib"]
+
+[build-dependencies]
+cc = "1"

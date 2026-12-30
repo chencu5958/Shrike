@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 mod assets;
 mod bindings;
+pub use assets::resolve_asset_in;
 #[cfg(test)]
 mod tests;
 
@@ -246,6 +247,7 @@ impl ExtRuntime {
         storage: Arc<crate::storage::Storage>,
         open_url: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
         language: &crate::api::GameLanguage,
+        srk: crate::srk::SrkShared,
     ) -> Result<Self, ExtError> {
         let rt = Runtime::new().map_err(|e| ExtError::Engine(e.to_string()))?;
         let shared = Rc::new(RefCell::new(Shared {
@@ -267,7 +269,7 @@ impl ExtRuntime {
             })));
         }
         let ctx = Context::full(&rt).map_err(|e| ExtError::Engine(e.to_string()))?;
-        let install = ctx.with(|ctx| bindings::install(&ctx, &shared, &ui, &phone, &apps));
+        let install = ctx.with(|ctx| bindings::install(&ctx, &shared, &ui, &phone, &apps, &srk));
         install.map_err(|e| ExtError::Engine(e.to_string()))?;
 
         let _ = &apps;

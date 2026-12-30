@@ -649,6 +649,10 @@
 				];
 			},
 		},
+		// SRK modules: the browser preview has no native modules, so the
+		// namespace is empty (a bundle that calls `shrike.srk.<id>.*` must
+		// guard for that — the same as on a host that registered none).
+		srk: {},
 		// HTTP: the browser preview sends real requests through the page's
 		// fetch(), with the same Promise contract as Core's shrike.http.fetch.
 		// `save` and `onProgress` are only approximated (no file, no bytes).

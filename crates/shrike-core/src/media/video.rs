@@ -306,8 +306,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn opens_the_mp4_directly_and_decodes_full_color_frames() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/shrike-common/assets/media/testcard.mp4");
+        let p = shrike_common::assets::path(shrike_common::assets::media::TESTCARD_FILE);
         assert!(p.is_file(), "missing {}", p.display());
         let mut v = Video::open_mp4("testcard", &p.to_string_lossy()).unwrap();
         assert!(v.width >= 320 && v.height >= 200, "{}x{}", v.width, v.height);
@@ -342,8 +341,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn mp4_playback_gives_a_new_frame_every_tick() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/shrike-common/assets/media/testcard.mp4");
+        let p = shrike_common::assets::path(shrike_common::assets::media::TESTCARD_FILE);
         assert!(p.is_file(), "missing {}", p.display());
         let mut v = Video::open_mp4("testcard", &p.to_string_lossy()).unwrap();
         // The phone ticks at the game's frame rate (~15 Hz here); every tick

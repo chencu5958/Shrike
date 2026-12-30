@@ -3,7 +3,9 @@
 `HarmonyOS_Sans.ttf` is a subset of HarmonyOS Sans (variable face, weight axis
 `wght` 40–900, default 400) holding only the glyphs the rasterizer needs:
 ASCII plus `·`, `–`, `—`, `•` and `…`. It is parsed and rasterized at run time
-by `ab_glyph` (see `src/utils/font.rs`); nothing is pre-baked.
+by `ab_glyph` (see `crates/shrike-layout/src/font.rs`); nothing is pre-baked.
+The file is named once in `shrike_common::assets::fonts` (`UI_FILE` / `UI`):
+replace the file (or point the name at another face) and every crate follows.
 
 Copyright © 2021-2024 Huawei Device Co., Ltd. All Rights Reserved.
 

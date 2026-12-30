@@ -260,7 +260,15 @@ fn write_package(dir: &std::path::Path, id: &str, source: &str) -> std::path::Pa
     bundle
 }
 
+/// The testkit the extension tests load: a test-only package written in
+/// plain JS in `crates/shrike-common/assets/testkit/kestrel-ui`, so Core's
+/// tests do not depend on any shipped extension.
+fn testkit_dir() -> std::path::PathBuf {
+    shrike_common::assets::testkit()
+}
+
 mod debug_dev;
+mod srk;
 mod dispatch;
 mod extensions;
 mod pause_bus;

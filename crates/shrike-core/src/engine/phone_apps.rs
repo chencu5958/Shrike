@@ -131,6 +131,18 @@ impl<H: Host> Engine<H> {
         }
     }
 
+    /// Which raw keys are held down right now (Win32 VK codes), as the host
+    /// reports them every tick. Only an app screen that takes the phone's
+    /// keys has them (an SRK module with the `input` permission reads them);
+    /// otherwise nothing is held.
+    pub fn phone_held_keys(&mut self, held: &[u32]) {
+        if self.phone.nav_override() {
+            self.phone.set_held_keys(held);
+        } else {
+            self.phone.set_held_keys(&[]);
+        }
+    }
+
     /// Characters typed on the host keyboard for the phone apps
     /// (`shrike.phone.text()`).
     pub fn phone_typed(&mut self, text: &str) {

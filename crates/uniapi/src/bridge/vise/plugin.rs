@@ -51,6 +51,12 @@ static KEYS_DOWN: AtomicU32 = AtomicU32::new(0);
 /// whether the game's own phone navigation is overridden.
 static RAW_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
+/// Keys held down right now (Win32 VK codes, one bit per key): set on key
+/// down and cleared on key up. An app's SRK module reads it through its
+/// `input` permission (a game); unlike RAW_KEYS, which records presses, this
+/// is the state at the moment of the tick.
+static HELD_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
 /// Characters typed on the game window keyboard (US layout: letters, digits,
 /// punctuation, space, Backspace as `\u{8}`, and a lone Shift tap as
 /// [`TYPED_MODE_SWITCH`]) since the last tick: handed to Core for
@@ -163,6 +169,17 @@ pub const GAMEPLAY_BLOCK: [u32; 40] = [
 /// Record one key transition from the game window thread. Auto-repeat events
 /// are ignored, so holding F3 does not flicker the panel.
 pub fn key_event(vk: u32, down: bool, modifiers: u32) {
+    // Which keys are down right now, modifiers included (Doom's run key is
+    // Shift). Auto-repeat events do not matter: the bit is already set.
+    if vk < 256 {
+        let bit = 1u32 << (vk % 32);
+        let word = &HELD_KEYS[(vk / 32) as usize];
+        if down {
+            word.fetch_or(bit, Ordering::SeqCst);
+        } else {
+            word.fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
     if is_shift(vk) {
         if down && modifiers & VISE_KEY_MOD_REPEAT == 0 {
             SHIFT_DOWN.store(true, Ordering::SeqCst);
@@ -220,6 +237,20 @@ fn take_raw_keys() -> Vec<u32> {
     let mut out = Vec::new();
     for (i, word) in RAW_KEYS.iter().enumerate() {
         let mut bits = word.swap(0, Ordering::SeqCst);
+        while bits != 0 {
+            out.push(i as u32 * 32 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+    out
+}
+
+/// The keys held down right now (Win32 VK codes), ascending. A snapshot, not
+/// cleared: it is a level.
+fn held_keys() -> Vec<u32> {
+    let mut out = Vec::new();
+    for (i, word) in HELD_KEYS.iter().enumerate() {
+        let mut bits = word.load(Ordering::SeqCst);
         while bits != 0 {
             out.push(i as u32 * 32 + bits.trailing_zeros());
             bits &= bits - 1;
@@ -294,9 +325,12 @@ impl VisePlugin for ShrikePlugin {
         let paused = self.engine.paused();
         let vks = take_raw_keys();
         let typed = take_typed();
+        let held = held_keys();
         if !paused {
             self.engine
                 .phone_raw_keys(if on_glass { &vks } else { &[] });
+            self.engine
+                .phone_held_keys(if on_glass { &held } else { &[] });
             self.engine.phone_typed(if on_glass { &typed } else { "" });
         }
         let override_nav = self.engine.phone_nav_override();

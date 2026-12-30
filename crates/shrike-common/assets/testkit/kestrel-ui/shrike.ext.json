@@ -1,0 +1,15 @@
+{
+  "schema": "shrike.ext.v1",
+  "id": "kestrel-ui",
+  "name": "Kestrel UI Testkit",
+  "version": "0.1.0",
+  "entry": "kestrel-ui.js",
+  "author": "chencu5958",
+  "description": "Test-only extension: exercises every feature of the Kestrel UI Engine for Core's tests and the dev shim's tests",
+  "api": 1,
+  "bus": {
+    "namespace": "kestrel-ui",
+    "publish": ["kestrel-ui.tick"],
+    "expose": ["kestrel-ui.tick"]
+  }
+}

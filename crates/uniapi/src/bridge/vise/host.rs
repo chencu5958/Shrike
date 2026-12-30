@@ -401,6 +401,7 @@ impl Host for ViseHost {
             weekday: read(super::native::GET_CLOCK_DAY_OF_WEEK)? as u32,
         })
     }
+
 }
 
 /// Per-user data folder for `shrike.storage`: `%APPDATA%/Shrike` (falling

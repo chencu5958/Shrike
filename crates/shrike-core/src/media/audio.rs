@@ -512,8 +512,7 @@ mod tests {
 
     #[test]
     fn decodes_the_mp4_audio_track_directly() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/shrike-common/assets/media/testcard.mp4");
+        let p = shrike_common::assets::path(shrike_common::assets::media::TESTCARD_FILE);
         assert!(p.is_file(), "missing {}", p.display());
         let f = std::fs::File::open(&p).unwrap();
         let d = rodio::Decoder::try_from(f);

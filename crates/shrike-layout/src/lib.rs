@@ -5,7 +5,6 @@
 //! and the dev page's wasm build run exactly the same code.
 
 pub mod font;
-pub mod json;
 pub mod layout;
 
 #[cfg(target_arch = "wasm32")]

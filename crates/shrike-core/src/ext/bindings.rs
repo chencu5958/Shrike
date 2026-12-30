@@ -21,6 +21,7 @@ pub(super) fn install(
     ui: &SharedUi,
     phone: &Arc<PhoneShared>,
     apps: &Arc<crate::apps::Apps>,
+    srk: &crate::srk::SrkShared,
 ) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     {
@@ -442,6 +443,67 @@ pub(super) fn install(
         globals.set(
             "__shrike_phone_text",
             Function::new(ctx.clone(), move || -> String { phone.take_typed() })?,
+        )?;
+    }
+    // --- SRK modules (native capabilities registered by the host adapter) --
+    // `shrike.srk` is built from this manifest: module id -> function names.
+    // Core exposes nothing else of a module, and every call is checked
+    // against the permissions the module declared (see `crate::srk`).
+    {
+        let srk = srk.clone();
+        globals.set(
+            "__shrike_srk_modules",
+            Function::new(ctx.clone(), move || -> String {
+                srk.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .manifest_json()
+            })?,
+        )?;
+    }
+    {
+        let srk = srk.clone();
+        let shared = shared.clone();
+        let phone = phone.clone();
+        let ui = ui.clone();
+        let apps = apps.clone();
+        globals.set(
+            "__shrike_srk_call",
+            Function::new(
+                ctx.clone(),
+                move |id: String, func: String, args: String| -> String {
+                    // The caller's asset scope (the extension whose code is
+                    // running) and the game clock the module sees.
+                    let (assets, now) = {
+                        let s = shared.borrow();
+                        let assets = s
+                            .ext_dir
+                            .clone()
+                            .map(|root| (root, s.cur_ext.clone()));
+                        (assets, s.clock_us() as f64 / 1_000_000.0)
+                    };
+                    let mut logs = Vec::new();
+                    let out = srk
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .call(
+                            &id,
+                            &func,
+                            &args,
+                            &phone,
+                            &ui,
+                            assets,
+                            now,
+                            apps.paused(),
+                            &mut logs,
+                        );
+                    if !logs.is_empty() {
+                        // Same prefix the tick side gives them (`srk: ...`).
+                        let lines = logs.into_iter().map(|l| format!("srk: {l}"));
+                        shared.borrow_mut().logs.extend(lines);
+                    }
+                    out
+                },
+            )?,
         )?;
     }
     {

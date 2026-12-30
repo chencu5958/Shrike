@@ -9,4 +9,5 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 ab_glyph = "0.2"
+shrike-common = { path = "../shrike-common" }
 taffy = "0.9"

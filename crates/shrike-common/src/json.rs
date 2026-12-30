@@ -1,7 +1,10 @@
-//! A tiny JSON reader for extension manifests (`shrike.ext.json`).
+//! A tiny JSON reader/writer shared by every crate: extension manifests
+//! (`shrike.ext.json`), SRK manifests (`srk.json`), layout requests and SRK
+//! call arguments/results.
 //!
-//! Core has no `serde_json` dependency; manifests are small flat objects of
-//! strings, numbers, booleans, `null` and arrays, which is all this parses.
+//! Shrike has no `serde_json` dependency; these documents are small objects of
+//! strings, numbers, booleans, `null`, arrays and nested objects, which is all
+//! this parses.
 
 use std::collections::BTreeMap;
 

@@ -78,6 +78,7 @@ impl<H: Host> Engine<H> {
                 self.storage.clone(),
                 self.open_url.clone(),
                 &self.language,
+                self.srk_shared(),
             )?);
         }
         if let Some(runtime) = self.ext.as_ref() {
@@ -122,6 +123,14 @@ impl<H: Host> Engine<H> {
     /// fatal. The folder is remembered: `tick` rescans it and reloads when a
     /// file changed (hot reload).
     pub fn load_extensions_dir(&mut self, dir: &std::path::Path) -> usize {
+        // A package's SRK modules live next to its extensions: Core loads
+        // them from `<package>/modules/` itself (`Engine::load_srk_modules`).
+        if let Some(package) = dir.parent() {
+            let modules = package.join("modules");
+            if modules.is_dir() {
+                self.load_srk_modules(&modules);
+            }
+        }
         self.ext_failures = 0;
         self.telemetry.clear_extensions();
         self.apps.clear_caps();
@@ -137,6 +146,7 @@ impl<H: Host> Engine<H> {
             self.storage.clone(),
             self.open_url.clone(),
             &self.language,
+            self.srk_shared(),
         ) {
             Ok(runtime) => {
                 runtime.set_extensions_dir(dir);

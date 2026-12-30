@@ -161,82 +161,96 @@ fn a_one_off_language_answer_is_ignored_and_the_pause_menu_holds_it() {
 }
 
 #[test]
-fn loads_the_shipped_ts_extension_from_disk() {
+fn loads_the_kestrel_ui_testkit_from_disk() {
     let mut engine = Engine::new(TestHost::new());
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/shrike/extensions");
-    let count = engine.load_extensions_dir(&dir);
-    assert_eq!(
-        count, 8,
-        "expected the hello, open-url-demo, phone, phone-music, phone-test, probe, shrike-911 and showcase packages"
-    );
+    let count = engine.load_extensions_dir(&super::testkit_dir());
+    assert_eq!(count, 1, "expected the kestrel-ui testkit package");
     engine.tick(0.5);
-    let events = engine.ext_events().to_vec();
-    assert!(
-        events
-            .iter()
-            .any(|(name, payload)| name == "shrike.hello" && payload.contains("Hello World")),
-        "events: {events:?}"
-    );
     assert!(engine
         .events()
         .iter()
-        .any(|line| line.contains("hello extension loaded (TypeScript)")));
+        .any(|line| line.contains("extension kestrel-ui v0.1.0 loaded")));
     let t = engine.telemetry();
     let names: Vec<&str> = t.exts.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["hello", "open-url-demo", "phone", "phone-music", "phone-test", "probe", "showcase", "shrike-911"]
-    );
+    assert_eq!(names, vec!["kestrel-ui"]);
     assert!(t.exts.iter().all(|e| e.error.is_none() && e.version == "0.1.0"));
-    assert!(engine
-        .events()
-        .iter()
-        .any(|line| line.contains("extension phone v0.1.0 loaded")));
-    // shrike-911 publishes its (mock) call state on the bus; `shrike.*` is on
-    // the whitelist the outside world may read.
-    let call = engine
-        .apps()
-        .get_external("shrike.911.call")
-        .expect("shrike.911.call topic");
-    assert!(call.contains("\"from\":\"shrike-911\""), "{call}");
-    assert!(call.contains("\"state\":\"idle\""), "{call}");
-    assert_eq!(
-        t.listeners, 4,
-        "probe ticks; phone-test ticks to stop its video audio when the phone is put away; phone-music ticks to follow its song and publish it on the bus; shrike-911 runs its mock ETA clock"
-    );
-    let frames = t
+    assert_eq!(t.listeners, 1, "the testkit has one tick listener");
+    let ticks = t
         .metrics
         .iter()
-        .find(|m| m.section == "probe" && m.name == "frames")
-        .expect("probe publishes frames");
-    assert_eq!(frames.value, 1.0);
-    assert!(t.samples[0]
-        .spans
+        .find(|m| m.section == "kestrel-ui" && m.name == "ticks")
+        .expect("the testkit publishes its tick count");
+    assert_eq!(ticks.value, 1.0, "one tick has run");
+    assert!(t
+        .samples
         .iter()
-        .any(|s| s.name == "probe.work" && s.depth == 3));
+        .any(|s| s.spans.iter().any(|sp| sp.name == "kestrel-ui.tick" && sp.depth == 3)));
+    // The testkit publishes its tick on the bus; its manifest exposes the
+    // topic, so the outside world may read it.
+    let tick = engine
+        .apps()
+        .get_external("kestrel-ui.tick")
+        .expect("kestrel-ui.tick topic");
+    assert!(tick.contains("\"from\":\"kestrel-ui\""), "{tick}");
+    assert!(tick.contains("\"ticks\":1"), "{tick}");
 
-    // The shipped phone apps: phone-test put its tile on the home grid,
-    // and Core's own tile opens the phone app's screen on the display.
+    // The testkit puts one tile on the home grid; tapping it opens the app on
+    // the phone display, which draws its first page (KESTREL UI).
     engine.tick(0.1);
-    assert_eq!(
-        engine.host().tile_labels(),
-        vec!["Open URL Demo", "网易云音乐", "Phone Test (TS)", "Showcase", "Shrike 911"]
-    );
+    assert_eq!(engine.host().tile_labels(), vec!["Kestrel UI"]);
     engine
         .host_mut()
         .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
-    engine.phone_tapped();
+    engine.host_mut().tap_tile("shrike_kestrel_ui");
     engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("kestrel-ui"));
     assert!(engine.phone_glass_live());
     let glass = engine.phone_glass();
     let g = glass.lock().unwrap();
+    let texts: Vec<&str> = g
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            ui::DrawCmd::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"KESTREL UI"), "page 0 is drawn: {texts:?}");
+    assert!(texts.contains(&"page 1/5"), "page 0 is drawn: {texts:?}");
+    assert!(texts.contains(&"viewport 690x1206"), "{texts:?}");
     assert!(
-        g.cmds
-            .iter()
-            .any(|c| matches!(c, ui::DrawCmd::Text { text, .. } if text == "Shrike Core (TS)")),
-        "the phone app draws its screen on the phone display"
+        texts.iter().any(|t| t.starts_with("layout ") && !t.ends_with("-1")),
+        "the layout engine ran: {texts:?}"
     );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Rect { rounding, .. } if *rounding == 24.0)),
+        "the rounded rect is on the display"
+    );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::RectOutline { thickness, .. } if *thickness == 3.0)),
+        "the outline is on the display"
+    );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Line { .. })),
+        "the line is on the display"
+    );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::GradientRect { direction, rounding, .. } if *direction == 0 && *rounding == 12.0)),
+        "the left to right gradient is on the display"
+    );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::GradientRect { direction, .. } if *direction == 1)),
+        "the top to bottom gradient is on the display"
+    );
+    assert!(
+        g.cmds.iter().any(|c| matches!(c, ui::DrawCmd::Text { text, max_width, .. } if text.starts_with("text that is cut") && *max_width == 240.0)),
+        "the textMax carries its max width"
+    );
+    // Release the display before the next tick: the tick locks it again.
+    drop(g);
+    // Opening the app raised a toast; it stays up for its own time.
+    engine.tick(0.1);
+    assert_eq!(engine.toast.as_ref().map(|t| t.text.as_str()), Some("Kestrel UI: opened"));
 }
 
 #[test]

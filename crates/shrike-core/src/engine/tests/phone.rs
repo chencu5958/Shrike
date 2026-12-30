@@ -277,34 +277,19 @@ fn phone_text_focus_is_claimed_by_the_app_and_cleared_when_it_leaves() {
 }
 
 #[test]
-fn the_shipped_music_app_takes_typed_pinyin_on_its_search_tab() {
+fn a_phone_app_takes_typed_text_on_its_text_page_and_accept_searches_it() {
     let mut engine = Engine::new(TestHost::new());
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/shrike/extensions");
-    assert_eq!(engine.load_extensions_dir(&dir), 8);
+    assert_eq!(
+        engine.load_extensions_dir(&super::testkit_dir()),
+        1,
+        "the kestrel-ui testkit"
+    );
     engine.tick(0.5);
     engine.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
-    engine.host_mut().tap_tile("shrike_music");
+    engine.host_mut().tap_tile("shrike_kestrel_ui");
     engine.tick(0.1);
-    assert_eq!(engine.phone_active().as_deref(), Some("music"));
-    assert!(
-        engine
-            .events()
-            .iter()
-            .any(|l| l.contains("phone music: open 690x1206 view=home")),
-        "the app drew its home screen: {:?}",
-        &engine.events()[engine.events().len().saturating_sub(8)..]
-    );
-    assert!(!engine.phone_text_focused(), "the home tab has no text field");
-
-    // right: to the search tab, a text field
-    engine.phone_raw_keys(&[0x27]);
-    engine.tick(0.1);
-    assert!(engine.phone_text_focused(), "the search tab claims the keyboard");
-    // A Backspace in the field edits text; the host keeps it off the Back event.
-    let bs = char::from(8u8).to_string();
-    engine.phone_typed(&(bs + "zhoujielun"));
-    engine.tick(0.1);
+    assert_eq!(engine.phone_active().as_deref(), Some("kestrel-ui"));
+    assert!(!engine.phone_text_focused(), "page 0 has no text field");
     let texts = |engine: &Engine<TestHost>| -> Vec<String> {
         let glass = engine.phone_glass();
         let g = glass.lock().unwrap();
@@ -317,26 +302,90 @@ fn the_shipped_music_app_takes_typed_pinyin_on_its_search_tab() {
             .collect()
     };
     let shown = texts(&engine);
+    assert!(shown.iter().any(|t| t == "KESTREL UI"), "{shown:?}");
+
+    // right: the clip page, then the video page (the app opened clip.bin when
+    // it was launched; the frame is drawn with videoFrame)
+    engine.phone_raw_keys(&[0x27]);
+    engine.tick(0.1);
+    let shown = texts(&engine);
+    assert!(shown.iter().any(|t| t == "CLIP"), "{shown:?}");
+    {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        let clip = g
+            .cmds
+            .iter()
+            .position(|c| matches!(c, ui::DrawCmd::PushClip { .. }))
+            .expect("clip / unclip around the rect and the text");
+        assert!(g.cmds[clip + 1..]
+            .iter()
+            .any(|c| matches!(c, ui::DrawCmd::PopClip)));
+        assert!(
+            g.cmds
+                .iter()
+                .any(|c| matches!(c, ui::DrawCmd::Image { id, .. } if *id == crate::video::image_id("dot"))),
+            "the picture dot.png was decoded and uploaded"
+        );
+    }
+
+    engine.phone_raw_keys(&[0x27]);
+    engine.tick(0.1);
+    let shown = texts(&engine);
+    assert!(shown.iter().any(|t| t == "VIDEO"), "{shown:?}");
     assert!(
-        shown.iter().any(|t| t.contains("周杰伦")),
-        "the candidate bar offers the name: {shown:?}"
+        shown.iter().any(|t| t.starts_with("frame ") && t.ends_with("/2 PLAYING")),
+        "the video handle reports its state: {shown:?}"
     );
+    {
+        let glass = engine.phone_glass();
+        let g = glass.lock().unwrap();
+        assert!(
+            g.cmds
+                .iter()
+                .any(|c| matches!(c, ui::DrawCmd::Image { id, .. } if *id == crate::video::image_id("clip"))),
+            "the video frame is drawn on the display"
+        );
+    }
+
+    // right: the TEXT page, a text field
+    engine.phone_raw_keys(&[0x27]);
+    engine.tick(0.1);
+    assert!(engine.phone_text_focused(), "the text page claims the keyboard");
+    let shown = texts(&engine);
+    assert!(shown.iter().any(|t| t == "TEXT"), "{shown:?}");
+    assert!(shown.iter().any(|t| t == "type here"), "an empty field shows its placeholder: {shown:?}");
+    // A Backspace in the field edits text; the host keeps it off the Back event.
+    // A lone Shift (U+0001) is not text and is dropped.
+    let bs = char::from(8u8).to_string();
+    engine.phone_typed(&(bs + "kestrel" + &char::from(1u8).to_string()));
+    engine.tick(0.1);
+    let shown = texts(&engine);
+    assert!(shown.iter().any(|t| t == "kestrel"), "the field shows what was typed: {shown:?}");
     assert!(
         !engine.events().iter().any(|l| l.contains("phone screen: draw")),
         "the draw callback stayed inside the tick budget: {:?}",
         &engine.events()[engine.events().len().saturating_sub(6)..]
     );
 
-    // 1 picks the candidate into the box; accept searches it
-    engine.phone_typed("1");
-    engine.tick(0.1);
+    // accept searches the text in the field
     engine.phone_raw_keys(&[0x0D]);
     engine.tick(0.1);
     let shown = texts(&engine);
     assert!(
-        shown.iter().any(|t| t.contains("搜索 · 周杰伦")),
-        "the search went out with the Chinese word: {shown:?}"
+        shown.iter().any(|t| t.contains("search \u{b7} kestrel")),
+        "the search went out with the typed word: {shown:?}"
     );
+
+    // right: the LIVE page; it moves every tick
+    engine.phone_raw_keys(&[0x27]);
+    engine.tick(0.1);
+    let a = texts(&engine);
+    assert!(a.iter().any(|t| t == "LIVE"), "{a:?}");
+    engine.tick(0.1);
+    let b = texts(&engine);
+    assert_ne!(a, b, "the live page animates: {a:?} / {b:?}");
+    assert!(!engine.phone_text_focused(), "the live page does not claim the keyboard");
 }
 
 #[test]
