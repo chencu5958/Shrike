@@ -220,6 +220,14 @@ var shrike = (function () {
       textMax: function (x, y, t, size, r, g, b, a, align, weight, maxWidth) {
         __shrike_ui_text_max([x, y, size, r, g, b, a, align || 0, weight || 0, maxWidth || 0], String(t));
       },
+      // A whole frame of draw ops in one call: `nums` is a flat list of
+      // numbers, each op starting with its code (see the binding
+      // `__shrike_ui_batch` for the layout), `texts` the strings the text
+      // ops need in order. Same result as the individual calls, one FFI call
+      // and one lock instead of one per op.
+      batch: function (nums, texts) {
+        __shrike_ui_batch(nums, texts || []);
+      },
       viewport: function () { return __shrike_ui_viewport(); },
       // A frame of an open video (`shrike.phone.video(id, file)`): the frame
       // for the current time is uploaded to the display only when it changes.

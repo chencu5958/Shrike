@@ -730,14 +730,21 @@ fn a_throwing_app_draw_keeps_the_last_good_frame_and_degrades_the_app() {
             .cmds
             .len()
     };
-    // The engine clears the glass frame at the start of every tick.
+    // The engine starts the glass frame at the start of every tick and
+    // publishes it afterwards.
     let tick = |ext: &ExtRuntime, phone: &PhoneShared| {
         phone
             .glass_frame()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        ext.phone_tick()
+            .begin();
+        let ok = ext.phone_tick();
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit();
+        ok
     };
 
     phone.set_active("flaky");
@@ -785,4 +792,134 @@ fn a_throwing_app_draw_keeps_the_last_good_frame_and_degrades_the_app() {
     assert!(tick(&ext, &phone));
     assert_eq!(glass_len(&phone), 1, "the other app still draws");
     assert!(ext.take_logs().is_empty());
+}
+
+fn app_frame(source: &str) -> Vec<crate::ui::DrawCmd> {
+    let phone = Arc::new(PhoneShared::new());
+    let ext = ExtRuntime::new(
+        crate::ui::shared(),
+        phone.clone(),
+        Arc::new(crate::apps::Apps::new()),
+        Arc::new(crate::storage::Storage::new(
+            std::env::temp_dir().join("shrike-ext-batch-storage"),
+        )),
+        Some(Arc::new(|url: &str| url.starts_with("https://"))),
+        &crate::api::GameLanguage::english(),
+        crate::srk::SrkRegistry::new_shared(),
+    )
+    .unwrap();
+    ext.load("b", source).unwrap();
+    let _ = ext.take_logs();
+    phone.set_active("b");
+    assert!(ext.phone_tick(), "{:?}", ext.take_logs());
+    phone
+        .glass_frame()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cmds
+        .clone()
+}
+
+#[test]
+fn a_batched_frame_is_the_same_draw_list_as_the_individual_calls() {
+    let one = app_frame(
+        r#"
+        shrike.phone.app("b", "B", function (w, h) {
+          shrike.ui.rect(10, 20, 30, 40, 0.1, 0.2, 0.3, 0.4, 6);
+          shrike.ui.rectOutline(1, 2, 3, 4, 0.5, 0.6, 0.7, 0.8, 5, 2);
+          shrike.ui.line(1, 1, 9, 9, 1, 0, 0, 1, 3);
+          shrike.ui.gradient(0, 0, 100, 50, 0.1, 0.2, 0.3, 1, 0.4, 0.5, 0.6, 0.5, 1, 8);
+          shrike.ui.clip(0, 0, 50, 50);
+          shrike.ui.text(5, 6, "hello", 12, 1, 1, 1, 1, 1, 2);
+          shrike.ui.textMax(5, 6, "long text", 12, 1, 1, 1, 1, 0, 1, 40);
+          shrike.ui.unclip();
+        });
+        "#,
+    );
+    let batched = app_frame(
+        r#"
+        shrike.phone.app("b", "B", function (w, h) {
+          shrike.ui.batch(
+            [0, 10, 20, 30, 40, 0.1, 0.2, 0.3, 0.4, 6,
+             1, 1, 2, 3, 4, 0.5, 0.6, 0.7, 0.8, 5, 2,
+             2, 1, 1, 9, 9, 1, 0, 0, 1, 3,
+             3, 0, 0, 100, 50, 0.1, 0.2, 0.3, 1, 0.4, 0.5, 0.6, 0.5, 1, 8,
+             4, 0, 0, 50, 50,
+             6, 5, 6, 12, 1, 1, 1, 1, 1, 2,
+             7, 5, 6, 12, 1, 1, 1, 1, 0, 1, 40,
+             5],
+            ["hello", "long text"]);
+        });
+        "#,
+    );
+    assert_eq!(one.len(), 8, "{one:?}");
+    assert_eq!(one, batched);
+    // A truncated op stops the batch: nothing after it is drawn.
+    let cut = app_frame(
+        r#"
+        shrike.phone.app("b", "B", function (w, h) {
+          shrike.ui.batch([0, 0, 0, 10, 10, 1, 0, 0, 1, 0, 6, 1, 1], []);
+        });
+        "#,
+    );
+    assert_eq!(cut.len(), 1, "the complete rect, then stop: {cut:?}");
+}
+
+#[test]
+fn a_failing_draw_of_another_app_goes_home_instead_of_keeping_the_previous_frame() {
+    let phone = Arc::new(PhoneShared::new());
+    let ext = ExtRuntime::new(
+        crate::ui::shared(),
+        phone.clone(),
+        Arc::new(crate::apps::Apps::new()),
+        Arc::new(crate::storage::Storage::new(
+            std::env::temp_dir().join("shrike-ext-fail-switch-storage"),
+        )),
+        Some(Arc::new(|url: &str| url.starts_with("https://"))),
+        &crate::api::GameLanguage::english(),
+        crate::srk::SrkRegistry::new_shared(),
+    )
+    .unwrap();
+    ext.load(
+        "good",
+        r#"shrike.phone.app("good", "Good", function () { shrike.ui.rect(0, 0, 10, 10, 0, 1, 0, 1, 0); });"#,
+    )
+    .unwrap();
+    ext.load(
+        "bad",
+        r#"shrike.phone.app("bad", "Bad", function () { throw new Error("nope"); });"#,
+    )
+    .unwrap();
+    let _ = ext.take_logs();
+    let tick = |ext: &ExtRuntime, phone: &PhoneShared| {
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin();
+        let ok = ext.phone_tick();
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit();
+        ok
+    };
+    let len = |phone: &PhoneShared| {
+        phone
+            .glass_frame()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cmds
+            .len()
+    };
+    phone.set_active("good");
+    assert!(tick(&ext, &phone));
+    assert_eq!(len(&phone), 1);
+    // Switching to an app whose first draw throws: the previous app's frame
+    // must not stay on the glass.
+    phone.set_active("bad");
+    assert!(!tick(&ext, &phone));
+    assert_eq!(len(&phone), 0, "another app's frame is not the failed app's last good frame");
+    assert_eq!(phone.active().as_deref(), Some("bad"), "the screen stays open for the retry");
 }

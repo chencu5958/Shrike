@@ -332,6 +332,127 @@ pub(super) fn install(
             })?,
         )?;
     }
+    // A whole frame of draw ops in one call (`shrike.ui.batch`): a flat list
+    // of numbers with an op code in front of each op's arguments, plus the
+    // texts in the order the text ops need them. One FFI call, one lock, one
+    // Vec for the numbers — the per-op path allocates an array and a Vec and
+    // takes the lock again for every single op.
+    //
+    // Codes: 0 rect (x y w h r g b a rounding), 1 outline (x y w h r g b a
+    // rounding thickness), 2 line (x1 y1 x2 y2 r g b a thickness), 3
+    // gradient (x y w h r0 g0 b0 a0 r1 g1 b1 a1 dir rounding), 4 clip (x y w
+    // h), 5 unclip, 6 text (x y size r g b a align weight + next text), 7
+    // text_max (x y size r g b a align weight maxWidth + next text).
+    {
+        let ui = ui.clone();
+        let phone = phone.clone();
+        globals.set(
+            "__shrike_ui_batch",
+            Function::new(
+                ctx.clone(),
+                move |nums: Vec<f64>, texts: Vec<String>| {
+                    let ui = target(&ui, &phone);
+                    let mut frame = ui.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = nums.len();
+                    let f = |i: usize| nums.get(i).copied().unwrap_or(0.0) as f32;
+                    let mut i = 0usize;
+                    let mut t = 0usize;
+                    while i < n {
+                        let code = nums[i] as i32;
+                        i += 1;
+                        match code {
+                            0 if i + 9 <= n => {
+                                frame.rect(
+                                    f(i),
+                                    f(i + 1),
+                                    f(i + 2),
+                                    f(i + 3),
+                                    Color::rgba(f(i + 4), f(i + 5), f(i + 6), f(i + 7)),
+                                    f(i + 8),
+                                );
+                                i += 9;
+                            }
+                            1 if i + 10 <= n => {
+                                frame.rect_outline(
+                                    f(i),
+                                    f(i + 1),
+                                    f(i + 2),
+                                    f(i + 3),
+                                    Color::rgba(f(i + 4), f(i + 5), f(i + 6), f(i + 7)),
+                                    f(i + 8),
+                                    f(i + 9),
+                                );
+                                i += 10;
+                            }
+                            2 if i + 9 <= n => {
+                                frame.line(
+                                    f(i),
+                                    f(i + 1),
+                                    f(i + 2),
+                                    f(i + 3),
+                                    Color::rgba(f(i + 4), f(i + 5), f(i + 6), f(i + 7)),
+                                    f(i + 8),
+                                );
+                                i += 9;
+                            }
+                            3 if i + 14 <= n => {
+                                frame.gradient_rect(
+                                    f(i),
+                                    f(i + 1),
+                                    f(i + 2),
+                                    f(i + 3),
+                                    Color::rgba(f(i + 4), f(i + 5), f(i + 6), f(i + 7)),
+                                    Color::rgba(f(i + 8), f(i + 9), f(i + 10), f(i + 11)),
+                                    nums[i + 12] as i32,
+                                    f(i + 13),
+                                );
+                                i += 14;
+                            }
+                            4 if i + 4 <= n => {
+                                frame.push_clip(f(i), f(i + 1), f(i + 2), f(i + 3));
+                                i += 4;
+                            }
+                            5 => frame.pop_clip(),
+                            6 if i + 9 <= n => {
+                                if let Some(text) = texts.get(t) {
+                                    frame.text(
+                                        f(i),
+                                        f(i + 1),
+                                        text.clone(),
+                                        f(i + 2),
+                                        Color::rgba(f(i + 3), f(i + 4), f(i + 5), f(i + 6)),
+                                        nums[i + 7] as i32,
+                                        nums[i + 8] as i32,
+                                    );
+                                }
+                                t += 1;
+                                i += 9;
+                            }
+                            7 if i + 10 <= n => {
+                                if let Some(text) = texts.get(t) {
+                                    frame.text_max(
+                                        f(i),
+                                        f(i + 1),
+                                        text.clone(),
+                                        f(i + 2),
+                                        Color::rgba(f(i + 3), f(i + 4), f(i + 5), f(i + 6)),
+                                        nums[i + 7] as i32,
+                                        nums[i + 8] as i32,
+                                        f(i + 9),
+                                    );
+                                }
+                                t += 1;
+                                i += 10;
+                            }
+                            // A truncated or unknown op: stop (the rest of
+                            // the buffer cannot be trusted to line up).
+                            _ => break,
+                        }
+                    }
+                },
+            )?,
+        )?;
+    }
     {
         globals.set(
             "__shrike_ui_layout",

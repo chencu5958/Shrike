@@ -26,7 +26,7 @@
 
 use crate::debug::{Metric, Note, Span};
 use crate::phone::PhoneShared;
-use crate::ui::{Color, DrawCmd, SharedUi};
+use crate::ui::{Color, SharedUi};
 use rquickjs::{Context, Function, Runtime, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -139,10 +139,11 @@ struct Shared {
     /// True when the phone app's draw failed this tick (the last good frame
     /// is put back on the glass instead of a half-drawn one).
     draw_failed: bool,
-    /// The last phone glass frame that drew without failing (its commands
-    /// only: the images stay in the frame) and the app it belonged to.
-    last_good: Vec<DrawCmd>,
-    last_good_app: String,
+    /// The app whose screen is the glass's published frame (empty: nothing is
+    /// up). A failed draw of that same app leaves the published frame on the
+    /// glass — the frame being built is thrown away — so no second copy of
+    /// the frame is kept around; a failed draw of another app goes home.
+    glass_app: String,
 }
 
 /// What a `shrike.ui.picture` id was decoded from (re-decode only on change).
@@ -536,19 +537,22 @@ impl ExtRuntime {
             let mut s = self.shared.borrow_mut();
             // The frame being built (the published one when phone_tick runs
             // outside a tick, e.g. in tests).
-            let cmds = frame.cmds_mut();
             if failed {
-                if s.last_good_app == active && !s.last_good.is_empty() {
-                    *cmds = s.last_good.clone();
+                if !active.is_empty() && s.glass_app == active {
+                    // Same app as the published frame: throw the half-drawn
+                    // frame away, the published one (its last good frame)
+                    // stays on the glass.
+                    frame.discard();
                 } else {
-                    cmds.clear();
+                    // Another app's frame (or nothing) is published: go home.
+                    frame.clear();
+                    frame.commit();
+                    s.glass_app.clear();
                 }
-            } else if cmds.is_empty() {
-                s.last_good.clear();
-                s.last_good_app.clear();
+            } else if frame.cmds_mut().is_empty() {
+                s.glass_app.clear();
             } else {
-                s.last_good = cmds.clone();
-                s.last_good_app = active;
+                s.glass_app = active;
             }
         }
         self.end();

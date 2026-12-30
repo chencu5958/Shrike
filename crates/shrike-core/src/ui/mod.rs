@@ -173,6 +173,18 @@ impl UiFrame {
         self.building = false;
     }
 
+    /// Throw away the frame being built ([`UiFrame::begin`] without
+    /// [`UiFrame::commit`]): the published list stays the last complete frame.
+    /// A failed app draw keeps its previous frame on the glass this way
+    /// without keeping a second copy of it around.
+    pub fn discard(&mut self) {
+        if !self.building {
+            return;
+        }
+        self.back.clear();
+        self.building = false;
+    }
+
     /// The commands being built: the back buffer while a frame is being built
     /// (`begin` without `commit`), otherwise the published list.
     pub fn cmds_mut(&mut self) -> &mut Vec<DrawCmd> {
