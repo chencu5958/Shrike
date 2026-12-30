@@ -1,7 +1,7 @@
-// Dev page logic: shows the frames the running game sends over SSE (the phone
-// app screen and the overlay) and drives the two dev switches: whether the
-// in-game phone mirrors the app screen, and whether the browser takes over
-// the audio.
+// Dev page logic: shows the frames the running game sends (the phone app
+// screen over the binary /phone.stream, the overlay over SSE) and drives the
+// two dev switches: whether the in-game phone mirrors the app screen, and
+// whether the browser takes over the audio.
 (function () {
 	const phoneCanvas = document.getElementById("phone");
 	const liveCanvas = document.getElementById("live");
@@ -43,26 +43,28 @@
 		}
 	}
 
-	// --- images of the phone frame: id -> { serial, canvas } ---
+	// --- images of the phone frame: id -> { serial, bmp } ---
+	// They arrive inside the frame packets of /phone.stream (JPEG for video
+	// frames, PNG for the rest); createImageBitmap decodes them off the main
+	// thread. A newer serial never gets replaced by an older decode.
 
 	const images = new Map();
-	const loading = new Set();
 
-	function requestImage(id, serial, w, h) {
-		if (loading.has(id)) return;
-		loading.add(id);
-		fetch(`/phone/image?id=${encodeURIComponent(id)}&serial=${serial}`)
-			.then((r) => (r.ok ? r.arrayBuffer() : null))
-			.then((buf) => {
-				if (!buf || buf.byteLength !== w * h * 4) return;
-				const c = document.createElement("canvas");
-				c.width = w;
-				c.height = h;
-				c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0);
-				images.set(id, { serial, canvas: c });
+	function takeImage(id, serial, bytes, enc) {
+		const cur = images.get(id);
+		if (cur && cur.serial >= serial) return;
+		const type = enc === "jpg" ? "image/jpeg" : "image/png";
+		createImageBitmap(new Blob([bytes], { type }))
+			.then((bmp) => {
+				const prev = images.get(id);
+				if (prev && prev.serial >= serial) {
+					bmp.close();
+					return;
+				}
+				if (prev && prev.bmp) prev.bmp.close();
+				images.set(id, { serial, bmp });
 			})
-			.catch(() => {})
-			.finally(() => loading.delete(id));
+			.catch(() => {});
 	}
 
 	// --- ops renderer: the same op list the game replays on its overlay ---
@@ -156,7 +158,7 @@
 					if (!img) break;
 					ctx.globalAlpha = Math.max(0, Math.min(1, o.a === undefined ? 1 : o.a));
 					ctx.imageSmoothingEnabled = true;
-					ctx.drawImage(img.canvas, o.x, o.y, o.w, o.h);
+					ctx.drawImage(img.bmp, o.x, o.y, o.w, o.h);
 					ctx.globalAlpha = 1;
 					break;
 				}
@@ -304,11 +306,68 @@
 		}
 		setAspect(phoneCanvas, 690, 1206);
 		requestAnimationFrame(frame);
+		phoneStream();
+	}
+
+	// --- phone stream: the game's phone display at its own tick rate ---
+	// /phone.stream is one binary stream of chunked packets (see dev/mod.rs):
+	// u32 total, u32 json_len, JSON (w, h, live, active, ops, images), then
+	// the image bytes it lists. Images travel once per serial; video frames
+	// are JPEG, everything else PNG.
+
+	function takePhonePacket(payload) {
+		const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+		const jsonLen = view.getUint32(4, true);
+		const data = JSON.parse(new TextDecoder().decode(payload.subarray(8, 8 + jsonLen)));
+		phoneOps = data.ops;
+		phoneActive = data.active || "";
+		phoneLive = !!data.live;
+		if (data.w > 0 && data.h > 0) {
+			phoneSize = [data.w, data.h];
+			setAspect(phoneCanvas, data.w, data.h);
+		}
+		let at = 8 + jsonLen;
+		for (const img of data.images || []) {
+			takeImage(String(img.id), img.serial, payload.subarray(at, at + img.len), img.enc);
+			at += img.len;
+		}
+	}
+
+	async function phoneStream() {
+		for (;;) {
+			try {
+				const res = await fetch("/phone.stream", { cache: "no-store" });
+				if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+				setStatus("connected");
+				const reader = res.body.getReader();
+				let buf = new Uint8Array(0);
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					if (!value || !value.length) continue;
+					const next = new Uint8Array(buf.length + value.length);
+					next.set(buf, 0);
+					next.set(value, buf.length);
+					buf = next;
+					let off = 0;
+					while (buf.length - off >= 8) {
+						const head = new DataView(buf.buffer, buf.byteOffset + off, 8);
+						const total = head.getUint32(0, true);
+						if (buf.length - off < 8 + total) break;
+						takePhonePacket(buf.subarray(off, off + 8 + total));
+						off += 8 + total;
+					}
+					if (off > 0) buf = buf.slice(off);
+				}
+			} catch (e) {
+				// The game stopped or the page lost the server: retry shortly.
+			}
+			setStatus("reconnecting...");
+			await new Promise((r) => setTimeout(r, 1000));
+		}
 	}
 
 	const events = new EventSource("/events");
-	events.onopen = () => setStatus("connected");
-	events.onerror = () => setStatus("reconnecting...");
 	events.addEventListener("reload", () => location.reload());
 	events.addEventListener("state", (ev) => renderState(JSON.parse(ev.data)));
 	events.addEventListener("frame", (ev) => {
@@ -317,21 +376,6 @@
 		if (data.w > 0 && data.h > 0) {
 			liveSize = [data.w, data.h];
 			setAspect(liveCanvas, data.w, data.h);
-		}
-	});
-	events.addEventListener("phone", (ev) => {
-		const data = JSON.parse(ev.data);
-		phoneOps = data.ops;
-		phoneActive = data.active || "";
-		phoneLive = !!data.live;
-		if (data.w > 0 && data.h > 0) {
-			phoneSize = [data.w, data.h];
-			setAspect(phoneCanvas, data.w, data.h);
-		}
-		for (const img of data.images || []) {
-			const id = String(img.id);
-			const cached = images.get(id);
-			if (!cached || cached.serial !== img.serial) requestImage(id, img.serial, img.w, img.h);
 		}
 	});
 	events.addEventListener("audio", (ev) => syncAudio(JSON.parse(ev.data)));

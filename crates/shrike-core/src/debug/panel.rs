@@ -39,11 +39,12 @@ pub fn draw(frame: &mut UiFrame, t: &Telemetry, view: &DebugView) {
     if vw <= 0.0 || vh <= 0.0 {
         return;
     }
-    let first = frame.cmds.len();
+    let first = frame.cmds_mut().len();
     draw_panel(frame, t, view);
     let k = ((vw - 2.0 * X) / W).min((vh - 2.0 * Y) / H).min(1.0);
     if k < 0.999 {
-        scale_cmds(&mut frame.cmds[first..], k);
+        let cmds = frame.cmds_mut();
+        scale_cmds(&mut cmds[first..], k);
     }
 }
 

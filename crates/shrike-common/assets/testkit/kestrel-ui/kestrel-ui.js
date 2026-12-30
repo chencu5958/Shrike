@@ -1,7 +1,7 @@
 // Kestrel UI testkit - a test-only extension written in plain JS (no build
 // step). It is the fixture the tests load instead of a shipped extension:
 // Core's engine tests (crates/shrike-core/src/engine/tests) and the dev
-// shim's tests (packages/shrike/sdk/shim.test.mjs) boot this one bundle and
+// shim's tests (extensions/sdk/shim.test.mjs) boot this one bundle and
 // check what the UI engine does with it. Every feature the engine draws has
 // a place here:
 //

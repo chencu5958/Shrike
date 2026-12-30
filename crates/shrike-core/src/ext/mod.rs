@@ -534,17 +534,20 @@ impl ExtRuntime {
         {
             let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
             let mut s = self.shared.borrow_mut();
+            // The frame being built (the published one when phone_tick runs
+            // outside a tick, e.g. in tests).
+            let cmds = frame.cmds_mut();
             if failed {
                 if s.last_good_app == active && !s.last_good.is_empty() {
-                    frame.cmds = s.last_good.clone();
+                    *cmds = s.last_good.clone();
                 } else {
-                    frame.cmds.clear();
+                    cmds.clear();
                 }
-            } else if frame.cmds.is_empty() {
+            } else if cmds.is_empty() {
                 s.last_good.clear();
                 s.last_good_app.clear();
             } else {
-                s.last_good = frame.cmds.clone();
+                s.last_good = cmds.clone();
                 s.last_good_app = active;
             }
         }

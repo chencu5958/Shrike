@@ -138,7 +138,14 @@ pub enum DrawCmd {
 pub struct UiFrame {
     pub width: f32,
     pub height: f32,
+    /// The last complete frame. Readers (the host's overlay, the phone
+    /// display, the dev server) only ever see this list: a frame being built
+    /// lives in `back` until [`UiFrame::commit`] swaps it in, so nobody can
+    /// catch a half-drawn frame or an emptied one.
     pub cmds: Vec<DrawCmd>,
+    /// The frame being built between [`UiFrame::begin`] and `commit`.
+    pub(crate) back: Vec<DrawCmd>,
+    pub(crate) building: bool,
     /// Registered images (persist across frames; see [`UiFrame::upload_image`]).
     pub images: Vec<ImageUpload>,
     /// Bumped on every image change so the host only re-reads the list then.
@@ -146,13 +153,47 @@ pub struct UiFrame {
 }
 
 impl UiFrame {
-    /// Clear the per-frame commands. Uploaded images stay.
+    /// Start building a frame: draw calls go to a private buffer and the
+    /// published [`UiFrame::cmds`] stays the last complete frame until
+    /// [`UiFrame::commit`]. Uploaded images stay.
+    pub fn begin(&mut self) {
+        debug_assert!(!self.building, "UiFrame::begin without commit");
+        self.back.clear();
+        self.building = true;
+    }
+
+    /// Publish the frame [`UiFrame::begin`] built, in one step: readers see
+    /// either the previous complete frame or this one, never a mix.
+    pub fn commit(&mut self) {
+        if !self.building {
+            return;
+        }
+        std::mem::swap(&mut self.cmds, &mut self.back);
+        self.back.clear();
+        self.building = false;
+    }
+
+    /// The commands being built: the back buffer while a frame is being built
+    /// (`begin` without `commit`), otherwise the published list.
+    pub fn cmds_mut(&mut self) -> &mut Vec<DrawCmd> {
+        if self.building {
+            &mut self.back
+        } else {
+            &mut self.cmds
+        }
+    }
+
+    fn push(&mut self, cmd: DrawCmd) {
+        self.cmds_mut().push(cmd);
+    }
+
+    /// Clear the per-frame commands being built. Uploaded images stay.
     pub fn clear(&mut self) {
-        self.cmds.clear();
+        self.cmds_mut().clear();
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, rounding: f32) {
-        self.cmds.push(DrawCmd::Rect {
+        self.push(DrawCmd::Rect {
             x,
             y,
             w,
@@ -172,7 +213,7 @@ impl UiFrame {
         rounding: f32,
         thickness: f32,
     ) {
-        self.cmds.push(DrawCmd::RectOutline {
+        self.push(DrawCmd::RectOutline {
             x,
             y,
             w,
@@ -192,7 +233,7 @@ impl UiFrame {
         color: Color,
         thickness: f32,
     ) {
-        self.cmds.push(DrawCmd::Line {
+        self.push(DrawCmd::Line {
             x1,
             y1,
             x2,
@@ -213,7 +254,7 @@ impl UiFrame {
         direction: i32,
         rounding: f32,
     ) {
-        self.cmds.push(DrawCmd::GradientRect {
+        self.push(DrawCmd::GradientRect {
             x,
             y,
             w,
@@ -235,7 +276,7 @@ impl UiFrame {
         align: i32,
         weight: i32,
     ) {
-        self.cmds.push(DrawCmd::Text {
+        self.push(DrawCmd::Text {
             x,
             y,
             text: text.into(),
@@ -260,7 +301,7 @@ impl UiFrame {
         weight: i32,
         max_width: f32,
     ) {
-        self.cmds.push(DrawCmd::Text {
+        self.push(DrawCmd::Text {
             x,
             y,
             text: text.into(),
@@ -273,16 +314,16 @@ impl UiFrame {
     }
 
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.cmds.push(DrawCmd::PushClip { x, y, w, h });
+        self.push(DrawCmd::PushClip { x, y, w, h });
     }
 
     pub fn pop_clip(&mut self) {
-        self.cmds.push(DrawCmd::PopClip);
+        self.push(DrawCmd::PopClip);
     }
 
     /// Draw an image registered with [`UiFrame::upload_image`].
     pub fn image(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32, color: Color) {
-        self.cmds.push(DrawCmd::Image {
+        self.push(DrawCmd::Image {
             id,
             x,
             y,
@@ -411,5 +452,35 @@ mod tests {
         f.clear();
         assert!(f.cmds.is_empty());
         assert_eq!(f.images.len(), 1);
+    }
+
+    #[test]
+    fn a_frame_is_published_in_one_step() {
+        // Readers only ever see a complete frame: while the next one is being
+        // built the previous one stays published, and `commit` swaps it in.
+        let mut f = UiFrame::default();
+        f.begin();
+        f.rect(0.0, 0.0, 10.0, 10.0, Color::rgba(1.0, 1.0, 1.0, 1.0), 0.0);
+        assert!(f.cmds.is_empty(), "nothing is published before commit");
+        f.commit();
+        assert_eq!(f.cmds.len(), 1);
+        // The next frame starts empty in the back buffer; the published list
+        // is untouched until commit, even though drawing has begun.
+        f.begin();
+        assert_eq!(f.cmds.len(), 1, "the previous frame is still what readers see");
+        f.text(0.0, 0.0, "next", 12.0, Color::rgba(1.0, 1.0, 1.0, 1.0), 0, 0);
+        f.text(0.0, 20.0, "frame", 12.0, Color::rgba(1.0, 1.0, 1.0, 1.0), 0, 0);
+        assert_eq!(f.cmds.len(), 1);
+        f.commit();
+        assert_eq!(f.cmds.len(), 2, "the new frame replaced it in one step");
+        // An app that draws nothing closes its screen: commit publishes an
+        // empty frame (not a leftover one).
+        f.begin();
+        f.commit();
+        assert!(f.cmds.is_empty());
+        // Drawing without begin() still goes straight to the published list
+        // (tests and direct callers).
+        f.rect(0.0, 0.0, 1.0, 1.0, Color::rgba(1.0, 1.0, 1.0, 1.0), 0.0);
+        assert_eq!(f.cmds.len(), 1);
     }
 }

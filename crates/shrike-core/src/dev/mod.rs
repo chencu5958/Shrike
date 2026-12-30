@@ -9,6 +9,11 @@
 //!   disk), `frame` (the game's overlay draw frame as ops JSON), `phone` (the
 //!   phone app frame: ops + the images it draws), `audio` (the open tracks),
 //!   `state` (extensions, logs, tick, switches).
+//! - `GET /phone.stream` - the phone app frame as a binary stream at the
+//!   game's own tick rate: every packet is the ops (JSON) plus the images it
+//!   needs, compressed for the browser (JPEG for video frames, PNG for the
+//!   rest), each image once per serial. This is what the page draws; the
+//!   `phone` SSE event stays for older pages and the tests.
 //! - `GET /phone/image?id=<id>&serial=<n>` - the RGBA pixels of one image of
 //!   the phone frame (raw, `X-Img-Width` / `X-Img-Height` headers).
 //! - `GET /audio?owner=<ext>` - the file a track has open (Range supported).
@@ -24,13 +29,13 @@
 use crate::debug::Telemetry;
 use crate::phone::PhoneShared;
 use crate::ui::{DrawCmd, SharedUi, UiFrame};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Port used when `SHRIKE_DEV_PORT` is not set.
@@ -76,6 +81,11 @@ struct DevShared {
     /// muted but keep decoding (clock + spectrum stay live).
     audio_takeover: AtomicBool,
     stop: AtomicBool,
+    /// Bumped by `sync` on every tick (under `wake_lock`): `/phone.stream`
+    /// threads wait on this instead of polling.
+    frame_seq: AtomicU64,
+    wake_lock: Mutex<()>,
+    wake: Condvar,
 }
 
 /// Handle to a running dev server. Dropping it stops the accept loop.
@@ -115,6 +125,9 @@ impl DevServer {
             mirror: AtomicBool::new(true),
             audio_takeover: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            frame_seq: AtomicU64::new(0),
+            wake_lock: Mutex::new(()),
+            wake: Condvar::new(),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -149,6 +162,12 @@ impl DevServer {
             }
         }
         self.shared.tick.store(telemetry.seq, Ordering::Relaxed);
+        // Wake the `/phone.stream` threads: a new frame may be up.
+        {
+            let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.frame_seq.fetch_add(1, Ordering::SeqCst);
+            self.shared.wake.notify_all();
+        }
     }
 
     /// JavaScript waiting to run in the extension runtime, with a channel for
@@ -228,6 +247,7 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
             send(&mut stream, 200, "application/json", json.as_bytes());
         }
         ("GET", "/events") => sse(stream, shared),
+        ("GET", "/phone.stream") => phone_stream(stream, shared),
         ("GET", "/phone/image") => serve_image(&mut stream, &shared, query),
         ("GET", "/audio") => serve_audio(&mut stream, &shared, query, range.as_deref()),
         ("POST", "/eval") => {
@@ -506,6 +526,138 @@ fn sse(mut stream: TcpStream, shared: Arc<DevShared>) {
             }
         }
         std::thread::sleep(Duration::from_millis(33));
+    }
+}
+
+/// One chunk of a chunked HTTP response body.
+fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    stream.write_all(format!("{:X}\r\n", bytes.len()).as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")
+}
+
+/// Encode one image of the phone frame for the browser: JPEG for video
+/// frames (they change every tick; a fraction of the raw RGBA), PNG for
+/// everything else (lossless, alpha kept).
+fn encode_for_stream(video: bool, width: u32, height: u32, rgba: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    use crate::media::picture::{encode_rgba, EncodeAs};
+    if video {
+        encode_rgba(EncodeAs::Jpeg(80), width, height, rgba)
+            .ok()
+            .map(|bytes| ("jpg", bytes))
+    } else {
+        encode_rgba(EncodeAs::Png, width, height, rgba)
+            .ok()
+            .map(|bytes| ("png", bytes))
+    }
+}
+
+/// `GET /phone.stream`: the phone display's frames as one binary stream, as
+/// fast as the game ticks. Each chunk is one packet:
+///
+/// ```text
+/// u32 payload_len   (little-endian: JSON + image bytes)
+/// u32 json_len      (little-endian)
+/// JSON              {"w","h","live","active","ops":[...],"images":[{"id","w","h","serial","video","enc","len"}]}
+/// image bytes...    in the order of "images" (only the images this packet carries)
+/// ```
+///
+/// An image travels once per serial and connection (the page keeps it); a
+/// tick that changed nothing sends nothing.
+fn phone_stream(mut stream: TcpStream, shared: Arc<DevShared>) {
+    let _ = stream.set_write_timeout(None);
+    let _ = stream.set_nodelay(true);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-shrike-phone\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    // What this connection's page already has: image id -> serial.
+    let mut sent: HashMap<u64, u64> = HashMap::new();
+    // Fingerprint of the last packet (ops + state + the serials it carried):
+    // a tick that changed nothing sends nothing.
+    let mut last_hash: Option<u64> = None;
+    let mut last_seq = 0u64;
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Wait for the next tick (`sync` bumps `frame_seq` under the lock, so
+        // no wake-up is lost); 250 ms at most, to notice a closed socket or
+        // a stop request.
+        {
+            let guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = shared.frame_seq.load(Ordering::SeqCst);
+            if seq == last_seq {
+                let _ = shared.wake.wait_timeout(guard, Duration::from_millis(250));
+                continue;
+            }
+            last_seq = seq;
+        }
+        let active = shared.phone.active().unwrap_or_default();
+        // Snapshot under the lock; encode outside it (the engine draws under
+        // the same lock).
+        let (ops, live, fresh) = {
+            let frame = shared.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh: Vec<(u64, u32, u32, u64, bool, Arc<[u8]>)> = frame
+                .images
+                .iter()
+                .filter(|img| sent.get(&img.id) != Some(&img.serial))
+                .map(|img| {
+                    (
+                        img.id,
+                        img.width,
+                        img.height,
+                        img.serial,
+                        img.video,
+                        img.rgba.clone(),
+                    )
+                })
+                .collect();
+            (ops_json(&frame), !frame.cmds.is_empty(), fresh)
+        };
+        let hash = fnv(&ops) ^ ((live as u64) << 1) ^ fnv(&active);
+        if last_hash == Some(hash) && fresh.is_empty() {
+            continue;
+        }
+        let mut images_json = String::new();
+        let mut blobs: Vec<u8> = Vec::new();
+        let mut sent_now: Vec<(u64, u64)> = Vec::new();
+        let mut retry = false;
+        for (id, w, h, serial, video, rgba) in &fresh {
+            let Some((enc, bytes)) = encode_for_stream(*video, *w, *h, rgba) else {
+                // Not encoded this time: keep its old serial so the next tick
+                // tries again.
+                retry = true;
+                continue;
+            };
+            if !images_json.is_empty() {
+                images_json.push(',');
+            }
+            images_json.push_str(&format!(
+                "{{\"id\":\"{id}\",\"w\":{w},\"h\":{h},\"serial\":{serial},\"video\":{video},\"enc\":\"{enc}\",\"len\":{}}}",
+                bytes.len()
+            ));
+            blobs.extend_from_slice(&bytes);
+            sent_now.push((*id, *serial));
+        }
+        let json = format!(
+            "{{\"w\":{},\"h\":{},\"live\":{live},\"active\":{},\"ops\":{ops},\"images\":[{images_json}]}}",
+            crate::phone::GLASS_W,
+            crate::phone::GLASS_H,
+            json_str(&active)
+        );
+        let mut packet = Vec::with_capacity(8 + json.len() + blobs.len());
+        packet.extend_from_slice(&((json.len() + blobs.len()) as u32).to_le_bytes());
+        packet.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        packet.extend_from_slice(json.as_bytes());
+        packet.extend_from_slice(&blobs);
+        if write_chunk(&mut stream, &packet).is_err() {
+            break;
+        }
+        for (id, serial) in sent_now {
+            sent.insert(id, serial);
+        }
+        last_hash = if retry { None } else { Some(hash) };
     }
 }
 
@@ -857,6 +1009,165 @@ mod tests {
         let stale = raw(port, "GET /phone/image?id=7&serial=2 HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(stale.contains("404"), "{stale}");
         let _ = phone;
+    }
+
+    /// A reader of `/phone.stream`: one chunked packet at a time.
+    struct StreamReader {
+        stream: TcpStream,
+        raw: Vec<u8>,
+        pos: usize,
+        head_done: bool,
+    }
+
+    impl StreamReader {
+        fn open(port: u16) -> Self {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(b"GET /phone.stream HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            Self {
+                stream,
+                raw: Vec::new(),
+                pos: 0,
+                head_done: false,
+            }
+        }
+
+        /// The next packet payload (u32 total, u32 json_len, JSON, image
+        /// bytes), or None when nothing arrives within `timeout`.
+        fn next(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+            self.stream.set_read_timeout(Some(timeout)).ok()?;
+            let mut buf = [0u8; 65536];
+            loop {
+                // A complete chunk in what we already have?
+                if self.head_done {
+                    loop {
+                        let Some(crlf) = self.raw[self.pos..].windows(2).position(|w| w == b"\r\n")
+                        else {
+                            break;
+                        };
+                        let size = usize::from_str_radix(
+                            std::str::from_utf8(&self.raw[self.pos..self.pos + crlf])
+                                .unwrap()
+                                .trim(),
+                            16,
+                        )
+                        .unwrap_or(0);
+                        let start = self.pos + crlf + 2;
+                        if self.raw.len() < start + size + 2 {
+                            break;
+                        }
+                        let packet = self.raw[start..start + size].to_vec();
+                        self.pos = start + size + 2;
+                        if size > 0 {
+                            return Some(packet);
+                        }
+                    }
+                }
+                let n = self.stream.read(&mut buf).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                self.raw.extend_from_slice(&buf[..n]);
+                if !self.head_done {
+                    let end = self.raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+                    let head = String::from_utf8_lossy(&self.raw[..end]).to_string();
+                    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+                    assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+                    self.head_done = true;
+                    self.pos = end + 4;
+                }
+            }
+        }
+    }
+
+    /// (JSON, image bytes) of one packet payload.
+    fn packet_parts(payload: &[u8]) -> (String, Vec<u8>) {
+        let total = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let json_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+        assert_eq!(total, payload.len() - 8, "the length prefix matches");
+        (
+            String::from_utf8(payload[8..8 + json_len].to_vec()).unwrap(),
+            payload[8 + json_len..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn the_phone_stream_sends_compressed_images_once_per_serial() {
+        let (server, phone) = shared_phone_with_image();
+        let mut reader = StreamReader::open(server.port);
+        server.sync(&Telemetry::default(), &[]);
+
+        // First packet: the ops plus the image as PNG (lossless).
+        let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet 1"));
+        assert!(json.contains(r#""op":"rect""#), "{json}");
+        assert!(json.contains(r#""op":"image","id":"7""#), "{json}");
+        assert!(json.contains(r#""live":true"#), "{json}");
+        assert!(
+            json.contains(r#""images":[{"id":"7","w":2,"h":1,"serial":3,"video":false,"enc":"png","len":"#),
+            "{json}"
+        );
+        assert_eq!(&blob[0..4], &[137, 80, 78, 71], "PNG signature");
+        // The 2x1 red/green pixels survive the PNG round trip (decoded
+        // through the same WIC path as pictures).
+        let dir = std::env::temp_dir().join(format!("shrike-stream-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frame.png");
+        std::fs::write(&path, &blob).unwrap();
+        let (w, h, px) = crate::media::picture::decode_rgba(&path, 0).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(px, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Nothing changed: the next tick sends nothing.
+        server.sync(&Telemetry::default(), &[]);
+        assert!(
+            reader.next(Duration::from_millis(300)).is_none(),
+            "an unchanged tick sends no packet"
+        );
+
+        // The image moved to a new serial: sent again (the page keeps one
+        // copy per image, keyed by serial).
+        {
+            let mut f = phone.glass.lock().unwrap();
+            for img in f.images.iter_mut() {
+                img.serial = 4;
+            }
+        }
+        server.sync(&Telemetry::default(), &[]);
+        let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet 2"));
+        assert!(json.contains(r#""serial":4"#), "{json}");
+        assert!(json.contains(r#""enc":"png""#), "{json}");
+        assert!(blob.len() > 8);
+    }
+
+    #[test]
+    fn the_phone_stream_sends_video_frames_as_jpeg() {
+        let phone = Arc::new(PhoneShared::new());
+        {
+            let mut f = phone.glass.lock().unwrap();
+            // 4x4 video frame: a gradient (JPEG much smaller than 64 raw bytes).
+            let mut px = Vec::new();
+            for y in 0..4u8 {
+                for x in 0..4u8 {
+                    px.extend_from_slice(&[x * 60, y * 60, 128, 255]);
+                }
+            }
+            f.upload_video_image(9, 4, 4, px);
+            f.rect(0.0, 0.0, 10.0, 10.0, Color::rgba(1.0, 0.0, 0.0, 1.0), 0.0);
+        }
+        let server = DevServer::start(shared(), phone, 0).unwrap();
+        let mut reader = StreamReader::open(server.port);
+        server.sync(&Telemetry::default(), &[]);
+        let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet"));
+        assert!(
+            json.contains(r#""images":[{"id":"9","w":4,"h":4,"serial":1,"video":true,"enc":"jpg","len":"#),
+            "{json}"
+        );
+        assert_eq!(&blob[0..2], &[0xFF, 0xD8], "JPEG start marker");
     }
 
     fn shared_phone_with_image() -> (DevServer, Arc<PhoneShared>) {

@@ -306,14 +306,17 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
-        // Rebuild the draw frame: Core's own toast first, extensions append after.
+        // Rebuild the draw frame: Core's own toast first, extensions append
+        // after. Both frames are built in their private back buffers and
+        // published in one step (`commit`), so the host and the dev server
+        // never read a half-drawn or emptied frame.
         {
             let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
-            frame.clear();
+            frame.begin();
         }
         {
             let mut frame = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-            frame.clear();
+            frame.begin();
             let toast = self.toast.clone();
             if let Some(t) = toast {
                 if self.now < t.until {
@@ -509,8 +512,9 @@ impl<H: Host> Engine<H> {
                         .glass
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if frame.cmds.is_empty() {
-                        frame.cmds = self.paused_glass.clone();
+                    let cmds = frame.cmds_mut();
+                    if cmds.is_empty() {
+                        *cmds = self.paused_glass.clone();
                     }
                 }
                 (
@@ -529,6 +533,11 @@ impl<H: Host> Engine<H> {
                 Vec::new(),
             ),
         };
+        // Phone display: publish the frame the app drew this tick.
+        {
+            let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+            frame.commit();
+        }
         let ext_end_us = elapsed_us(&tick_start);
         let ext_us = ext_end_us.saturating_sub(ext_start_us);
         let phone_us = ext_end_us.saturating_sub(phone_start_us);
@@ -656,6 +665,12 @@ impl<H: Host> Engine<H> {
                     depth: 1,
                 });
             }
+        }
+
+        // Publish the overlay frame (toast, extensions, DebugUI).
+        {
+            let mut frame = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            frame.commit();
         }
 
         // Dev server: publish the snapshot, answer queued /eval requests and

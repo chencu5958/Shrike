@@ -94,6 +94,158 @@ pub fn decode_rgba(
     Err("image decoding is only implemented on Windows".to_string())
 }
 
+/// How the dev stream encodes a frame image for the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeAs {
+    /// Lossless, alpha kept (`image/png`).
+    Png,
+    /// Lossy, no alpha (`image/jpeg`), quality 1..100.
+    Jpeg(u8),
+}
+
+/// Encode RGBA8 pixels as PNG or JPEG bytes (in memory). On Windows the
+/// Windows Imaging Component does it, the same way [`decode_rgba`] uses it.
+/// `rgba` must be `width * height * 4` bytes.
+#[cfg(windows)]
+pub fn encode_rgba(
+    as_: EncodeAs,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    use windows::core::{GUID, PWSTR};
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
+    };
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::Ole::PROPBAG2_TYPE_DATA;
+    use windows::Win32::System::Variant::{
+        VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_EMPTY, VT_R4,
+    };
+
+    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return Err("bad image size".to_string());
+    }
+    let (container, pixel_format) = match as_ {
+        EncodeAs::Png => (GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA),
+        EncodeAs::Jpeg(_) => (GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR),
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory: {e}"))?;
+        // Source pixels (RGBA) converted to the layout the encoder takes
+        // (BGRA for PNG with alpha, BGR for JPEG).
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppRGBA, width * 4, rgba)
+            .map_err(|e| format!("WIC bitmap: {e}"))?;
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| format!("WIC converter: {e}"))?;
+        converter
+            .Initialize(
+                &bitmap,
+                &pixel_format,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| format!("WIC pixel format: {e}"))?;
+
+        // The encoded file lands in an in-memory stream (HGLOBAL).
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
+            .map_err(|e| format!("WIC stream: {e}"))?;
+        let encoder = factory
+            .CreateEncoder(&container, std::ptr::null())
+            .map_err(|e| format!("WIC encoder: {e}"))?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| format!("WIC encoder init: {e}"))?;
+        let mut frame_out: Option<IWICBitmapFrameEncode> = None;
+        let mut options: Option<IPropertyBag2> = None;
+        encoder
+            .CreateNewFrame(&mut frame_out, &mut options)
+            .map_err(|e| format!("WIC frame: {e}"))?;
+        let frame = frame_out.ok_or("WIC returned no frame")?;
+        if let Some(bag) = &options {
+            if let EncodeAs::Jpeg(quality) = as_ {
+                let name: Vec<u16> = "ImageQuality"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let prop = PROPBAG2 {
+                    dwType: PROPBAG2_TYPE_DATA.0 as u32,
+                    vt: VT_EMPTY,
+                    cfType: 0,
+                    dwHint: 0,
+                    pstrName: PWSTR(name.as_ptr() as *mut u16),
+                    clsid: GUID::zeroed(),
+                };
+                // The WIC JPEG encoder's ImageQuality is a VT_R4 in 0..1.
+                let value = VARIANT {
+                    Anonymous: VARIANT_0 {
+                        Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                            vt: VT_R4,
+                            wReserved1: 0,
+                            wReserved2: 0,
+                            wReserved3: 0,
+                            Anonymous: VARIANT_0_0_0 {
+                                fltVal: quality.clamp(1, 100) as f32 / 100.0,
+                            },
+                        }),
+                    },
+                };
+                bag.Write(1, &prop, &value)
+                    .map_err(|e| format!("WIC quality option: {e}"))?;
+            }
+            frame
+                .Initialize(bag)
+                .map_err(|e| format!("WIC frame options: {e}"))?;
+        }
+        frame.SetSize(width, height).map_err(|e| format!("WIC size: {e}"))?;
+        let mut fmt = pixel_format;
+        frame
+            .SetPixelFormat(&mut fmt)
+            .map_err(|e| format!("WIC encoder format: {e}"))?;
+        frame
+            .WriteSource(&converter, std::ptr::null())
+            .map_err(|e| format!("WIC write: {e}"))?;
+        frame.Commit().map_err(|e| format!("WIC frame commit: {e}"))?;
+        encoder.Commit().map_err(|e| format!("WIC encoder commit: {e}"))?;
+
+        let mut size = 0u64;
+        stream
+            .Seek(0, STREAM_SEEK_CUR, Some(&mut size))
+            .map_err(|e| format!("WIC stream size: {e}"))?;
+        stream
+            .Seek(0, STREAM_SEEK_SET, None)
+            .map_err(|e| format!("WIC stream seek: {e}"))?;
+        let mut out = vec![0u8; size as usize];
+        let mut read = 0u32;
+        stream
+            .Read(out.as_mut_ptr() as *mut core::ffi::c_void, size as u32, Some(&mut read))
+            .ok()
+            .map_err(|e| format!("WIC stream read: {e}"))?;
+        out.truncate(read as usize);
+        Ok(out)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn encode_rgba(
+    _as: EncodeAs,
+    _width: u32,
+    _height: u32,
+    _rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    Err("image encoding is only implemented on Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +282,52 @@ mod tests {
     fn a_missing_file_is_an_error_not_a_panic() {
         let p = std::path::Path::new("no-such-picture-file.png");
         assert!(decode_rgba(p, 0).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encodes_png_and_jpeg_and_decodes_them_back() {
+        // 32 x 32: a left-to-right gradient, one half-transparent corner.
+        let (w, h) = (32u32, 32u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                px[o] = (x * 8) as u8;
+                px[o + 1] = 64;
+                px[o + 2] = (255 - x * 8) as u8;
+                px[o + 3] = if x == 0 && y == 0 { 128 } else { 255 };
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("shrike-picture-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // PNG: lossless, alpha kept.
+        let png = encode_rgba(EncodeAs::Png, w, h, &px).unwrap();
+        assert_eq!(&png[0..4], &[137, 80, 78, 71], "PNG signature");
+        let path = dir.join("enc.png");
+        std::fs::write(&path, &png).unwrap();
+        let (dw, dh, back) = decode_rgba(&path, 0).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(back, px, "the PNG round trip is exact");
+
+        // JPEG: far smaller than the raw pixels, same size back.
+        let jpg = encode_rgba(EncodeAs::Jpeg(80), w, h, &px).unwrap();
+        assert!(
+            jpg.len() < px.len() / 2,
+            "jpeg {} bytes vs raw {}",
+            jpg.len(),
+            px.len()
+        );
+        assert_eq!(&jpg[0..2], &[0xFF, 0xD8], "JPEG start marker");
+        let path = dir.join("enc.jpg");
+        std::fs::write(&path, &jpg).unwrap();
+        let (dw, dh, back) = decode_rgba(&path, 0).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        let mid = ((16 * w + 16) * 4) as usize;
+        assert!((back[mid + 1] as i32 - 64).abs() <= 12, "green channel: {}", back[mid + 1]);
+        assert!(back[mid + 3] == 255, "JPEG has no alpha: opaque");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

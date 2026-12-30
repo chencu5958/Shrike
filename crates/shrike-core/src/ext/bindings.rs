@@ -447,8 +447,10 @@ pub(super) fn install(
         globals.set(
             "__shrike_phone_ops",
             Function::new(ctx.clone(), move || -> f64 {
-                let frame = glass.glass.lock().unwrap_or_else(|e| e.into_inner());
-                frame.cmds.len() as f64
+                let mut frame = glass.glass.lock().unwrap_or_else(|e| e.into_inner());
+                // What the app has drawn this tick: the frame being built
+                // (the published one when no frame is being built).
+                frame.cmds_mut().len() as f64
             })?,
         )?;
     }
