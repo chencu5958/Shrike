@@ -215,7 +215,12 @@ impl Telemetry {
             dur_us,
             depth,
         });
-        sample.frame_us = sample.frame_us.max(start_us.saturating_add(dur_us));
+        // Nested spans (inside a top-level phase, e.g. a worker-thread
+        // raster or an upload) do not extend the frame: the adapter's own
+        // wall time is what the top-level phases took.
+        if depth <= 1 {
+            sample.frame_us = sample.frame_us.max(start_us.saturating_add(dur_us));
+        }
     }
 
     /// Insert or replace a metric by `(section, name)`.

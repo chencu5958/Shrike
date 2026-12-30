@@ -6,6 +6,7 @@
 
 pub mod font;
 pub mod layout;
+pub mod layout_flat;
 
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

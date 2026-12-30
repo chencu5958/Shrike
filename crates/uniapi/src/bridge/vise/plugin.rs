@@ -579,7 +579,7 @@ impl VisePlugin for ShrikePlugin {
                 host.log(
                     if total >= 8_000 { VISE_LOG_WARN } else { VISE_LOG_INFO },
                     &format!(
-                        "shrike hitch: {:.1} ms = tick {:.1} (ui {:.1} · logic {:.1} · apps {:.1} · srk {:.1} · ext {:.1} · open {:.1} · fold {:.1} · sync {:.1} · host {:.1}) + after {:.1} ({})",
+                        "shrike hitch: {:.1} ms = tick {:.1} (ui {:.1} · logic {:.1} · apps {:.1} · srk {:.1} · ext {:.1} · open {:.1} · fold {:.1} · sync {:.1} · host {:.1}) + after {:.1} ({}){}",
                         ms(total),
                         ms(s.total_us),
                         ms(s.ui_us),
@@ -592,7 +592,50 @@ impl VisePlugin for ShrikePlugin {
                         ms(s.sync_us),
                         ms(s.host_us),
                         ms(s.frame_us),
-                        after.join(" · ")
+                        after.join(" · "),
+                        {
+                            // The slowest leaf spans inside the tick: skip the
+                            // parent phases (tick / ext.tick / phone /
+                            // ext:phone:<id>) that only wrap their children,
+                            // so what a slow ext is made of shows up.
+                            let leaf = |sp: &shrike_core::debug::Span| -> bool {
+                                let end = sp.start_us.saturating_add(sp.dur_us);
+                                let mut kids: u32 = 0;
+                                for c in s.spans.iter().filter(|c| {
+                                    c.depth == sp.depth + 1
+                                        && c.start_us >= sp.start_us
+                                        && c.start_us.saturating_add(c.dur_us) <= end
+                                }) {
+                                    kids = kids.saturating_add(c.dur_us);
+                                }
+                                // A pure wrapper (tick / ext.tick / phone /
+                                // ext:phone:<id>) is all children; a span that
+                                // keeps most of its time itself (911.page)
+                                // stays in the list.
+                                kids.saturating_mul(10) < sp.dur_us.saturating_mul(7)
+                            };
+                            let mut slow: Vec<(u32, String)> = s
+                                .spans
+                                .iter()
+                                .filter(|sp| {
+                                    !sp.name.starts_with("frame.")
+                                        && sp.dur_us >= 300
+                                        && leaf(sp)
+                                })
+                                .map(|sp| (sp.dur_us, sp.name.to_string()))
+                                .collect();
+                            slow.sort_by(|a, b| b.0.cmp(&a.0));
+                            let list: Vec<String> = slow
+                                .iter()
+                                .take(6)
+                                .map(|(us, n)| format!("{n} {:.1}", ms(*us)))
+                                .collect();
+                            if list.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" | slow: {}", list.join(" · "))
+                            }
+                        }
                     ),
                 );
             }
@@ -774,7 +817,7 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
     ShrikePlugin {
         engine,
         phone: PhoneTile::new(TILE_NAME, TILE_LABEL, TILE_ICON),
-        display: PhoneDisplay::new(),
+        display: PhoneDisplay::new().with_async_raster(true),
         debug: PhoneDebug::default(),
         exit_watch: false,
         overlay_token: 0,

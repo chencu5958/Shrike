@@ -243,6 +243,13 @@ var shrike = (function () {
           (a === undefined || a === null) ? 1 : a, Number(maxSide) || 0]);
       },
       layout: function (json) { return __shrike_ui_layout(String(json)); },
+      // The kit's layout path: a flat number list in, a flat number list
+      // out (no JSON on either side); `{ok, n, t}` or `{ok: false, error}`.
+      layoutFlat: function (nums, texts) {
+        var n = __shrike_ui_layout_flat(nums, texts);
+        if (n.length === 1 && n[0] < 0) return { ok: false, error: __shrike_ui_layout_error() };
+        return { ok: true, n: n, t: __shrike_ui_layout_lines() };
+      },
       measureText: function (t, size, weight) { return __shrike_ui_measure(String(t), Number(size), Number(weight) || 0); }
     },
     phone: {

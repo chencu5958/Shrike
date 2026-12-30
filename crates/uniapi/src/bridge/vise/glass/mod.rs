@@ -200,6 +200,10 @@ pub struct PhoneDisplay {
     async_raster: Option<layers::AsyncRaster>,
     /// The hash of the frame the raster worker is drawing, if any.
     pending_hash: Option<u64>,
+    /// The commands and images of that frame: what its pixels show, so the
+    /// next partial repaint diffs against the right frame.
+    pending_cmds: Vec<DrawCmd>,
+    pending_images: Vec<shrike_core::ui::ImageUpload>,
     /// Timings of the last [`PhoneDisplay::tick`] (shown by the debug pages).
     pub timing: DisplayTiming,
 }
@@ -269,6 +273,8 @@ impl PhoneDisplay {
             prev_images: Vec::new(),
             async_raster: None,
             pending_hash: None,
+            pending_cmds: Vec::new(),
+            pending_images: Vec::new(),
             timing: DisplayTiming::default(),
         }
     }
@@ -310,6 +316,18 @@ impl PhoneDisplay {
     /// Use `interval` as the minimum time between two picture uploads (tests).
     pub fn with_upload_interval(mut self, interval: Duration) -> Self {
         self.upload_interval = interval;
+        self
+    }
+
+    /// Rasterize on the `shrike-raster` worker thread: the tick submits a
+    /// frame and uploads it on a later tick. Falls back to the inline raster
+    /// when the worker thread cannot be created.
+    pub fn with_async_raster(mut self, on: bool) -> Self {
+        if on {
+            self.async_raster = layers::AsyncRaster::new();
+        } else {
+            self.async_raster = None;
+        }
         self
     }
 
@@ -408,7 +426,86 @@ impl PhoneDisplay {
                     .last_upload
                     .map(|t| t.elapsed() < self.upload_interval)
                     .unwrap_or(false);
-            if !throttled
+            // The async raster layer: a finished frame for the hash the tick
+            // is waiting for is uploaded here; the next frame goes to the
+            // worker once the pixel buffer is back.
+            if let Some(mut layer) = self.async_raster.take() {
+                let mut ready: Option<(u64, Duration)> = None;
+                if let Some(done) = layer.take_ready() {
+                    let (done_hash, done_took) = (done.hash, done.took);
+                    self.pixels = done.pixels;
+                    if Some(done_hash) == self.pending_hash {
+                        self.pending_hash = None;
+                        ready = Some((done_hash, done_took));
+                    } else {
+                        // A frame nobody waited for: its pixels are in the
+                        // buffer now, but prev_cmds still describes the last
+                        // uploaded picture. Repaint whole next time, or a
+                        // partial repaint would keep this frame's ghosts.
+                        self.prev_cmds.clear();
+                        self.prev_images.clear();
+                    }
+                }
+                if let Some((done_hash, took)) = ready {
+                    let started = Instant::now();
+                    self.timing.raster_at_us = micros(started.duration_since(tick_start));
+                    self.timing.raster_us = micros(took);
+                    let over =
+                        took > self.raster_budget && self.picture_key.is_some() && !self.fresh;
+                    if over && self.over_budget_run < MAX_BUDGET_SKIPS {
+                        self.budget_skips = self.budget_skips.saturating_add(1);
+                        self.over_budget_run = self.over_budget_run.saturating_add(1);
+                        self.prev_cmds.clear();
+                        self.prev_images.clear();
+                    } else {
+                        // The finished frame is the one submitted earlier,
+                        // not this tick's `cmds`: the pixels show the
+                        // pending commands, and the next dirty box must be
+                        // diffed against them.
+                        self.frame_hash = done_hash;
+                        self.prev_cmds = std::mem::take(&mut self.pending_cmds);
+                        self.prev_images = std::mem::take(&mut self.pending_images);
+                        let upload_started = Instant::now();
+                        self.upload_frame(host);
+                        self.timing.upload_at_us = micros(upload_started.duration_since(tick_start));
+                        self.timing.upload_us = micros(upload_started.elapsed());
+                    }
+                }
+                let want = self.pending_hash.is_none()
+                    && !throttled
+                    && (hash != self.frame_hash || self.picture_key.is_none() || self.fresh);
+                if want {
+                    let dirty = if !self.fresh
+                        && self.picture_key.is_some()
+                        && self.prev_cmds.len() == cmds.len()
+                    {
+                        raster::dirty_box(
+                            &cmds,
+                            &self.prev_cmds,
+                            &images,
+                            &self.prev_images,
+                            GLASS_W,
+                            GLASS_H,
+                        )
+                    } else {
+                        None
+                    };
+                    let job = layers::RasterJob {
+                        hash,
+                        cmds: cmds.clone(),
+                        images: images.clone(),
+                        dirty,
+                    };
+                    if layer.submit(job, std::mem::take(&mut self.pixels)) {
+                        self.pending_hash = Some(hash);
+                        self.pending_cmds = cmds.clone();
+                        self.pending_images = images.clone();
+                    }
+                }
+                self.async_raster = Some(layer);
+            }
+            if self.async_raster.is_none()
+                && !throttled
                 && (hash != self.frame_hash || self.picture_key.is_none() || self.fresh)
             {
                 let started = Instant::now();

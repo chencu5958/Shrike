@@ -4,6 +4,13 @@
 use super::*;
 use super::assets::{draw_picture_image, draw_video_image, resolve_asset, target};
 
+thread_local! {
+    /// Lines of the last flat layout (text of every wrapped line), and its
+    /// error message.
+    static LAYOUT_LINES: std::cell::RefCell<(Vec<String>, String)> =
+        const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
 /// The extension whose code is running. While a phone app draws, `cur_ext`
 /// is the app id: its extension is the one that registered it.
 fn owner_ext(s: &Shared) -> String {
@@ -458,6 +465,49 @@ pub(super) fn install(
             "__shrike_ui_layout",
             Function::new(ctx.clone(), move |json: String| -> String {
                 crate::layout::layout(&json)
+            })?,
+        )?;
+    }
+    // The kit's layout path: a flat number list in, a flat number list out
+    // (no JSON on either side). `__shrike_ui_layout_flat` returns the
+    // numbers (an error comes back as a single negative number and its
+    // message is kept for `__shrike_ui_layout_lines`), and the lines are
+    // taken with a second call.
+    {
+        globals.set(
+            "__shrike_ui_layout_flat",
+            Function::new(
+                ctx.clone(),
+                move |nums: Vec<f64>, texts: Vec<String>| -> Vec<f64> {
+                    match shrike_layout::layout_flat::layout_flat(&nums, &texts) {
+                        Ok((nums, lines)) => {
+                            LAYOUT_LINES.with(|c| *c.borrow_mut() = (lines, String::new()));
+                            nums
+                        }
+                        Err(e) => {
+                            LAYOUT_LINES.with(|c| *c.borrow_mut() = (Vec::new(), e));
+                            vec![-1.0]
+                        }
+                    }
+                },
+            )?,
+        )?;
+        globals.set(
+            "__shrike_ui_layout_lines",
+            Function::new(ctx.clone(), move || -> Vec<String> {
+                LAYOUT_LINES.with(|c| {
+                    let mut c = c.borrow_mut();
+                    let (lines, _) = &mut *c;
+                    let out = std::mem::take(lines);
+                    let _ = c;
+                    out
+                })
+            })?,
+        )?;
+        globals.set(
+            "__shrike_ui_layout_error",
+            Function::new(ctx.clone(), move || -> String {
+                LAYOUT_LINES.with(|c| std::mem::take(&mut c.borrow_mut().1))
             })?,
         )?;
     }

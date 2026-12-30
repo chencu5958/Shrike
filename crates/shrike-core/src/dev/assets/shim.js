@@ -1,3 +1,88 @@
+/** `layoutFlat` (dev and test shims only): the flat protocol built on the
+ * JSON `layout`, which is what the browser preview has (Core runs it flat
+ * without JSON). */
+function layoutFlatViaJson(layoutJson, nums, texts) {
+	const N = nums[2] | 0;
+	let i = 3;
+	const len = (auto) => {
+		const k = nums[i++];
+		const v = nums[i++];
+		if (k === 0) return auto ? "auto" : undefined;
+		return k === 2 ? v * 100 + "%" : v;
+	};
+	const quad = () => {
+		const a = [];
+		for (let j = 0; j < 4; j++) {
+			const k = nums[i++];
+			const v = nums[i++];
+			a.push(k === 0 ? 0 : k === 3 ? "auto" : k === 2 ? v * 100 + "%" : v);
+		}
+		return a;
+	};
+	const DIRS = ["row", "column", "row-reverse", "column-reverse"];
+	const JUS = ["flex-start", "flex-end", "center", "space-between", "space-around", "space-evenly"];
+	const ALI = ["stretch", "flex-start", "flex-end", "center", "baseline"];
+	const nodes = [];
+	for (let k = 0; k < N; k++) {
+		const kind = nums[i++];
+		const s = {
+			display: ["flex", "block", "grid", "none"][nums[i++]],
+			boxSizing: "border-box",
+			position: nums[i++] ? "absolute" : "relative",
+			flexDirection: DIRS[nums[i++]],
+			justifyContent: JUS[nums[i++]],
+			alignItems: ALI[nums[i++]],
+			overflow: nums[i++] ? "hidden" : "visible",
+			flexGrow: nums[i++],
+			margin: quad(),
+			padding: quad(),
+		};
+		s.top = len(true);
+		s.right = len(true);
+		s.bottom = len(true);
+		s.left = len(true);
+		s.width = len(false);
+		s.height = len(false);
+		s.minWidth = len(false);
+		s.minHeight = len(false);
+		s.maxWidth = len(false);
+		s.maxHeight = len(false);
+		const gap = nums[i++];
+		if (gap) {
+			s.rowGap = gap;
+			s.columnGap = gap;
+		}
+		for (const key of Object.keys(s)) if (s[key] === undefined) delete s[key];
+		const node = { s };
+		if (kind === 1) {
+			node.t = texts[nums[i + 3]];
+			node.fs = nums[i];
+			node.fw = nums[i + 1];
+			node.lh = nums[i + 2];
+			i += 5;
+		} else {
+			const c = nums[i++];
+			node.c = nums.slice(i, i + c);
+			i += c;
+		}
+		nodes.push(node);
+	}
+	const res = JSON.parse(layoutJson(JSON.stringify({ w: nums[0], h: nums[1], n: nodes })));
+	if (!res || res.error) return { ok: false, error: (res && res.error) || "layout failed" };
+	const out = [N];
+	for (const b of res.b) out.push(b[0], b[1], b[2], b[3]);
+	const lines = [];
+	for (let k = 0; k < N; k++) {
+		if (nodes[k].t === undefined) continue;
+		const ls = res.t && res.t[k] ? res.t[k] : [[nodes[k].t, 0]];
+		out.push(ls.length);
+		for (const l of ls) {
+			lines.push(l[0]);
+			out.push(l[1]);
+		}
+	}
+	return { ok: true, n: out, t: lines };
+}
 // Browser stand-in for Core's `shrike` global (served by the Shrike dev server).
 //
 // It records the same draw ops Core's overlay would replay (rect, outline,
@@ -183,6 +268,8 @@
 		// Taffy layout + font metrics run as wasm (the same crate Core links):
 		// `__shrikeLayout` / `__shrikeMeasure` are installed by the page from
 		// `/shrike_layout.wasm` (see `__shrikeWasm` below).
+
+		layoutFlat: (nums, texts) => layoutFlatViaJson(shrike.ui.layout, nums, texts),
 		layout: (json) => {
 			const f = globalThis.__shrikeLayout;
 			if (!f) return JSON.stringify({ error: "layout engine not loaded" });
@@ -777,3 +864,6 @@
 		for (const t of S.toasts) toastOp(t);
 	};
 })();
+
+/** Flat layout for the dev page and the tests: the JSON path behind it. */
+globalThis.__shrikeLayoutFlat = (nums, texts) => layoutFlatViaJson(shrike.ui.layout, nums, texts);
