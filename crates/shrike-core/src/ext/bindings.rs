@@ -388,9 +388,29 @@ pub(super) fn install(
             "__shrike_phone_app",
             Function::new(
                 ctx.clone(),
-                move |id: String, label: String, keys: Option<Vec<i32>>| {
+                move |id: String, label: String, keys: Option<Vec<i32>>, icon: Option<String>| {
                     let owner = shared.borrow().cur_ext.clone();
                     shared.borrow_mut().app_ext.insert(id.clone(), owner);
+                    // The tile icon: a picture file from the extension's own
+                    // `assets/` folder (`{ icon: "icon.png" }`), decoded once
+                    // here and handed to the host with the tile.
+                    let icon = icon.and_then(|file| {
+                        let path = resolve_asset(&shared.borrow(), &file)?;
+                        match crate::media::picture::decode_rgba(&path, 128) {
+                            Ok((width, height, rgba)) => Some(crate::phone::TileIcon {
+                                width,
+                                height,
+                                rgba,
+                            }),
+                            Err(e) => {
+                                shared
+                                    .borrow_mut()
+                                    .logs
+                                    .push(format!("tile icon {file}: {e}"));
+                                None
+                            }
+                        }
+                    });
                     let keys = match keys {
                         // null: the phone's own navigation stays live.
                         None => crate::phone::AppKeys::Game,
@@ -408,7 +428,7 @@ pub(super) fn install(
                             crate::phone::AppKeys::App(crate::phone::KeyMap::new(map))
                         }
                     };
-                    apps.add_app(&id, &label, keys);
+                    apps.add_app_with_icon(&id, &label, keys, icon);
                 },
             )?,
         )?;

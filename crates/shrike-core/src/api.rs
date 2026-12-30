@@ -171,10 +171,12 @@ pub trait Host {
     }
 
     /// Register an app tile on the game's phone home grid (`name` is the
-    /// host-side id, `label` the text under the tile). False when the host
-    /// has no phone tiles or cannot add one yet.
-    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
-        let _ = (name, label);
+    /// host-side id, `label` the text under the tile, `icon` the RGBA8 icon
+    /// the extension supplied with `{ icon: "icon.png" }`, `None` for the
+    /// host's own generated one). False when the host has no phone tiles or
+    /// cannot add one yet.
+    fn phone_tile_add(&mut self, name: &str, label: &str, icon: Option<&crate::phone::TileIcon>) -> bool {
+        let _ = (name, label, icon);
         false
     }
 

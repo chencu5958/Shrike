@@ -31,6 +31,17 @@ pub const GLASS_H: f32 = 1206.0;
 /// it with `shrike.phone.app("shrike_core", ...)`.
 pub const CORE_APP: &str = "shrike_core";
 
+/// A phone tile's icon: RGBA8 pixels an extension supplied
+/// (`shrike.phone.app(id, label, draw, { icon: "icon.png" })`, decoded from
+/// the extension's `assets/` folder). Without one the host draws its own
+/// generated icon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// One app on the phone: its tile and its pending launches.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhoneApp {
@@ -40,6 +51,8 @@ pub struct PhoneApp {
     pub name: String,
     /// The text under the tile.
     pub label: String,
+    /// The tile's icon (`None`: the host's generated one).
+    pub icon: Option<TileIcon>,
     /// What the app screen does with the phone's keyboard.
     pub keys: AppKeys,
     /// True once the host accepted the tile.
@@ -151,6 +164,18 @@ impl PhoneShared {
     /// `shrike_<id>`; Core's own app keeps the tile the host already has.
     /// Returns the host-side tile name.
     pub fn add_app(&self, id: &str, label: &str, keys: AppKeys) -> String {
+        self.add_app_with_icon(id, label, keys, None)
+    }
+
+    /// [`PhoneShared::add_app`] with a tile icon; registering again replaces
+    /// the key mode and, when one is given, the icon.
+    pub fn add_app_with_icon(
+        &self,
+        id: &str,
+        label: &str,
+        keys: AppKeys,
+        icon: Option<TileIcon>,
+    ) -> String {
         let id = id.trim();
         let id = if id.is_empty() { "app" } else { id };
         let name = if id == CORE_APP {
@@ -168,19 +193,29 @@ impl PhoneShared {
         };
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(app) = apps.iter_mut().find(|a| a.id == id) {
-            // Registering again replaces the app's key mode.
+            // Registering again replaces the app's key mode (and its icon).
             app.keys = keys;
+            if icon.is_some() {
+                app.icon = icon;
+            }
         } else {
             apps.push(PhoneApp {
                 id: id.to_string(),
                 tile: name == CORE_APP,
                 name: name.clone(),
                 label: if label.trim().is_empty() { id } else { label }.to_string(),
+                icon,
                 keys,
                 taps: 0,
             });
         }
         name
+    }
+
+    /// The tile icon of app `id`, when it registered one.
+    pub fn tile_icon(&self, id: &str) -> Option<TileIcon> {
+        let apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        apps.iter().find(|a| a.id == id).and_then(|a| a.icon.clone())
     }
 
     /// What the app `id` does with the phone's keyboard, if it is registered.

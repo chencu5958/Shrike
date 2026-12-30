@@ -135,10 +135,12 @@ impl Http {
         if !host_allowed(&host, &policy.allow) {
             return Err(if policy.allow.is_empty() {
                 format!(
-                    r#"network access is not allowed (add "net": {{"allow": ["{host}"]}} to shrike.ext.json)"#
+                    r#"network access is not allowed (add "net": {{"allow": ["{host}"]}} to shrike.ext.json, or grant it in the package's shrike.ini: net = <extension>: {host})"#
                 )
             } else {
-                format!("host {host:?} is not in the manifest's net.allow list")
+                format!(
+                    "host {host:?} is not in the manifest's net.allow list (or the package's shrike.ini net = <extension>: ... grants)"
+                )
             });
         }
         let method = opts

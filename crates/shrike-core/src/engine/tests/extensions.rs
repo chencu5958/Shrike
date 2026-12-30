@@ -198,6 +198,16 @@ fn loads_the_kestrel_ui_testkit_from_disk() {
     // the phone display, which draws its first page (KESTREL UI).
     engine.tick(0.1);
     assert_eq!(engine.host().tile_labels(), vec!["Kestrel UI"]);
+    // The tile carries the app's own icon: assets/dot.png (4 x 4, white top
+    // row, red below) decoded from the testkit's assets folder.
+    let icons = engine.host().tile_icons();
+    assert_eq!(icons.len(), 1, "the testkit asked for an icon: {icons:?}");
+    let (name, w, h, rgba) = &icons[0];
+    assert_eq!(name, "shrike_kestrel_ui");
+    assert_eq!((*w, *h), (4, 4));
+    assert_eq!(rgba.len(), 4 * 4 * 4);
+    assert_eq!(&rgba[0..4], &[255, 255, 255, 255], "top row white");
+    assert_eq!(&rgba[16..20], &[255, 64, 32, 255], "second row red");
     engine
         .host_mut()
         .set_phone(true, [0.775, 0.445, 0.175, 0.485]);

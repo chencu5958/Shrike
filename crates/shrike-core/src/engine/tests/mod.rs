@@ -12,6 +12,8 @@ struct TestHost {
     phone: PhoneState,
     /// Phone tiles the host accepted: name, label.
     tiles: Vec<(String, String)>,
+    /// Icons the tiles carried: name, width, height, RGBA8.
+    icons: Vec<(String, u32, u32, Vec<u8>)>,
     /// Launches waiting to be polled, by tile name.
     taps: Vec<(String, u32)>,
     /// The game's language the host reports (`None`: it cannot tell).
@@ -31,6 +33,7 @@ impl TestHost {
             spawned: 0,
             phone: PhoneState::default(),
             tiles: Vec::new(),
+            icons: Vec::new(),
             taps: Vec::new(),
             language: None,
             game_time: None,
@@ -47,6 +50,11 @@ impl TestHost {
 
     fn tile_labels(&self) -> Vec<String> {
         self.tiles.iter().map(|(_, l)| l.clone()).collect()
+    }
+
+    /// The icons the host accepted: name, width, height, RGBA8.
+    fn tile_icons(&self) -> Vec<(String, u32, u32, Vec<u8>)> {
+        self.icons.clone()
     }
 
     fn set_phone(&mut self, open: bool, rect: [f32; 4]) {
@@ -155,9 +163,24 @@ impl Host for TestHost {
         self.phone
     }
 
-    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+    fn phone_tile_add(
+        &mut self,
+        name: &str,
+        label: &str,
+        icon: Option<&crate::phone::TileIcon>,
+    ) -> bool {
         if !self.tiles.iter().any(|(n, _)| n == name) {
             self.tiles.push((name.to_string(), label.to_string()));
+        }
+        if let Some(icon) = icon {
+            if !self.icons.iter().any(|(n, ..)| n == name) {
+                self.icons.push((
+                    name.to_string(),
+                    icon.width,
+                    icon.height,
+                    icon.rgba.clone(),
+                ));
+            }
         }
         true
     }

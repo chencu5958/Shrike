@@ -108,7 +108,12 @@ impl Host for PreviewHost {
         }
     }
 
-    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
+    fn phone_tile_add(
+        &mut self,
+        name: &str,
+        label: &str,
+        _icon: Option<&shrike_core::phone::TileIcon>,
+    ) -> bool {
         if !self.tiles.iter().any(|(n, _)| n == name) {
             self.tiles.push((name.to_string(), label.to_string()));
         }

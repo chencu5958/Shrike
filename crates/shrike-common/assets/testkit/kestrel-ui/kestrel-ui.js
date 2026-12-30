@@ -17,9 +17,10 @@
 //   page 4  LIVE        an animation that moves every tick (the display must
 //                       upload only when the pixels changed)
 //
-// The tile "Kestrel UI" opens the app; Right / Left (or a tap) change pages;
-// the app resumes on the page it was on. Opening it raises a toast; its tick
-// listener publishes "kestrel-ui.tick" on the bus and a debug metric.
+// The tile "Kestrel UI" opens the app and carries its own icon
+// (assets/dot.png, `{ icon: "dot.png" }`); Right / Left (or a tap) change
+// pages; the app resumes on the page it was on. Opening it raises a toast;
+// its tick listener publishes "kestrel-ui.tick" on the bus and a debug metric.
 (function () {
 	"use strict";
 
@@ -139,7 +140,10 @@
 
 	// --- the app ----------------------------------------------------------
 
-	shrike.phone.app("kestrel-ui", "Kestrel UI", function (w, h, taps, opened) {
+	shrike.phone.app(
+		"kestrel-ui",
+		"Kestrel UI",
+		function (w, h, taps, opened) {
 		const phone = shrike.phone;
 		for (const key of phone.keys()) {
 			if (key === "right") page = (page + 1) % PAGES.length;
@@ -178,7 +182,9 @@
 			default:
 				pageLive(w);
 		}
-	});
+		},
+		{ icon: "dot.png" },
+	);
 
 	// --- the tick listener -------------------------------------------------
 

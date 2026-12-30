@@ -19,6 +19,8 @@ pub struct Tiles {
 struct TileEntry {
     name: String,
     label: String,
+    /// The RGBA8 icon the extension supplied (`None`: the generated one).
+    icon: Option<shrike_core::phone::TileIcon>,
     id: Option<u32>,
     retry_at: f64,
     /// Launches seen but not yet taken by the caller.
@@ -41,13 +43,15 @@ impl Tiles {
     }
 
     /// Ask for a tile; `name` is the host-side id (letters, digits, `_`).
-    pub fn add(&mut self, name: &str, label: &str) {
+    /// `icon` is the RGBA8 icon to show on it (`None`: the generated one).
+    pub fn add(&mut self, name: &str, label: &str, icon: Option<shrike_core::phone::TileIcon>) {
         if self.entries.iter().any(|e| e.name == name) {
             return;
         }
         self.entries.push(TileEntry {
             name: name.to_string(),
             label: label.to_string(),
+            icon,
             id: None,
             retry_at: 0.0,
             taps: 0,
@@ -71,19 +75,30 @@ impl Tiles {
         };
         if self.entries[i].id.is_none() && now >= self.entries[i].retry_at {
             self.entries[i].retry_at = now + TILE_RETRY_S;
+            let own_icon = self.entries[i].icon.clone();
             let added = gameui().and_then(|ui| {
-                let key = match self.icon {
-                    Some(key) => key,
-                    None => {
-                        let key = ui.picture_rgba(
-                            "shrike_tile_icon",
-                            64,
-                            64,
-                            &crate::bridge::vise::gameui::generated_icon(),
-                        )?;
-                        self.icon = Some(key);
-                        key
-                    }
+                let key = match own_icon {
+                    // The extension's own icon (`shrike.phone.app` `{ icon }`):
+                    // one picture per tile, uploaded when the tile is added.
+                    Some(icon) => ui.picture_rgba(
+                        &format!("shrike_tile_icon_{}", self.entries[i].name),
+                        icon.width,
+                        icon.height,
+                        &icon.rgba,
+                    )?,
+                    None => match self.icon {
+                        Some(key) => key,
+                        None => {
+                            let key = ui.picture_rgba(
+                                "shrike_tile_icon",
+                                64,
+                                64,
+                                &crate::bridge::vise::gameui::generated_icon(),
+                            )?;
+                            self.icon = Some(key);
+                            key
+                        }
+                    },
                 };
                 ui.phone_app_add(&self.entries[i].name, &self.entries[i].label, key)
             });

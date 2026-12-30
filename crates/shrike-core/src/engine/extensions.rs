@@ -10,33 +10,71 @@ pub(super) struct ExtDirState {
     stamps: Vec<(std::path::PathBuf, std::time::SystemTime)>,
 }
 
-/// Capability denials from the package's `shrike.ini`: lines
-/// `deny = ext:cap, ext:cap` (cap: `audio`, `video`, `tick`, `net`). What an
-/// extension's manifest declares is what it asks for; a denial here takes it
-/// back without touching the extension.
-fn read_cap_denies(path: Option<&std::path::Path>) -> Vec<(String, String)> {
-    let Some(path) = path else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+/// `ext:item` pairs of one `key = ...` line in the package's `shrike.ini`
+/// (`deny = ext:cap, ...`, `net = ext:host, ...`), comma separated.
+fn ini_pairs(text: &str, wanted: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split(['#', ';']).next().unwrap_or("").trim();
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "deny" {
+        if key.trim() != wanted {
             continue;
         }
         for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((ext, cap)) = item.split_once(':') {
-                out.push((ext.trim().to_string(), cap.trim().to_string()));
+            if let Some((ext, what)) = item.split_once(':') {
+                out.push((ext.trim().to_string(), what.trim().to_string()));
             }
         }
     }
     out
+}
+
+fn read_ini_pairs(path: Option<&std::path::Path>, wanted: &str) -> Vec<(String, String)> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => ini_pairs(&text, wanted),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Capability denials from the package's `shrike.ini`: lines
+/// `deny = ext:cap, ext:cap` (cap: `audio`, `video`, `tick`, `net`). What an
+/// extension's manifest declares is what it asks for; a denial here takes it
+/// back without touching the extension.
+fn read_cap_denies(path: Option<&std::path::Path>) -> Vec<(String, String)> {
+    read_ini_pairs(path, "deny")
+}
+
+/// Host grants from the package's `shrike.ini`: lines `net = ext:host,
+/// ext:*.suffix` (one `ext:host` item per host, like `deny = ext:cap`). The
+/// manifest's `net.allow` is what the extension ships with; a grant here adds
+/// hosts the package owner allows, for extensions whose sources the user
+/// configures (the official music player).
+fn read_net_grants(path: Option<&std::path::Path>) -> Vec<(String, String)> {
+    read_ini_pairs(path, "net")
+}
+
+/// What an extension may reach: the manifest's `net.allow` plus the package
+/// owner's `shrike.ini` grants for that extension (`net = ext: host, ...`).
+/// Returns the allowlist and how many hosts the grants added.
+fn net_allow_for(
+    id: &str,
+    manifest_allow: &[String],
+    grants: &[(String, String)],
+) -> (Vec<String>, usize) {
+    let mut allow = manifest_allow.to_vec();
+    let mut granted = 0;
+    for (ext_id, host) in grants {
+        if ext_id == id && !host.is_empty() && !allow.contains(host) {
+            allow.push(host.clone());
+            granted += 1;
+        }
+    }
+    (allow, granted)
 }
 
 fn scan_stamps(dir: &std::path::Path) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
@@ -138,7 +176,9 @@ impl<H: Host> Engine<H> {
             ext.clear_net_policies();
             ext.clear_storage_policies();
         }
-        let deny = read_cap_denies(dir.parent().map(|p| p.join("shrike.ini")).as_deref());
+        let ini = dir.parent().map(|p| p.join("shrike.ini"));
+        let deny = read_cap_denies(ini.as_deref());
+        let net_grants = read_net_grants(ini.as_deref());
         match ext::ExtRuntime::new(
             self.ui.clone(),
             self.phone.clone(),
@@ -230,9 +270,19 @@ impl<H: Host> Engine<H> {
                         caps.bg_net = false;
                     }
                     self.apps.set_caps(&manifest.id, caps);
+                    // What the manifest allows plus what the package owner
+                    // granted in shrike.ini (`net = ext: host`).
+                    let (allow, granted) =
+                        net_allow_for(&manifest.id, &manifest.net_allow, &net_grants);
                     if let Some(ext) = &self.ext {
-                        ext.set_net_policy(&manifest.id, manifest.net_allow.clone());
+                        ext.set_net_policy(&manifest.id, allow);
                         ext.set_storage_policy(&manifest.id, manifest.secure_storage);
+                    }
+                    if granted > 0 {
+                        self.log(format!(
+                            "extension {}: {granted} net host(s) granted by shrike.ini",
+                            manifest.id
+                        ));
                     }
                     let entry = folder.join(&manifest.entry);
                     pkg.path = std::path::absolute(&entry).unwrap_or(entry.clone());
@@ -357,5 +407,53 @@ impl<H: Host> Engine<H> {
     /// Take the extension-emitted events accumulated so far.
     pub fn take_ext_events(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.ext_events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // shrike.ini: `net = ext:host, ext:*.suffix` per granted host (the same
+    // ext:item shape as `deny = ext:cap`).
+    const INI: &str = "# owner grants\nnet = player:api.example.com, player:*.cdn.example.com # music\nnet = other:x.test\ndeny = player:audio\n";
+
+    #[test]
+    fn shrike_ini_net_grants_add_hosts_for_a_user_configured_source() {
+        let grants = ini_pairs(INI, "net");
+        assert_eq!(
+            grants,
+            vec![
+                ("player".to_string(), "api.example.com".to_string()),
+                ("player".to_string(), "*.cdn.example.com".to_string()),
+                ("other".to_string(), "x.test".to_string()),
+            ]
+        );
+        // The manifest's own allowlist plus the owner's grants for it; a host
+        // already in the manifest is not listed twice.
+        let manifest = vec!["manifest.example".to_string(), "api.example.com".to_string()];
+        let (allow, granted) = net_allow_for("player", &manifest, &grants);
+        assert_eq!(
+            allow,
+            vec![
+                "manifest.example".to_string(),
+                "api.example.com".to_string(),
+                "*.cdn.example.com".to_string(),
+            ]
+        );
+        assert_eq!(granted, 1);
+        // An extension the owner granted nothing to keeps exactly its manifest
+        // list (empty: no network at all).
+        let (allow, granted) = net_allow_for("unlisted", &manifest, &grants);
+        assert_eq!((allow, granted), (manifest.clone(), 0));
+        assert_eq!(
+            net_allow_for("unlisted", &[], &grants),
+            (Vec::new(), 0)
+        );
+        // The `deny` lines of the same file still parse as before.
+        assert_eq!(
+            ini_pairs(INI, "deny"),
+            vec![("player".to_string(), "audio".to_string())]
+        );
     }
 }

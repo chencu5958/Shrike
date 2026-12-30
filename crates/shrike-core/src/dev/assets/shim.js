@@ -549,6 +549,7 @@
 				S.apps.push({
 					id: sid,
 					label: label === undefined || label === null ? "" : String(label),
+					icon: options && typeof options === "object" ? options.icon : undefined,
 					draw,
 					keys: options && typeof options === "object" ? options.keys : undefined,
 				});

@@ -199,12 +199,18 @@ impl ViseHost {
 /// per-call `ViseHost` values.
 static TILES: std::sync::Mutex<Option<super::glass::Tiles>> = std::sync::Mutex::new(None);
 
-/// Register the tile `name` (retried until the host accepts it). True when
-/// the host has the tile.
-pub fn phone_tile_add(host: &ViseHost, name: &str, label: &str) -> bool {
+/// Register the tile `name` (retried until the host accepts it). `icon` is
+/// the RGBA8 icon the extension supplied; `None` draws the generated one.
+/// True when the host has the tile.
+pub fn phone_tile_add(
+    host: &ViseHost,
+    name: &str,
+    label: &str,
+    icon: Option<&shrike_core::phone::TileIcon>,
+) -> bool {
     let mut guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
     let tiles = guard.get_or_insert_with(super::glass::Tiles::new);
-    tiles.add(name, label);
+    tiles.add(name, label, icon.cloned());
     tiles.poll(host, name);
     tiles.is_registered(name)
 }
@@ -300,8 +306,13 @@ impl Host for ViseHost {
         phone_state()
     }
 
-    fn phone_tile_add(&mut self, name: &str, label: &str) -> bool {
-        phone_tile_add(self, name, label)
+    fn phone_tile_add(
+        &mut self,
+        name: &str,
+        label: &str,
+        icon: Option<&shrike_core::phone::TileIcon>,
+    ) -> bool {
+        phone_tile_add(self, name, label, icon)
     }
 
     fn phone_tile_poll(&mut self, name: &str) -> u32 {

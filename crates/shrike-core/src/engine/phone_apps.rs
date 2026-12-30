@@ -71,7 +71,7 @@ impl<H: Host> Engine<H> {
     /// unless its manifest declares the background capability.
     /// `background: [audio]` / `[video]` is the product guarantee — media
     /// keeps playing outside its own screen only when declared
-    /// (phone-music's now playing); everything else pauses here, so an app
+    /// (shrike-music's now playing); everything else pauses here, so an app
     /// that forgot to stop its own media cannot keep playing.
     pub fn screen_left_stop_media(&mut self) {
         // Every track whose owner did not declare `background: [audio]`
@@ -209,16 +209,24 @@ impl<H: Host> Engine<H> {
     /// Phone apps: register the tiles the host does not have yet and take the
     /// launches of the registered ones into the app's tap counter.
     pub(super) fn poll_phone_apps(&mut self) {
-        let pending: Vec<(String, String, String, bool)> = {
+        let pending: Vec<(String, String, String, bool, Option<crate::phone::TileIcon>)> = {
             let apps = self.phone.apps.lock().unwrap_or_else(|e| e.into_inner());
             apps.iter()
                 .filter(|a| a.name != phone::CORE_APP)
-                .map(|a| (a.id.clone(), a.name.clone(), a.label.clone(), !a.tile))
+                .map(|a| {
+                    (
+                        a.id.clone(),
+                        a.name.clone(),
+                        a.label.clone(),
+                        !a.tile,
+                        a.icon.clone(),
+                    )
+                })
                 .collect()
         };
-        for (id, name, label, needs_tile) in pending {
+        for (id, name, label, needs_tile, icon) in pending {
             if needs_tile {
-                if !self.host.phone_tile_add(&name, &label) {
+                if !self.host.phone_tile_add(&name, &label, icon.as_ref()) {
                     continue;
                 }
                 {

@@ -134,6 +134,12 @@ var shrike = (function () {
     }
     return map;
   }
+  // `options.icon`: a picture file in the extension's assets folder for the
+  // app's tile on the phone home grid (undefined: the host's own icon).
+  function phoneIcon(options) {
+    var spec = (options && typeof options === "object") ? options.icon : undefined;
+    return (typeof spec === "string" && spec) ? spec : undefined;
+  }
   return {
     log: function (m) { __shrike_log(String(m)); },
     // An event to the host: the host decides what to do with it; nothing in
@@ -327,7 +333,7 @@ var shrike = (function () {
         var sid = String(id);
         var text = (label === undefined || label === null) ? "" : String(label);
         apps.push({ id: sid, label: text, draw: draw, ext: cur });
-        __shrike_phone_app(sid, text, phoneKeyMap(options));
+        __shrike_phone_app(sid, text, phoneKeyMap(options), phoneIcon(options));
       }
     },
     // SRK modules: native capabilities the host adapter registered with Core
