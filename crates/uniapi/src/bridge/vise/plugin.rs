@@ -22,6 +22,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
 
 /// Host events the plugin answers.
 pub const EVENTS: &[&str] = &["shrike.ping"];
@@ -392,16 +393,28 @@ impl VisePlugin for ShrikePlugin {
         // switched off every tick so the home grid under the screen stays
         // still.
         let on_glass = self.display.is_on_glass();
+        let preview = self.engine.phone_preview();
         let paused = self.engine.paused();
         let vks = take_raw_keys();
         let typed = take_typed();
         let held = held_keys();
         if !paused {
-            self.engine
-                .phone_raw_keys(if on_glass { &vks } else { &[] });
-            self.engine
-                .phone_held_keys(if on_glass { &held } else { &[] });
-            self.engine.phone_typed(if on_glass { &typed } else { "" });
+            if on_glass {
+                self.engine.phone_raw_keys(&vks);
+                self.engine.phone_held_keys(&held);
+                self.engine.phone_typed(&typed);
+            } else if preview {
+                // The dev page previews the phone with the game phone closed
+                // (or not mirrored): the page drives the app. The game's own
+                // phone controls stay live and the host keyboard is not
+                // routed to the app.
+                self.engine.phone_preview_keys_off();
+                self.engine.phone_held_keys(&[]);
+            } else {
+                self.engine.phone_raw_keys(&[]);
+                self.engine.phone_held_keys(&[]);
+                self.engine.phone_typed("");
+            }
         }
         let override_nav = self.engine.phone_nav_override();
         // While the menu is open its own keys belong to the game: do not
@@ -457,8 +470,17 @@ impl VisePlugin for ShrikePlugin {
         }
         self.engine.tick(dt);
 
+        // Host adapter work after the tick, timed and reported to Core's
+        // telemetry (`frame.<phase>` spans on the tick's clock, see
+        // `Engine::report_frame_span`) so the Perf / Flame pages show where a
+        // frame went: the phone tile poll, the phone display (raster +
+        // upload into the game), the phone shell, the focus log, events.
+        let micros = |t: Instant| t.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let mut frame_at = 0u32;
+
         // A tap on the phone tile opens the app screen and asks Core for the
         // hello payload.
+        let phase = Instant::now();
         let taps = self.phone.poll(dt, host);
         if taps > 0 {
             self.engine.phone_tapped();
@@ -467,10 +489,14 @@ impl VisePlugin for ShrikePlugin {
                 r#"{"text":"Hello World","from":"shrike-core"}"#,
             );
         }
+        let took = micros(phase);
+        self.engine.report_frame_span("poll", frame_at, took, 1);
+        frame_at += took;
 
         // Phone display: when an app drew a screen this tick, draw the same
         // list on the phone's own render target (1:1 with the glass). The dev
         // page can take the screen over: then the in-game phone is left alone.
+        let phase = Instant::now();
         let mirror = self.engine.dev_mirror();
         if mirror != self.display.mirror() {
             self.display.set_mirror(mirror);
@@ -486,10 +512,37 @@ impl VisePlugin for ShrikePlugin {
         let glass = self.engine.phone_glass();
         let live = self.engine.phone_glass_live();
         let now = self.engine.now();
-        self.display.tick(host, now, live, &glass);
-        self.phone_shell(host);
-        self.debug.tick(host, now);
+        // Dev preview with the game phone closed: the screen belongs to the
+        // page; the in-game phone stays untouched (no uploads for a phone
+        // nobody has open).
+        let show = mirror && (self.engine.phone_state().open || !self.engine.phone_preview());
+        self.display.tick(host, now, live && show, &glass);
+        let took = micros(phase);
+        self.engine.report_frame_span("display", frame_at, took, 1);
+        let d = self.display.timing;
+        if d.raster_us > 0 {
+            self.engine
+                .report_frame_span("display.raster", frame_at + d.raster_at_us.min(took), d.raster_us, 2);
+        }
+        if d.upload_us > 0 {
+            self.engine
+                .report_frame_span("display.upload", frame_at + d.upload_at_us.min(took), d.upload_us, 2);
+        }
+        frame_at += took;
 
+        let phase = Instant::now();
+        self.phone_shell(host);
+        let took = micros(phase);
+        self.engine.report_frame_span("shell", frame_at, took, 1);
+        frame_at += took;
+
+        let phase = Instant::now();
+        self.debug.tick(host, now);
+        let took = micros(phase);
+        self.engine.report_frame_span("focuslog", frame_at, took, 1);
+        frame_at += took;
+
+        let phase = Instant::now();
         let events = self.engine.take_events();
         let ext_events = self.engine.take_ext_events();
         for line in events {
@@ -499,6 +552,49 @@ impl VisePlugin for ShrikePlugin {
             let status = host.emit(&name, &payload);
             if status != VISE_OK {
                 host.log(VISE_LOG_INFO, &format!("emit {name} failed: {status}"));
+            }
+        }
+        self.engine.report_frame_span("events", frame_at, micros(phase), 1);
+
+        // A hitch is written down: the host's perf watch names the plugin
+        // ("perf hitch: severe … top uniapi …"); this line says which phase
+        // it was, so vise.log alone is enough to tell a slow draw, the
+        // rasterizer, the upload or a slow call into the game apart.
+        if let Some(s) = self.engine.telemetry().samples.back() {
+            let total = s.total_us.saturating_add(s.frame_us);
+            if total >= shrike_core::debug::HITCH_US {
+                let ms = |us: u32| us as f32 / 1000.0;
+                let after: Vec<String> = s
+                    .spans
+                    .iter()
+                    .filter(|sp| sp.name.starts_with("frame."))
+                    .map(|sp| {
+                        format!(
+                            "{} {:.1}",
+                            sp.name.trim_start_matches("frame."),
+                            ms(sp.dur_us)
+                        )
+                    })
+                    .collect();
+                host.log(
+                    if total >= 8_000 { VISE_LOG_WARN } else { VISE_LOG_INFO },
+                    &format!(
+                        "shrike hitch: {:.1} ms = tick {:.1} (ui {:.1} · logic {:.1} · apps {:.1} · srk {:.1} · ext {:.1} · open {:.1} · fold {:.1} · sync {:.1} · host {:.1}) + after {:.1} ({})",
+                        ms(total),
+                        ms(s.total_us),
+                        ms(s.ui_us),
+                        ms(s.logic_us),
+                        ms(s.apps_us),
+                        ms(s.srk_us),
+                        ms(s.ext_us),
+                        ms(s.open_us),
+                        ms(s.fold_us),
+                        ms(s.sync_us),
+                        ms(s.host_us),
+                        ms(s.frame_us),
+                        after.join(" · ")
+                    ),
+                );
             }
         }
     }

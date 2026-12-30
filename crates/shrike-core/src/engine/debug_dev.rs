@@ -8,6 +8,15 @@ impl<H: Host> Engine<H> {
         &self.telemetry
     }
 
+    /// Report a phase of the host adapter's own work after the tick (the
+    /// phone display, the overlay, ...) for the Perf and Flame pages: a
+    /// `frame.<name>` span `start_us` after the tick ended, lasting `dur_us`
+    /// (microseconds); `depth` is the flame row (1 = top level).
+    pub fn report_frame_span(&mut self, name: &str, start_us: u32, dur_us: u32, depth: u8) {
+        self.telemetry
+            .push_frame_span(&format!("frame.{name}"), start_us, dur_us, depth);
+    }
+
     /// F3: show / hide the DebugUI panel.
     pub fn toggle_debug(&mut self) {
         self.debug_view.open = !self.debug_view.open;

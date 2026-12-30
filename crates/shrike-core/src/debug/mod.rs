@@ -52,6 +52,14 @@ pub struct Span {
 
 /// One tick's timings. The phase times add up to `total_us` (minus the time
 /// spent recording telemetry itself).
+///
+/// `host_us` is not a phase of its own: it is the part of `ui`, `logic` and
+/// `apps` spent inside calls to the host (the game), measured around each
+/// call, and overlaps those phases.
+///
+/// `frame_us` is the time of the host adapter's own work after the tick
+/// (phone display, overlay, ...), reported with [`Telemetry::push_frame_span`];
+/// it starts at `total_us` on the same clock.
 #[derive(Clone, Debug)]
 pub struct TickSample {
     pub seq: u64,
@@ -59,8 +67,21 @@ pub struct TickSample {
     pub total_us: u32,
     pub ui_us: u32,
     pub logic_us: u32,
+    /// Phone apps: tile registration and launches (`poll_phone_apps`) and
+    /// input the dev page sent.
+    pub apps_us: u32,
+    /// SRK modules ticked while their app screen is up.
+    pub srk_us: u32,
     pub ext_us: u32,
+    /// `shrike.host.openUrl`: launching the browser (after the callbacks).
+    pub open_us: u32,
     pub fold_us: u32,
+    /// Core's own state topics and the extensions folder check.
+    pub sync_us: u32,
+    /// Host (game) calls made during the tick, anywhere in it.
+    pub host_us: u32,
+    /// Host adapter work after the tick, see [`Telemetry::push_frame_span`].
+    pub frame_us: u32,
     pub interrupted: bool,
     pub spans: Vec<Span>,
 }
@@ -77,7 +98,8 @@ pub struct ExtInfo {
     /// True once the extension failed too many times in a row: its tick and
     /// draw callbacks are skipped until it is loaded again (`DEGRADE_AFTER`).
     pub degraded: bool,
-    /// Time spent in this extension's tick callbacks during the last tick.
+    /// Time spent in this extension's tick and phone draw callbacks during
+    /// the last tick.
     pub last_us: u32,
 }
 
@@ -178,6 +200,24 @@ impl Telemetry {
         }
     }
 
+    /// Report a phase of the host adapter's own work for the last tick (the
+    /// phone display, the overlay, ...): a span `start_us` after the tick
+    /// ended, lasting `dur_us`, on the same clock; `depth` is the flame row
+    /// (1 = a top-level phase, deeper = inside one). Not reported when no
+    /// tick has been recorded yet.
+    pub fn push_frame_span(&mut self, name: &str, start_us: u32, dur_us: u32, depth: u8) {
+        let Some(sample) = self.samples.back_mut() else {
+            return;
+        };
+        sample.spans.push(Span {
+            name: name.to_string(),
+            start_us: sample.total_us.saturating_add(start_us),
+            dur_us,
+            depth,
+        });
+        sample.frame_us = sample.frame_us.max(start_us.saturating_add(dur_us));
+    }
+
     /// Insert or replace a metric by `(section, name)`.
     pub fn upsert_metric(&mut self, metric: Metric) {
         match self
@@ -265,8 +305,21 @@ pub fn snapshot_json(t: &Telemetry, view: &DebugView) -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"seq\":{},\"dt\":{:.4},\"total\":{},\"ui\":{},\"logic\":{},\"ext\":{},\"fold\":{},\"interrupted\":{},\"spans\":[",
-            s.seq, s.dt, s.total_us, s.ui_us, s.logic_us, s.ext_us, s.fold_us, s.interrupted
+            "{{\"seq\":{},\"dt\":{:.4},\"total\":{},\"ui\":{},\"logic\":{},\"apps\":{},\"srk\":{},\"ext\":{},\"open\":{},\"fold\":{},\"sync\":{},\"host\":{},\"frame\":{},\"interrupted\":{},\"spans\":[",
+            s.seq,
+            s.dt,
+            s.total_us,
+            s.ui_us,
+            s.logic_us,
+            s.apps_us,
+            s.srk_us,
+            s.ext_us,
+            s.open_us,
+            s.fold_us,
+            s.sync_us,
+            s.host_us,
+            s.frame_us,
+            s.interrupted
         ));
         for (j, sp) in s.spans.iter().enumerate() {
             if j > 0 {

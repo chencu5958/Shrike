@@ -13,6 +13,7 @@
 	const statusEl = $("status");
 	const dotEl = $("dot");
 	const mirrorBox = $("mirror");
+	const previewBox = $("preview");
 	const takeoverBox = $("takeover");
 
 	const VIEWS = {
@@ -425,8 +426,15 @@
 		}
 		let worst = t.samples[0];
 		for (const s of t.samples) if (s.total > worst.total) worst = s;
-		line(d, `worst #${worst.seq} ${ms(worst.total)}  ui ${ms(worst.ui)} · logic ${ms(worst.logic)} · ext ${ms(worst.ext)} · fold ${ms(worst.fold)}`);
-		line(d, `last  #${last.seq} ${ms(last.total)}  ui ${ms(last.ui)} · logic ${ms(last.logic)} · ext ${ms(last.ext)} · fold ${ms(last.fold)}`);
+		const phases = (s) =>
+			`ui ${ms(s.ui)} · logic ${ms(s.logic)} · apps ${ms(s.apps || 0)} · srk ${ms(s.srk || 0)} · ext ${ms(s.ext)} · open ${ms(s.open || 0)} · fold ${ms(s.fold)} · sync ${ms(s.sync || 0)} · host ${ms(s.host || 0)}`;
+		const after = (s) => {
+			const parts = s.spans.filter((sp) => sp.name.indexOf("frame.") === 0);
+			return `after tick ${ms(s.frame || 0)}` + parts.map((sp) => ` · ${sp.name.slice(6)} ${ms(sp.dur)}`).join("");
+		};
+		line(d, `worst #${worst.seq} ${ms(worst.total)}  ${phases(worst)}`);
+		line(d, `last  #${last.seq} ${ms(last.total)}  ${phases(last)}`);
+		line(d, `      ${after(last)}`, "dim");
 		line(d, `each bar = one tick · green < 1 ms · amber < ${t.hitch_us / 1000} ms · red >= ${t.hitch_us / 1000} ms`, "dim");
 	}
 
@@ -456,7 +464,7 @@
 		if (depth === 0) return "#4d566e";
 		if (name === "ext.tick") return "#3873cc";
 		if (name.indexOf("ext:") === 0) return "#5aa6ff";
-		if (name === "debug") return "#a687ff";
+		if (name === "debug" || name.indexOf("frame.") === 0) return "#a687ff";
 		return "#ffb840";
 	}
 
@@ -472,9 +480,9 @@
 		}
 		const s = t.samples[t.samples.length - 1];
 		sec(info, "LAST TICK · FLAME");
-		line(info, `tick #${s.seq} · ${ms(s.total)} · ${s.spans.length} span(s) · row = depth · wider = longer`);
-		const scale = Math.max(s.total, 100);
-		for (const sp of s.spans.slice(0, 11)) {
+		line(info, `tick #${s.seq} · ${ms(s.total)}${s.frame ? ` (+${ms(s.frame)} after)` : ""} · ${s.spans.length} span(s) · row = depth · wider = longer`);
+		const scale = Math.max(s.total + (s.frame || 0), 100);
+		for (const sp of s.spans.slice(0, 16)) {
 			const indent = "  ".repeat(sp.depth);
 			const pct = ((sp.dur * 100) / scale).toFixed(1) + "%";
 			line(list, `${indent}${sp.name}  ${Math.round(sp.dur)} us  ${pct}`, sp.depth === 0 ? "" : "dim");
@@ -491,7 +499,7 @@
 		const h = canvas.clientHeight;
 		ctx.clearRect(0, 0, w, h);
 		const s = dbg.samples[dbg.samples.length - 1];
-		const scale = Math.max(s.total, 100);
+		const scale = Math.max(s.total + (s.frame || 0), 100);
 		const rowH = 19;
 		for (const sp of s.spans) {
 			if (sp.depth >= 8) continue;
@@ -625,8 +633,10 @@
 		st = Object.assign(st || {}, s);
 		if (st.tick !== undefined) $("tick").textContent = "tick " + st.tick;
 		if (st.mirror !== undefined) mirrorBox.checked = !!st.mirror;
+		if (st.preview !== undefined) previewBox.checked = !!st.preview;
 		if (st.audio !== undefined) takeoverBox.checked = !!st.audio;
 		if (st.apps) renderPhoneApps(st.apps, st.active || "");
+		updatePhoneState();
 		if (st.logs) $("logs").textContent = st.logs.join("\n");
 		renderExtBadge();
 		if (view === "extensions") renderExtTable();
@@ -667,6 +677,23 @@
 		dotEl.classList.toggle("on", !!ok);
 	}
 
+	// --- phone input: clicks on the screen are taps, the pad / keyboard are
+	// the app's navigation keys, the text box is typed text. All of it goes to
+	// Core through /api/phone/* and reaches the app in the next tick (also
+	// while the in-game phone is closed, with the preview switch on) ---
+
+	function updatePhoneState() {
+		const el = $("phoneState");
+		if (!el) return;
+		const where = st && st.open
+			? "the in-game phone is open"
+			: st && st.preview
+				? "the in-game phone is closed: previewing here"
+				: "the in-game phone is closed";
+		const active = phoneActive ? "app " + phoneActive : "no app screen";
+		el.textContent = where + " · " + active + (phoneLive ? " · live" : "");
+	}
+
 	async function post(url, body) {
 		try {
 			await fetch(url, { method: "POST", body });
@@ -701,6 +728,7 @@
 		phoneOps = data.ops;
 		phoneActive = data.active || "";
 		phoneLive = !!data.live;
+		updatePhoneState();
 		if (data.w > 0 && data.h > 0) {
 			phoneSize = [data.w, data.h];
 			setAspect(phoneCanvas, data.w, data.h);
@@ -771,6 +799,42 @@
 	$("probeToggle").onclick = () => post("/api/debug", "toggle");
 	$("probeNext").onclick = () => post("/api/debug", "next");
 	mirrorBox.onchange = () => post("/api/mirror", mirrorBox.checked ? "on" : "off");
+	previewBox.onchange = () => post("/api/preview", previewBox.checked ? "on" : "off");
+	phoneCanvas.addEventListener("click", () => {
+		// Tap the app screen (apps receive tap counts, not positions).
+		post("/api/phone/tap", "1");
+		if (phoneCanvas.focus) phoneCanvas.focus();
+	});
+	document.querySelectorAll("#phonePad button[data-key]").forEach((b) => {
+		b.onclick = () => post("/api/phone/key", b.dataset.key);
+	});
+	$("phoneTextForm").onsubmit = (ev) => {
+		ev.preventDefault();
+		const input = $("phoneText");
+		if (!input.value) return;
+		post("/api/phone/text", input.value);
+		input.value = "";
+	};
+	// The keyboard drives the app while the phone view is up: arrows, Enter
+	// (accept), Backspace / Escape (back). Typing goes to the text box.
+	const PHONE_KEYS = {
+		ArrowUp: "up",
+		ArrowDown: "down",
+		ArrowLeft: "left",
+		ArrowRight: "right",
+		Enter: "accept",
+		Backspace: "back",
+		Escape: "back",
+	};
+	document.addEventListener("keydown", (ev) => {
+		if (view !== "phone") return;
+		const tag = (ev.target && ev.target.tagName) || "";
+		if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+		const key = PHONE_KEYS[ev.key];
+		if (!key) return;
+		ev.preventDefault();
+		post("/api/phone/key", key);
+	});
 	takeoverBox.onchange = () => {
 		// A user gesture: from here on the page may start the audio elements.
 		audioUnlocked = takeoverBox.checked || audioUnlocked;

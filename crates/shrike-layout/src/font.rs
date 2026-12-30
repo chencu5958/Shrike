@@ -153,6 +153,31 @@ pub fn measure(style: Style, text: &str, size_px: f32) -> f32 {
 
 /// Pixels the pen moves on for `code` at `size_px` in `style`.
 pub fn advance(style: Style, code: u32, size_px: f32) -> f32 {
+    // Layout asks for the same advances thousands of times (every character of
+    // every line, in every measure pass): memoized per (style, size, char).
+    let q = quantize(size_px);
+    let key = ((style.code() as u64) << 60) | (((q * 4.0) as u64) << 32) | code as u64;
+    if let Ok(map) = advance_cache().lock() {
+        if let Some(v) = map.get(&key) {
+            return *v;
+        }
+    }
+    let v = advance_uncached(style, code, size_px);
+    if let Ok(mut map) = advance_cache().lock() {
+        if map.len() >= 1 << 16 {
+            map.clear();
+        }
+        map.insert(key, v);
+    }
+    v
+}
+
+fn advance_cache() -> &'static Mutex<HashMap<u64, f32>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn advance_uncached(style: Style, code: u32, size_px: f32) -> f32 {
     let Some(ch) = char::from_u32(code) else { return 0.0 };
     let Some(font) = face_for(style, ch) else { return 0.0 };
     let id = font.glyph_id(ch);

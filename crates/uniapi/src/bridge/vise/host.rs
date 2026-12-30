@@ -551,12 +551,25 @@ pub fn host_ptr() -> *mut ViseHostApiV1 {
 
 /// Open `url` in the player's default browser (`ShellExecuteW`). Only http and
 /// https URLs are handed over; anything else returns false without a shell
-/// call. False also when the shell could not start the browser.
+/// call. The shell call runs on its own thread: starting the browser blocks
+/// for tens to hundreds of milliseconds (seen in game: 52–340 ms), which on
+/// the script thread stalled the tick. True = handed to the worker.
 #[cfg(windows)]
 pub fn open_url(url: &str) -> bool {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return false;
     }
+    let url = url.to_string();
+    std::thread::Builder::new()
+        .name("shrike-open-url".into())
+        .spawn(move || {
+            let _ = shell_open(&url);
+        })
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn shell_open(url: &str) -> bool {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteW(

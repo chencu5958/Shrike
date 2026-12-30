@@ -26,8 +26,14 @@ fn sample(seq: u64, total_us: u32, spans: Vec<Span>) -> TickSample {
         total_us,
         ui_us: total_us / 4,
         logic_us: total_us / 4,
+        apps_us: 0,
+        srk_us: 0,
         ext_us: total_us / 4,
+        open_us: 0,
         fold_us: total_us / 4,
+        sync_us: 0,
+        host_us: 0,
+        frame_us: 0,
         interrupted: false,
         spans,
     }
@@ -137,7 +143,12 @@ fn perf_page_draws_one_bar_per_sample_and_reports_worst() {
         ts.iter().any(|s| s.contains("hitches ≥4 ms: 1")),
         "{ts:?}"
     );
-    assert!(ts.iter().any(|s| s.contains("worst #2 9.00 ms")), "{ts:?}");
+    assert!(ts.iter().any(|s| s.contains("worst #2  9.00 ms")), "{ts:?}");
+    assert!(
+        ts.iter().any(|s| s.contains("ui 2.25 · logic 2.25 · apps 0.00 · srk 0.00 · ext 2.25 · open 0.00 · fold 2.25 · sync 0.00 · host 0.00")),
+        "the worst sample's phases: {ts:?}"
+    );
+    assert!(ts.iter().any(|s| s == "after tick 0.00 ms"), "{ts:?}");
     // 3 bars after the chart background rect.
     let bars = f
         .cmds
@@ -286,7 +297,7 @@ fn snapshot_json_carries_everything_the_panel_shows() {
         r#""budget_ms":50,"history":120,"hitch_us":4000"#,
         r#""listeners":2"#,
         r#""seq":1"#,
-        r#""samples":[{"seq":1,"dt":0.0830,"total":900,"ui":225,"logic":225,"ext":225,"fold":225,"interrupted":false,"spans":[{"name":"tick","start":0,"dur":900,"depth":0},{"name":"ext:phone.js","start":300,"dur":120,"depth":2}]}]"#,
+        r#""samples":[{"seq":1,"dt":0.0830,"total":900,"ui":225,"logic":225,"apps":0,"srk":0,"ext":225,"open":0,"fold":225,"sync":0,"host":0,"frame":0,"interrupted":false,"spans":[{"name":"tick","start":0,"dur":900,"depth":0},{"name":"ext:phone.js","start":300,"dur":120,"depth":2}]}]"#,
         r#"{"name":"phone.js","version":"0.1.0","bytes":1048,"error":null,"degraded":true,"last_us":120}"#,
         r#"{"name":"bad.js","version":"","bytes":120,"error":"SyntaxError: unexpected token","degraded":false,"last_us":0}"#,
         r#"{"section":"probe","name":"frames","value":7,"unit":"f"}"#,
@@ -301,4 +312,38 @@ fn snapshot_json_carries_everything_the_panel_shows() {
     assert!(json.starts_with('{') && json.ends_with('}'));
     assert_eq!(json.matches('{').count(), json.matches('}').count(), "{json}");
     assert_eq!(json.matches('[').count(), json.matches(']').count(), "{json}");
+}
+
+#[test]
+fn frame_spans_are_placed_after_the_tick_on_the_same_clock() {
+    let mut t = telemetry();
+    t.record(sample(0, 1_000, Vec::new()));
+    t.push_frame_span("frame.display", 0, 400, 1);
+    t.push_frame_span("frame.display.upload", 100, 250, 2);
+    t.push_frame_span("frame.debug", 500, 300, 1);
+    let s = t.samples.back().unwrap();
+    assert_eq!(s.frame_us, 800, "the furthest end, not the sum");
+    let span = |name: &str| s.spans.iter().find(|x| x.name == name).unwrap();
+    assert_eq!((span("frame.display").start_us, span("frame.display").depth), (1_000, 1));
+    assert_eq!((span("frame.display.upload").start_us, span("frame.display.upload").depth), (1_100, 2));
+    assert_eq!((span("frame.debug").start_us, span("frame.debug").dur_us), (1_500, 300));
+    // The Perf page names them; the Flame page's scale includes them.
+    let mut f = frame();
+    draw(&mut f, &t, &DebugView { open: true, page: 1 });
+    let ts = texts(&f);
+    assert!(
+        ts.iter().any(|x| x == "after tick 0.80 ms · display 0.40 · display.upload 0.25 · debug 0.30"),
+        "{ts:?}"
+    );
+    let mut f = frame();
+    draw(&mut f, &t, &DebugView { open: true, page: 2 });
+    assert!(
+        texts(&f).iter().any(|x| x.contains("(+0.80 after)")),
+        "{:?}",
+        texts(&f)
+    );
+    // No tick yet: nothing to attach to.
+    let mut empty = Telemetry::default();
+    empty.push_frame_span("frame.display", 0, 10, 1);
+    assert!(empty.samples.is_empty());
 }

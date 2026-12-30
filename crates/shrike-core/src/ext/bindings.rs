@@ -1472,13 +1472,9 @@ pub(super) fn install(
                         .push(format!("host.openUrl: only http/https URLs: {url}"));
                     return false;
                 }
-                let opener = shared.borrow().open_url.clone();
-                let ok = opener.map(|f| f(&url)).unwrap_or(false);
-                shared.borrow_mut().logs.push(format!(
-                    "host.openUrl: {url} ({})",
-                    if ok { "opened" } else { "failed" }
-                ));
-                ok
+                // Queued: Core opens it after the tick (the launch blocks).
+                shared.borrow_mut().open_urls.push(url);
+                true
             })?,
         )?;
     }

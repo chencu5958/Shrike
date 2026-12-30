@@ -73,6 +73,11 @@ const UPLOAD_LOG_S: f64 = 5.0;
 /// A rasterized frame that takes longer than this keeps the previous good
 /// picture instead of uploading (VISE's own `raster_frame` uses 8 ms).
 const RASTER_BUDGET: Duration = Duration::from_millis(8);
+
+/// A duration in microseconds, saturating (the debug pages show u32 µs).
+fn micros(d: Duration) -> u32 {
+    d.as_micros().min(u32::MAX as u128) as u32
+}
 /// After this many frames in a row went over the raster budget the next one
 /// is uploaded anyway: a slow raster is better than a screen that never moves.
 const MAX_BUDGET_SKIPS: u32 = 3;
@@ -190,6 +195,27 @@ pub struct PhoneDisplay {
     /// list is reference counts, not megabytes.
     prev_cmds: Vec<DrawCmd>,
     prev_images: Vec<shrike_core::ui::ImageUpload>,
+    /// The raster layer's worker, when the async layer is on (`None`: the
+    /// raster runs inline on the script thread).
+    async_raster: Option<layers::AsyncRaster>,
+    /// The hash of the frame the raster worker is drawing, if any.
+    pending_hash: Option<u64>,
+    /// Timings of the last [`PhoneDisplay::tick`] (shown by the debug pages).
+    pub timing: DisplayTiming,
+}
+
+/// What the last [`PhoneDisplay::tick`] spent its time on, in microseconds
+/// from the start of that tick (all zero until it ran).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DisplayTiming {
+    /// The whole tick (copying the draw list, hashing, raster, upload, draw).
+    pub total_us: u32,
+    /// Rasterizing the screen picture (whole or the changed region).
+    pub raster_at_us: u32,
+    pub raster_us: u32,
+    /// The picture upload into the game (`picture_rgba`).
+    pub upload_at_us: u32,
+    pub upload_us: u32,
 }
 
 impl Default for PhoneDisplay {
@@ -241,6 +267,9 @@ impl PhoneDisplay {
             video_state: HashMap::new(),
             prev_cmds: Vec::new(),
             prev_images: Vec::new(),
+            async_raster: None,
+            pending_hash: None,
+            timing: DisplayTiming::default(),
         }
     }
 
@@ -299,6 +328,15 @@ impl PhoneDisplay {
     /// `frame` is the phone glass draw list (coordinates in display pixels,
     /// `GLASS_W` x `GLASS_H`). Returns true when the screen is on the glass.
     pub fn tick(&mut self, host: &ViseHost, now: f64, live: bool, frame: &SharedUi) -> bool {
+        let started = Instant::now();
+        self.timing = DisplayTiming::default();
+        let on = self.tick_inner(host, now, live, frame);
+        self.timing.total_us = micros(started.elapsed());
+        on
+    }
+
+    fn tick_inner(&mut self, host: &ViseHost, now: f64, live: bool, frame: &SharedUi) -> bool {
+        let tick_start = Instant::now();
         if !self.mirror {
             // The dev page asked for the screen itself: give the phone its
             // own target back (once) and stay off it.
@@ -374,6 +412,7 @@ impl PhoneDisplay {
                 && (hash != self.frame_hash || self.picture_key.is_none() || self.fresh)
             {
                 let started = Instant::now();
+                self.timing.raster_at_us = micros(started.duration_since(tick_start));
                 // Partial repaint: when the previous frame's commands are
                 // known and the tree shape did not change, only the changed
                 // region is repainted (the pixels buffer keeps the rest of
@@ -405,6 +444,7 @@ impl PhoneDisplay {
                     }
                 }
                 let took = started.elapsed();
+                self.timing.raster_us = micros(took);
                 // Over the raster budget: keep the previous good picture and
                 // leave the hash alone so the frame is tried again next tick.
                 // A run of skipped frames ends: a screen that never moves is
@@ -445,7 +485,10 @@ impl PhoneDisplay {
                     // the equal commands repaint identically anyway).
                     self.prev_cmds = cmds.clone();
                     self.prev_images = images.clone();
+                    let upload_started = Instant::now();
                     self.upload_frame(host);
+                    self.timing.upload_at_us = micros(upload_started.duration_since(tick_start));
+                    self.timing.upload_us = micros(upload_started.elapsed());
                 } else {
                     // The pixels were partially written but kept back: the
                     // buffer no longer matches any command list, so the next
@@ -802,6 +845,7 @@ pub fn joaat(text: &str) -> u32 {
 
 mod debug;
 mod draw;
+mod layers;
 mod painter;
 mod tiles;
 mod upload;

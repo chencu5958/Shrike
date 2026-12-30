@@ -9,7 +9,6 @@ fn new_test_runtime() -> ExtRuntime {
         Arc::new(crate::storage::Storage::new(
             std::env::temp_dir().join("shrike-ext-test-storage"),
         )),
-        Some(Arc::new(|url: &str| url.starts_with("https://"))),
         &crate::api::GameLanguage::english(),
         crate::srk::SrkRegistry::new_shared(),
     )
@@ -521,16 +520,20 @@ fn host_open_url_only_hands_http_and_https_to_the_host() {
         "#,
     )
     .unwrap();
+    // Queued for Core's tick: the browser is never launched inside the
+    // callback (the launch blocks); only http(s) URLs are handed over.
+    assert_eq!(
+        ext.take_open_urls(),
+        vec!["https://example.com/help", "http://example.com/"]
+    );
+    assert!(ext.take_open_urls().is_empty(), "taken once");
     let logs = ext.take_logs();
-    // The test runtime's opener accepts https:// only.
-    assert_eq!(logs[0], "host.openUrl: https://example.com/help (opened)");
-    assert_eq!(logs[1], "ok true");
-    assert_eq!(logs[2], "host.openUrl: http://example.com/ (failed)");
-    assert_eq!(logs[3], "http false");
-    assert_eq!(logs[4], "host.openUrl: only http/https URLs: javascript:alert(1)");
-    assert_eq!(logs[5], "bad false");
-    assert_eq!(logs[6], "host.openUrl: only http/https URLs: file:///C:/Windows/win.ini");
-    assert_eq!(logs[7], "bad2 false");
+    assert_eq!(logs[0], "ok true");
+    assert_eq!(logs[1], "http true");
+    assert_eq!(logs[2], "host.openUrl: only http/https URLs: javascript:alert(1)");
+    assert_eq!(logs[3], "bad false");
+    assert_eq!(logs[4], "host.openUrl: only http/https URLs: file:///C:/Windows/win.ini");
+    assert_eq!(logs[5], "bad2 false");
 }
 
 #[test]
@@ -549,7 +552,6 @@ fn the_kestrel_ui_testkit_bundle_loads_and_draws() {
 		Arc::new(crate::storage::Storage::new(
 			std::env::temp_dir().join("shrike-ext-bundles-storage"),
 		)),
-		Some(Arc::new(|url: &str| url.starts_with("https://"))),
 		&crate::api::GameLanguage {
 			tag: "zh-CN".to_string(),
 		},
@@ -694,7 +696,6 @@ fn a_throwing_app_draw_keeps_the_last_good_frame_and_degrades_the_app() {
         Arc::new(crate::storage::Storage::new(
             std::env::temp_dir().join("shrike-ext-failsoft-storage"),
         )),
-        Some(Arc::new(|url: &str| url.starts_with("https://"))),
         &crate::api::GameLanguage::english(),
         crate::srk::SrkRegistry::new_shared(),
     )
@@ -803,7 +804,6 @@ fn app_frame(source: &str) -> Vec<crate::ui::DrawCmd> {
         Arc::new(crate::storage::Storage::new(
             std::env::temp_dir().join("shrike-ext-batch-storage"),
         )),
-        Some(Arc::new(|url: &str| url.starts_with("https://"))),
         &crate::api::GameLanguage::english(),
         crate::srk::SrkRegistry::new_shared(),
     )
@@ -875,7 +875,6 @@ fn a_failing_draw_of_another_app_goes_home_instead_of_keeping_the_previous_frame
         Arc::new(crate::storage::Storage::new(
             std::env::temp_dir().join("shrike-ext-fail-switch-storage"),
         )),
-        Some(Arc::new(|url: &str| url.starts_with("https://"))),
         &crate::api::GameLanguage::english(),
         crate::srk::SrkRegistry::new_shared(),
     )

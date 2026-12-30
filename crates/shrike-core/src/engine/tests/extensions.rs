@@ -51,9 +51,10 @@ fn broken_bundle_counts_as_a_failure_and_reload_toasts() {
     // Fix the bundle; the mtime poll reloads everything and toasts the result.
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(&bundle, r#"shrike.log("fixed");"#).unwrap();
-    for _ in 0..4 {
-        engine.tick(0.5);
-    }
+    assert!(
+        tick_until_reload(&mut engine, std::time::Duration::from_secs(3)),
+        "the watcher thread never reported the change"
+    );
     assert_eq!(engine.ext_failures(), 0);
     let toast = frame_toast(&engine).expect("the reload toast is on screen");
     assert!(toast.contains("Extensions reloaded (2)"), "{toast}");
@@ -279,9 +280,10 @@ fn extension_folder_hot_reloads_on_change() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(&bundle, r#"shrike.log("probe v2");"#).unwrap();
 
-    for _ in 0..8 {
-        engine.tick(0.5);
-    }
+    assert!(
+        tick_until_reload(&mut engine, std::time::Duration::from_secs(3)),
+        "the watcher thread never reported the change"
+    );
     let events = engine.events().join("
 ");
     assert!(events.contains("extensions changed on disk"), "events:

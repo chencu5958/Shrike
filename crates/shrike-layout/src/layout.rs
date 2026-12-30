@@ -14,6 +14,8 @@
 
 use crate::font;
 use shrike_common::json::{self, Json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use taffy::prelude::*;
 
 /// A text leaf: what to lay out and how to measure it.
@@ -34,7 +36,32 @@ impl Text {
 
     /// Greedy word wrap: break at spaces, split a word that is wider than the
     /// line by characters. `None` = one line per paragraph.
-    pub fn wrap(&self, max_w: Option<f32>) -> Vec<(String, f32)> {
+    ///
+    /// Memoized per (text, size, weight, width): a layout pass asks for the
+    /// same lines several times (every measure pass and again for the result),
+    /// and a rebuild where only a few texts changed reuses the rest.
+    pub fn wrap(&self, max_w: Option<f32>) -> Arc<Vec<(String, f32)>> {
+        let max = max_w
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(f32::to_bits)
+            .unwrap_or(u32::MAX);
+        let key = (self.text.clone(), self.size.to_bits(), self.weight, max);
+        if let Ok(map) = wrap_cache().lock() {
+            if let Some(lines) = map.get(&key) {
+                return lines.clone();
+            }
+        }
+        let lines = Arc::new(self.wrap_uncached(max_w));
+        if let Ok(mut map) = wrap_cache().lock() {
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert(key, lines.clone());
+        }
+        lines
+    }
+
+    fn wrap_uncached(&self, max_w: Option<f32>) -> Vec<(String, f32)> {
         let max = max_w.filter(|w| w.is_finite() && *w > 0.0);
         let space_w = self.width(" ");
         let mut lines: Vec<(String, f32)> = Vec::new();
@@ -101,6 +128,13 @@ impl Text {
         }
         lines
     }
+}
+
+type WrapKey = (String, u32, i32, u32);
+
+fn wrap_cache() -> &'static Mutex<HashMap<WrapKey, Arc<Vec<(String, f32)>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<WrapKey, Arc<Vec<(String, f32)>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Lay out one tree. Never panics: errors come back as `{"error": "..."}`.

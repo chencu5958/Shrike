@@ -70,6 +70,10 @@ pub struct PhoneShared {
     pub tapped: AtomicBool,
     /// Host: the game phone is open.
     pub open: AtomicBool,
+    /// The dev page is previewing the phone display: keep the app screen
+    /// alive (and drawing) while the game phone is closed. Without it the
+    /// screen belongs to the game phone and is put away with it.
+    pub preview: AtomicBool,
     /// Host: normalized phone screen rect, x y w h.
     pub rect: Mutex<[f32; 4]>,
     /// The phone display's draw list, filled by the apps' draw callbacks.
@@ -127,6 +131,7 @@ impl PhoneShared {
         Self {
             tapped: AtomicBool::new(false),
             open: AtomicBool::new(false),
+            preview: AtomicBool::new(false),
             rect: Mutex::new(DEFAULT_RECT),
             glass,
             drawing: AtomicBool::new(false),
@@ -384,6 +389,29 @@ impl PhoneShared {
         self.open.load(Ordering::SeqCst)
     }
 
+    /// True while the dev page previews the phone display (the app screen
+    /// stays up even with the game phone closed).
+    pub fn is_preview(&self) -> bool {
+        self.preview.load(Ordering::SeqCst)
+    }
+
+    /// Turn the dev preview on / off. Turning it off while the game phone is
+    /// closed puts the screen away, exactly like closing the game phone.
+    /// Returns true when the screen was put away by this call (the caller
+    /// stops the leaving screen's media).
+    pub fn set_preview(&self, on: bool) -> bool {
+        let was = self.preview.swap(on, Ordering::SeqCst);
+        if was && !on && !self.is_open() && self.active().is_some() {
+            self.clear_active();
+            self.keys.store(0, Ordering::SeqCst);
+            for word in self.raw_keys.iter() {
+                word.store(0, Ordering::SeqCst);
+            }
+            return true;
+        }
+        false
+    }
+
     /// The audio track of `owner` (created on first use; the track's thread
     /// only opens the output device when a file is actually played).
     pub fn audio_for(&self, owner: &str) -> std::sync::Arc<crate::audio::Audio> {
@@ -431,8 +459,9 @@ impl PhoneShared {
     /// the last good one.
     pub fn set(&self, state: crate::api::PhoneState) {
         self.open.store(state.open, Ordering::SeqCst);
-        // The phone was put away: whatever screen was up is gone.
-        if !state.open {
+        // The phone was put away: whatever screen was up is gone (unless the
+        // dev page is previewing it: then the screen stays up for the page).
+        if !state.open && !self.is_preview() {
             self.clear_active();
             self.keys.store(0, Ordering::SeqCst);
             self.nav_override.store(false, Ordering::SeqCst);
@@ -569,5 +598,35 @@ mod tests {
         phone.done("one");
         assert!(!phone.nav_override());
         assert_eq!(phone.active(), None);
+    }
+
+    #[test]
+    fn the_dev_preview_keeps_the_screen_alive_while_the_phone_is_closed() {
+        let phone = PhoneShared::new();
+        assert!(!phone.is_preview(), "off by default");
+        phone.set_preview(true);
+        phone.set_active("one");
+        phone.push_keys(KEY_UP);
+        phone.set(PhoneState {
+            open: false,
+            rect: [0.0, 0.0, 0.0, 0.0],
+        });
+        assert_eq!(phone.active().as_deref(), Some("one"), "the preview keeps the screen up");
+        assert_eq!(phone.take_keys(), KEY_UP, "its keys are kept for the previewed app");
+
+        // Turning the preview off while the phone is closed puts the screen away.
+        assert!(phone.set_preview(false), "the screen was put away");
+        assert_eq!(phone.active(), None);
+        assert!(!phone.set_preview(false), "nothing left to put away");
+
+        // With the phone open the preview flag changes nothing.
+        phone.set_preview(true);
+        phone.set_active("one");
+        phone.set(PhoneState {
+            open: true,
+            rect: [0.0, 0.0, 0.0, 0.0],
+        });
+        assert!(!phone.set_preview(false), "the open phone keeps the screen");
+        assert_eq!(phone.active().as_deref(), Some("one"));
     }
 }

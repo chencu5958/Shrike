@@ -143,6 +143,42 @@
 				weight: weight || 0,
 				max: max || 0,
 			}),
+		// `shrike.ui.batch`: the same ops the individual calls record, decoded
+		// from the flat number list (see the binding `__shrike_ui_batch`).
+		batch: (nums, texts) => {
+			const t = texts || [];
+			let i = 0;
+			let k = 0;
+			while (i < nums.length) {
+				const c = nums[i++];
+				if (c === 0) {
+					ui.rect(nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8]);
+					i += 9;
+				} else if (c === 1) {
+					ui.rectOutline(nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9]);
+					i += 10;
+				} else if (c === 2) {
+					ui.line(nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8]);
+					i += 9;
+				} else if (c === 3) {
+					ui.gradient(nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9], nums[i + 10], nums[i + 11], nums[i + 12], nums[i + 13]);
+					i += 14;
+				} else if (c === 4) {
+					ui.clip(nums[i], nums[i + 1], nums[i + 2], nums[i + 3]);
+					i += 4;
+				} else if (c === 5) {
+					ui.unclip();
+				} else if (c === 6) {
+					ui.text(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8]);
+					i += 9;
+				} else if (c === 7) {
+					ui.textMax(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9]);
+					i += 10;
+				} else {
+					return;
+				}
+			}
+		},
 		viewport: () => [S.vw, S.vh],
 		// Taffy layout + font metrics run as wasm (the same crate Core links):
 		// `__shrikeLayout` / `__shrikeMeasure` are installed by the page from

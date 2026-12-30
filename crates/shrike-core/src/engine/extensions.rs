@@ -7,7 +7,7 @@ use super::*;
 /// The extensions folder last loaded, with the mtime of every bundle in it.
 pub(super) struct ExtDirState {
     dir: std::path::PathBuf,
-    stamps: Vec<(std::path::PathBuf, std::time::SystemTime)>,
+    stamps: Vec<Stamp>,
 }
 
 /// `ext:item` pairs of one `key = ...` line in the package's `shrike.ini`
@@ -77,7 +77,10 @@ fn net_allow_for(
     (allow, granted)
 }
 
-fn scan_stamps(dir: &std::path::Path) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+/// One file of the extensions folder: its path and modification time.
+type Stamp = (std::path::PathBuf, std::time::SystemTime);
+
+fn scan_stamps(dir: &std::path::Path) -> Vec<Stamp> {
     fn walk(
         dir: &std::path::Path,
         depth: u8,
@@ -102,6 +105,55 @@ fn scan_stamps(dir: &std::path::Path) -> Vec<(std::path::PathBuf, std::time::Sys
     out
 }
 
+/// How often the background watcher rescans the extensions folder.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The extensions folder watcher. The scan is a recursive `read_dir` plus a
+/// `metadata` per file — about 8 ms in game, and on the script thread it was
+/// a steady 8–10 ms hitch every half second even with nothing on screen. A
+/// background thread does the scanning now and leaves the result in a slot;
+/// the tick only takes the slot and reloads when it changed.
+pub(super) struct ExtWatch {
+    latest: std::sync::Arc<std::sync::Mutex<Option<Vec<Stamp>>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ExtWatch {
+    fn start(dir: std::path::PathBuf) -> Self {
+        let latest: std::sync::Arc<std::sync::Mutex<Option<Vec<Stamp>>>> = Default::default();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (slot, flag, folder) = (latest.clone(), stop.clone(), dir);
+        let _ = std::thread::Builder::new()
+            .name("shrike-ext-watch".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                while !flag.load(Ordering::Relaxed) {
+                    let stamps = scan_stamps(&folder);
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamps);
+                    // Sleep in short steps so the thread ends promptly.
+                    let mut left = WATCH_EVERY;
+                    while left > std::time::Duration::ZERO && !flag.load(Ordering::Relaxed) {
+                        let step = left.min(std::time::Duration::from_millis(25));
+                        std::thread::sleep(step);
+                        left = left.saturating_sub(step);
+                    }
+                }
+            });
+        Self { latest, stop }
+    }
+
+    /// The result of the latest scan, if it has not been taken yet.
+    fn take(&self) -> Option<Vec<Stamp>> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl Drop for ExtWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Severity of a Core log line, for the DebugUI log ring.
 
 impl<H: Host> Engine<H> {
@@ -114,7 +166,6 @@ impl<H: Host> Engine<H> {
                 self.phone.clone(),
                 self.apps.clone(),
                 self.storage.clone(),
-                self.open_url.clone(),
                 &self.language,
                 self.srk_shared(),
             )?);
@@ -184,7 +235,6 @@ impl<H: Host> Engine<H> {
             self.phone.clone(),
             self.apps.clone(),
             self.storage.clone(),
-            self.open_url.clone(),
             &self.language,
             self.srk_shared(),
         ) {
@@ -350,13 +400,16 @@ impl<H: Host> Engine<H> {
             dir: dir.to_path_buf(),
             stamps: scan_stamps(dir),
         });
+        self.ext_watch = Some(ExtWatch::start(dir.to_path_buf()));
         self.ext_check_at = self.now + 0.5;
         self.ext_failures = failed;
         loaded
     }
 
     /// Poll the extensions folder; when any file under it changed (or a package
-    /// was added / removed), reload everything.
+    /// was added / removed), reload everything. The folder itself is scanned
+    /// by [`ExtWatch`] on its own thread; this only reads what the watcher
+    /// found since the last call, so it costs nothing on the tick thread.
     pub(super) fn poll_extension_changes(&mut self) {
         if self.now < self.ext_check_at {
             return;
@@ -365,7 +418,10 @@ impl<H: Host> Engine<H> {
         let Some(state) = self.ext_dir.as_ref() else {
             return;
         };
-        if scan_stamps(&state.dir) == state.stamps {
+        let Some(stamps) = self.ext_watch.as_ref().and_then(|w| w.take()) else {
+            return;
+        };
+        if stamps == state.stamps {
             return;
         }
         let dir = state.dir.clone();

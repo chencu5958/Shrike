@@ -391,38 +391,56 @@ fn page_perf(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
     y += 20.0;
 
     if let Some(worst) = t.samples.iter().max_by_key(|s| s.total_us) {
+        frame.text(
+            x,
+            y,
+            format!("worst #{:.0}  {:.2} ms", worst.seq, worst.total_us as f32 / 1000.0),
+            12.0,
+            WHITE,
+            ALIGN_LEFT,
+            WEIGHT_SEMIBOLD,
+        );
+        y += 17.0;
         frame.text_max(
             x,
             y,
-            format!(
-                "worst #{:.0} {:.2} ms  ui {:.2} · logic {:.2} · ext {:.2} · fold {:.2}",
-                worst.seq,
-                worst.total_us as f32 / 1000.0,
-                worst.ui_us as f32 / 1000.0,
-                worst.logic_us as f32 / 1000.0,
-                worst.ext_us as f32 / 1000.0,
-                worst.fold_us as f32 / 1000.0
-            ),
+            phase_text(worst),
             12.0,
             WHITE,
             ALIGN_LEFT,
             WEIGHT_REGULAR,
             w,
         );
-        y += 20.0;
+        y += 19.0;
     }
     if let Some(last) = last {
+        frame.text(
+            x,
+            y,
+            format!("last  #{:.0}  {:.2} ms", last.seq, last.total_us as f32 / 1000.0),
+            12.0,
+            WHITE,
+            ALIGN_LEFT,
+            WEIGHT_SEMIBOLD,
+        );
+        y += 17.0;
         frame.text_max(
             x,
             y,
-            format!(
-                "last  #{:.0}  ui {:.2} · logic {:.2} · ext {:.2} · fold {:.2}",
-                last.seq,
-                last.ui_us as f32 / 1000.0,
-                last.logic_us as f32 / 1000.0,
-                last.ext_us as f32 / 1000.0,
-                last.fold_us as f32 / 1000.0
-            ),
+            phase_text(last),
+            12.0,
+            WHITE,
+            ALIGN_LEFT,
+            WEIGHT_REGULAR,
+            w,
+        );
+        y += 19.0;
+        // After the tick, on the same clock: the host adapter's own work
+        // (phone display, overlay, ...), when it reports any.
+        frame.text_max(
+            x,
+            y,
+            frame_text(last),
             12.0,
             WHITE,
             ALIGN_LEFT,
@@ -432,6 +450,35 @@ fn page_perf(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
     }
 }
 
+/// The phase times of one sample, in ms (see [`TickSample`]).
+fn phase_text(s: &TickSample) -> String {
+    format!(
+        "ui {:.2} · logic {:.2} · apps {:.2} · srk {:.2} · ext {:.2} · open {:.2} · fold {:.2} · sync {:.2} · host {:.2}",
+        s.ui_us as f32 / 1000.0,
+        s.logic_us as f32 / 1000.0,
+        s.apps_us as f32 / 1000.0,
+        s.srk_us as f32 / 1000.0,
+        s.ext_us as f32 / 1000.0,
+        s.open_us as f32 / 1000.0,
+        s.fold_us as f32 / 1000.0,
+        s.sync_us as f32 / 1000.0,
+        s.host_us as f32 / 1000.0
+    )
+}
+
+/// The `frame.*` spans of one sample (work after the tick), in ms.
+fn frame_text(s: &TickSample) -> String {
+    let mut out = format!("after tick {:.2} ms", s.frame_us as f32 / 1000.0);
+    for sp in s.spans.iter().filter(|sp| sp.name.starts_with("frame.")) {
+        out.push_str(&format!(
+            " · {} {:.2}",
+            sp.name.trim_start_matches("frame."),
+            sp.dur_us as f32 / 1000.0
+        ));
+    }
+    out
+}
+
 fn span_color(name: &str, depth: u8) -> Color {
     if depth == 0 {
         DIM
@@ -439,6 +486,8 @@ fn span_color(name: &str, depth: u8) -> Color {
         EXT_BAR
     } else if name.starts_with("ext:") {
         BLUE
+    } else if name.starts_with("frame.") {
+        VIOLET
     } else if name == "debug" {
         VIOLET
     } else {
@@ -474,9 +523,14 @@ fn page_flame(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
         x,
         y,
         format!(
-            "tick #{} · {:.2} ms · {} span(s) · row = depth · wider = longer",
+            "tick #{} · {:.2} ms{} · {} span(s) · row = depth · wider = longer",
             sample.seq,
             sample.total_us as f32 / 1000.0,
+            if sample.frame_us > 0 {
+                format!(" (+{:.2} after)", sample.frame_us as f32 / 1000.0)
+            } else {
+                String::new()
+            },
             sample.spans.len()
         ),
         12.0,
@@ -490,7 +544,8 @@ fn page_flame(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
     let ch = 8.0 * 19.0 + 6.0;
     let cy = y;
     frame.rect(x, cy, w, ch, CHART_BG, 4.0);
-    let scale = sample.total_us.max(100) as f32;
+    // The tick, plus what the host adapter did after it on the same clock.
+    let scale = sample.total_us.saturating_add(sample.frame_us).max(100) as f32;
     let px_per_us = w / scale;
     let row_h = 19.0;
     for sp in &sample.spans {

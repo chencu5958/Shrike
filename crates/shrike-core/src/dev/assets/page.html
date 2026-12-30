@@ -80,6 +80,10 @@
   input[type="text"] { flex: 1; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
   #phoneApps button { margin: 0 6px 6px 0; }
   #phoneApps button.on { border-color: var(--amber); color: var(--amber); }
+  #phone { cursor: pointer; outline: none; }
+  #phonePad { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+  #phonePad form { margin: 0; flex: 1 1 200px; }
+  #phonePad .sep { width: 8px; }
   .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); gap: 16px; align-items: start; }
   @media (max-width: 860px) {
     .app { grid-template-columns: 180px minmax(0, 1fr); }
@@ -109,6 +113,7 @@
     </nav>
     <div class="side-foot">
       <label title="Show the app screen on the in-game phone too (off: only here)"><input type="checkbox" id="mirror" checked> Mirror UI in game</label>
+      <label title="Keep the app screen up and previewed here even while the in-game phone is closed (the page drives the app)"><input type="checkbox" id="preview"> Preview with game phone closed</label>
       <label title="Play the audio here and mute the game (the game keeps decoding: clock + spectrum stay live)"><input type="checkbox" id="takeover"> Browser takes over audio</label>
       <button id="reload" title="Reload the page">Reload page</button>
     </div>
@@ -126,8 +131,19 @@
     </div>
 
     <section class="view active" id="view-phone">
-      <div class="stage"><canvas id="phone" class="frame"></canvas></div>
-      <p class="hint" id="phoneHint">The app screen the game draws on its phone, streamed at the game's tick rate. Tap an app in Extensions to launch it.</p>
+      <div class="stage"><canvas id="phone" class="frame" tabindex="0" title="Click: tap the app screen. Arrow keys / Enter / Backspace: navigation."></canvas></div>
+      <div id="phonePad">
+        <button type="button" data-key="up" title="Up">Up</button>
+        <button type="button" data-key="down" title="Down">Down</button>
+        <button type="button" data-key="left" title="Left">Left</button>
+        <button type="button" data-key="right" title="Right">Right</button>
+        <span class="sep"></span>
+        <button type="button" data-key="accept" title="Accept / Enter">OK</button>
+        <button type="button" data-key="back" title="Back">Back</button>
+        <form id="phoneTextForm"><input type="text" id="phoneText" placeholder="Text for the app (Enter sends)"><button type="submit">Send</button></form>
+      </div>
+      <p class="hint" id="phoneHint">The app screen the game draws on its phone, streamed at the game's tick rate. Click the screen to tap; arrow keys, Enter and Backspace drive the app. Launch an app in Extensions, or turn on "Preview with game phone closed" to drive it without the in-game phone.</p>
+      <p class="hint" id="phoneState"></p>
     </section>
 
     <section class="view" id="view-overlay">

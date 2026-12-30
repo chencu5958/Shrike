@@ -20,6 +20,10 @@ struct TestHost {
     language: Option<GameLanguage>,
     /// The game's world clock the host reports (`None`: it cannot tell).
     game_time: Option<GameTime>,
+    /// Artificial delay of `Host::player`, in microseconds (a host call that
+    /// is slow, e.g. because the game is busy): the tick's `host_us` must
+    /// contain it.
+    slow_us: u64,
 }
 
 impl TestHost {
@@ -37,6 +41,7 @@ impl TestHost {
             taps: Vec::new(),
             language: None,
             game_time: None,
+            slow_us: 0,
         }
     }
 
@@ -120,6 +125,9 @@ impl Host for TestHost {
     }
 
     fn player(&self) -> PlayerState {
+        if self.slow_us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(self.slow_us));
+        }
         PlayerState {
             pos: self.player_pos,
             wanted_level: self.wanted_level,
@@ -228,6 +236,27 @@ fn the_game_clock_sticks_to_the_last_answer_the_host_gave() {
         engine.game_time().is_some(),
         "the last answer the host gave stays"
     );
+}
+
+/// The extensions folder is scanned by a background thread every 0.5 s (not
+/// on the tick thread any more): tick in real time until Core has reloaded
+/// (or `wait` has passed). Returns whether a reload happened.
+fn tick_until_reload(engine: &mut Engine<TestHost>, wait: std::time::Duration) -> bool {
+    let before = engine.telemetry().reloads;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        engine.tick(0.5);
+        if engine.telemetry().reloads > before {
+            // One more tick: the toast and the reloaded bundle's load logs
+            // are folded in on the tick after the reload.
+            engine.tick(0.1);
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Give the draw frame a viewport so the toast has somewhere to anchor.

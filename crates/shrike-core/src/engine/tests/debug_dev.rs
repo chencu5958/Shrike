@@ -125,9 +125,10 @@ fn telemetry_lists_failed_extensions_and_counts_reloads() {
 
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(&bad_bundle, r#"shrike.onTick(function () {});"#).unwrap();
-    for _ in 0..4 {
-        engine.tick(0.5);
-    }
+    assert!(
+        tick_until_reload(&mut engine, std::time::Duration::from_secs(3)),
+        "the watcher thread never reported the change"
+    );
     let t = engine.telemetry();
     assert_eq!(t.reloads, 1);
     assert_eq!(t.exts.len(), 2);
@@ -399,4 +400,99 @@ fn the_dev_page_drives_the_debug_panel() {
     engine.tick(0.1);
     assert!(!engine.debug_open());
     assert!(frame_texts(&engine).iter().all(|t| t != "Shrike Debug"));
+}
+
+#[test]
+fn the_dev_preview_and_page_input_drive_an_app_with_the_phone_closed() {
+    let dir = std::env::temp_dir().join("shrike_dev_preview_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_package(
+        &dir,
+        "pad",
+        r#"
+        shrike.phone.app("pad", "Pad", function (w, h, taps) {
+          var keys = shrike.phone.keys();
+          var text = shrike.phone.text();
+          if (taps > 0 || keys.length > 0 || text) {
+            shrike.log("pad tap=" + taps + " keys=" + keys.join(",") + " text=" + text);
+          }
+          shrike.ui.rect(0, 0, 10, 10, 0, 1, 0, 1, 0);
+        });
+        "#,
+    );
+    let mut engine = Engine::new(TestHost::new());
+    set_viewport(&engine);
+    assert_eq!(engine.load_extensions_dir(&dir), 1);
+    let port = engine.start_dev(0).unwrap();
+
+    // The game phone is closed; the page turns the preview on and launches the
+    // app: the screen stays up and keeps drawing for the page.
+    let _ = http_request(port, "POST /api/preview HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non");
+    let _ = http_request(port, "POST /api/tap HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\npad");
+    engine.tick(0.1);
+    assert!(!engine.phone_state().open);
+    assert!(engine.phone_preview());
+    assert_eq!(engine.phone_active().as_deref(), Some("pad"), "the preview keeps the screen up");
+    engine.tick(0.1);
+    assert!(
+        !engine.phone_glass().lock().unwrap().cmds.is_empty(),
+        "the app drew with the game phone closed"
+    );
+
+    // Input from the page: a tap, a navigation key, typed text.
+    let _ = http_request(port, "POST /api/phone/tap HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n1");
+    let _ = http_request(port, "POST /api/phone/key HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ndown");
+    let _ = http_request(port, "POST /api/phone/text HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi");
+    engine.tick(0.1);
+    let events = engine.events().join("\n");
+    assert!(events.contains("pad tap=1 keys=down text=hi"), "{events}");
+    // The game's own phone controls stay live: the app does not take the host
+    // keyboard while the page drives it.
+    assert!(!engine.phone_nav_override());
+
+    // Turning the preview off puts the screen away (the phone is still closed).
+    let _ = http_request(port, "POST /api/preview HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff");
+    engine.tick(0.1);
+    assert!(!engine.phone_preview());
+    assert_eq!(engine.phone_active(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The tick's telemetry covers the whole tick: every phase is a span, the
+// phases add up to the total, and a slow call into the game shows up as
+// `host` (and in `logic`, where it was made) instead of vanishing into a gap.
+#[test]
+fn tick_telemetry_has_every_phase_and_times_the_host_calls() {
+    let mut engine = Engine::new(TestHost::new());
+    set_viewport(&engine);
+    engine.host_mut().slow_us = 3_000;
+    engine.tick(0.1);
+    let t = engine.telemetry();
+    let s = t.samples.back().unwrap();
+    let names: Vec<&str> = s.spans.iter().map(|x| x.name.as_str()).collect();
+    for want in ["tick", "ui", "logic", "apps", "srk", "ext.tick", "phone", "open", "fold", "sync", "host"] {
+        assert!(names.contains(&want), "missing span {want}: {names:?}");
+    }
+    // (the Instant reads between the phases cost a few microseconds)
+    let phases =
+        s.ui_us + s.logic_us + s.apps_us + s.srk_us + s.ext_us + s.open_us + s.fold_us + s.sync_us;
+    assert!(
+        phases <= s.total_us && s.total_us - phases <= 20,
+        "the phases cover the tick: {phases} of {}",
+        s.total_us
+    );
+    assert!(s.host_us >= 3_000, "the slow host call is timed: {}", s.host_us);
+    assert!(s.logic_us >= 3_000, "it was made in logic: {}", s.logic_us);
+    let host = s.spans.iter().find(|x| x.name == "host").unwrap();
+    assert_eq!(host.depth, 1);
+    assert!(host.dur_us >= 3_000 && host.dur_us <= s.total_us);
+    let logic = s.spans.iter().find(|x| x.name == "logic").unwrap();
+    assert!(logic.dur_us >= 3_000);
+    // A host adapter phase after the tick lands on the same sample.
+    engine.report_frame_span("display", 0, 1_500, 1);
+    let s = engine.telemetry().samples.back().unwrap();
+    assert_eq!(s.frame_us, 1_500);
+    let frame = s.spans.iter().find(|x| x.name == "frame.display").unwrap();
+    assert_eq!(frame.start_us, s.total_us);
 }

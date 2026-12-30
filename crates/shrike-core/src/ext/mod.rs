@@ -131,9 +131,9 @@ struct Shared {
     storage: std::sync::Arc<crate::storage::Storage>,
     /// Extensions whose manifest grants the sealed `storage.secure` namespace.
     secure_storage: std::collections::HashSet<String>,
-    /// `shrike.host.openUrl`: the host adapter's "open in the default browser",
-    /// when it has one.
-    open_url: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// URLs `shrike.host.openUrl` accepted, waiting for Core's tick to open
+    /// them (the browser launch happens there, never inside a callback).
+    open_urls: Vec<String>,
     /// Per-extension health: consecutive failures, degraded flag.
     health: std::collections::HashMap<String, ExtHealth>,
     /// True when the phone app's draw failed this tick (the last good frame
@@ -338,7 +338,6 @@ impl ExtRuntime {
         phone: Arc<PhoneShared>,
         apps: Arc<crate::apps::Apps>,
         storage: Arc<crate::storage::Storage>,
-        open_url: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
         language: &crate::api::GameLanguage,
         srk: crate::srk::SrkShared,
     ) -> Result<Self, ExtError> {
@@ -347,7 +346,6 @@ impl ExtRuntime {
             language: language.tag.clone(),
             origin: Some(Instant::now()),
             storage,
-            open_url,
             ..Shared::default()
         }));
         {
@@ -582,6 +580,21 @@ impl ExtRuntime {
     /// Lines extensions asked to log.
     pub fn take_logs(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.borrow_mut().logs)
+    }
+
+    /// URLs `shrike.host.openUrl` accepted since the last call. Core opens
+    /// them after the callbacks have returned: launching the browser blocks
+    /// for tens of milliseconds when it starts, which inside a phone app's
+    /// draw callback ran the tick past its 50 ms budget.
+    pub fn take_open_urls(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.borrow_mut().open_urls)
+    }
+
+    /// Spans recorded during the last [`ExtRuntime::phone_tick`]: the app draw
+    /// callbacks (`ext:phone:<id>`) and the spans they opened (the UI kit's
+    /// phases), cleared. Their offsets are microseconds since that draw began.
+    pub fn take_phone_spans(&self) -> Vec<Span> {
+        std::mem::take(&mut self.shared.borrow_mut().spans)
     }
 
     /// Events extensions sent to the host (`shrike.host.emit`), as (name,

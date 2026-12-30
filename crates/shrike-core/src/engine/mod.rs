@@ -21,7 +21,18 @@ use crate::storage;
 use crate::ui;
 
 use dispatch::{ARRIVE_M, EVADE_M, EVADE_S, WAVE_GAP_S, desired_units, reinforcement_role};
-use extensions::ExtDirState;
+use extensions::{ExtDirState, ExtWatch};
+
+/// Time a call into the host (the game): `host_time!(acc, expr)` runs `expr`,
+/// adds its wall time in microseconds to the `u32` `acc` and returns the value.
+macro_rules! host_time {
+    ($acc:ident, $e:expr) => {{
+        let __start = std::time::Instant::now();
+        let __value = $e;
+        $acc = $acc.saturating_add(__start.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        __value
+    }};
+}
 
 mod bus_sync;
 mod debug_dev;
@@ -68,6 +79,8 @@ pub struct Engine<H: Host> {
     toast_image_key: Option<(String, ui::ToastKind, Option<u64>)>,
     phone_until: f64,
     ext_dir: Option<ExtDirState>,
+    /// The background thread that rescans the extensions folder.
+    ext_watch: Option<ExtWatch>,
     ext_check_at: f64,
     ext_failures: usize,
     telemetry: debug::Telemetry,
@@ -134,6 +147,7 @@ impl<H: Host> Engine<H> {
             toast_image_key: None,
             phone_until: 0.0,
             ext_dir: None,
+            ext_watch: None,
             ext_check_at: 0.0,
             ext_failures: 0,
             telemetry: debug::Telemetry::default(),
@@ -265,6 +279,8 @@ impl<H: Host> Engine<H> {
         let tick_start = std::time::Instant::now();
         let elapsed_us =
             |t: &std::time::Instant| t.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        // Time spent inside host (game) calls, wherever they are made.
+        let mut host_us = 0u32;
         self.now += dt;
 
         // Dev page probe controls: F3 / F4 equivalents requested by the
@@ -292,8 +308,18 @@ impl<H: Host> Engine<H> {
                 .tapped
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
+        // Dev page phone preview (`POST /api/preview`): the app screen stays
+        // up and drawing while the game phone is closed. Turning it off while
+        // the phone is closed puts the screen away, as closing the phone does.
+        let preview = self
+            .dev
+            .as_ref()
+            .is_some_and(|server| server.preview());
+        if preview != self.phone.is_preview() && self.phone.set_preview(preview) {
+            self.screen_left_stop_media();
+        }
         // Host-reported phone state: open flag + normalized screen rect.
-        let phone_state = self.host.phone_state();
+        let phone_state = host_time!(host_us, self.host.phone_state());
         self.phone.set(phone_state);
         // The game's language, read from the host once per tick (cheap: a
         // no-argument query on the host). Extensions see it through
@@ -301,7 +327,7 @@ impl<H: Host> Engine<H> {
         // is taken at once; a later change only after the host reported it
         // for `LANGUAGE_SETTLE_S` in a row, and never while the pause menu
         // is open (the game answers with its default there).
-        let reported = self.host.language();
+        let reported = host_time!(host_us, self.host.language());
         if let Some(language) = reported {
             if language == self.language {
                 self.pending_language = None;
@@ -378,8 +404,8 @@ impl<H: Host> Engine<H> {
 
         let ui_us = elapsed_us(&tick_start);
 
-        let player = self.host.player();
-        let game_time = self.host.game_time();
+        let player = host_time!(host_us, self.host.player());
+        let game_time = host_time!(host_us, self.host.game_time());
         if let Some(t) = game_time {
             self.game_time = Some(t);
             if let Some(runtime) = self.ext.as_ref() {
@@ -387,7 +413,7 @@ impl<H: Host> Engine<H> {
             }
         }
         if player.wanted_level > 0 && self.player_live_units() == 0 {
-            self.auto_dispatch();
+            host_time!(host_us, self.auto_dispatch());
         }
 
         let mut new_events: Vec<String> = Vec::new();
@@ -399,7 +425,7 @@ impl<H: Host> Engine<H> {
             // 1) Arrival checks.
             for unit in &mut incident.units {
                 if unit.state == UnitState::Driving {
-                    if let Some(pos) = self.host.unit_position(unit.entity) {
+                    if let Some(pos) = host_time!(host_us, self.host.unit_position(unit.entity)) {
                         if pos.distance(player.pos) <= ARRIVE_M {
                             unit.state = UnitState::OnScene;
                             new_events.push(format!(
@@ -416,7 +442,7 @@ impl<H: Host> Engine<H> {
             let live = incident.live_units();
             if live < desired && self.now - incident.last_wave_at >= WAVE_GAP_S {
                 let role = reinforcement_role(player.wanted_level, live);
-                match self.host.spawn_police(role, player.pos) {
+                match host_time!(host_us, self.host.spawn_police(role, player.pos)) {
                     Ok(entity) => {
                         incident.units.push(Unit {
                             entity,
@@ -441,11 +467,11 @@ impl<H: Host> Engine<H> {
                 let mut any_close = false;
                 let mut any_los = false;
                 for unit in &incident.units {
-                    if let Some(pos) = self.host.unit_position(unit.entity) {
+                    if let Some(pos) = host_time!(host_us, self.host.unit_position(unit.entity)) {
                         if pos.distance(player.pos) <= EVADE_M {
                             any_close = true;
                         }
-                        if self.host.officer_has_los(unit.entity, player.pos) {
+                        if host_time!(host_us, self.host.officer_has_los(unit.entity, player.pos)) {
                             any_los = true;
                         }
                     }
@@ -482,10 +508,10 @@ impl<H: Host> Engine<H> {
         }
 
         for entity in to_despawn {
-            self.host.despawn(entity);
+            host_time!(host_us, self.host.despawn(entity));
         }
         if clear_wanted {
-            if let Err(err) = self.host.set_wanted(0) {
+            if let Err(err) = host_time!(host_us, self.host.set_wanted(0)) {
                 new_events.push(format!("wanted clear failed: {err}"));
             }
         }
@@ -496,17 +522,39 @@ impl<H: Host> Engine<H> {
 
         // Phone apps: register missing tiles and collect their launches before
         // the extensions tick, so a tap is answered in the same tick.
+        let apps_start_us = elapsed_us(&tick_start);
         self.poll_phone_apps();
+
+        // Input the dev page sent for the app screen (`/api/phone/*`): taps,
+        // navigation keys and typed characters reach the app in this tick.
+        let phone_input = self
+            .dev
+            .as_ref()
+            .map(|server| server.take_phone_input())
+            .unwrap_or_default();
+        for input in phone_input {
+            match input {
+                dev::PhoneInput::Tap(n) => self.phone_tap(n),
+                dev::PhoneInput::Key(key) => self.phone_dev_key(&key),
+                dev::PhoneInput::Text(text) => self.phone_typed(&text),
+            }
+        }
+        let apps_us = elapsed_us(&tick_start).saturating_sub(apps_start_us);
 
         // SRK modules (native capabilities, not Core): tick the one whose app
         // screen is up before the apps draw, so the frame it presents this
         // tick is the one the app draws.
+        let srk_start_us = apps_start_us.saturating_add(apps_us);
         self.srk_tick(dt);
+        let srk_us = elapsed_us(&tick_start).saturating_sub(srk_start_us);
 
         // Extend layer: run JavaScript tick callbacks, then fold what they
         // logged/emitted back into Core's event stream.
-        let ext_start_us = ui_us + logic_us;
+        let ext_start_us = srk_start_us.saturating_add(srk_us);
         let mut ext_spans = Vec::new();
+        // Spans of the phone draw callbacks (the apps' screens): `ext:phone:<id>`
+        // and the spans the UI kit opens inside it.
+        let mut phone_spans = Vec::new();
         let mut interrupted = false;
         let phone_start_us = elapsed_us(&tick_start);
         let (logs, emitted, toasts, metrics, notes) = match self.ext.as_ref() {
@@ -520,6 +568,7 @@ impl<H: Host> Engine<H> {
                     .drawing
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 runtime.phone_tick();
+                phone_spans = runtime.take_phone_spans();
                 self.phone
                     .drawing
                     .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -569,6 +618,26 @@ impl<H: Host> Engine<H> {
         let ext_end_us = elapsed_us(&tick_start);
         let ext_us = ext_end_us.saturating_sub(ext_start_us);
         let phone_us = ext_end_us.saturating_sub(phone_start_us);
+        // `shrike.host.openUrl`: the browser is launched here, after the
+        // callbacks returned. Starting the browser blocks for tens of
+        // milliseconds; inside a phone app's draw callback that ran the tick
+        // past its 50 ms budget and the frame was thrown away
+        // ("phone screen: draw interrupted after 50 ms").
+        let open_start_us = ext_end_us;
+        let open_urls = self
+            .ext
+            .as_ref()
+            .map(|runtime| runtime.take_open_urls())
+            .unwrap_or_default();
+        for url in open_urls {
+            let ok = self.open_url.as_ref().map(|f| f(&url)).unwrap_or(false);
+            self.log(format!(
+                "host.openUrl: {url} ({})",
+                if ok { "opened" } else { "failed" }
+            ));
+        }
+        let open_us = elapsed_us(&tick_start).saturating_sub(open_start_us);
+        let open_end_us = open_start_us.saturating_add(open_us);
         let glass_live = {
             let glass = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
             !glass.cmds.is_empty()
@@ -605,11 +674,17 @@ impl<H: Host> Engine<H> {
             self.log(format!("ext event {name} {payload}"));
             self.ext_events.push((name, payload));
         }
-        let fold_us = elapsed_us(&tick_start).saturating_sub(ext_end_us);
+        let fold_end_us = elapsed_us(&tick_start);
+        let fold_us = fold_end_us.saturating_sub(open_end_us);
 
+        // Core's own state topics, then the extensions folder check (the
+        // folder is scanned by a background thread; this only reads what it
+        // found).
+        let sync_start_us = fold_end_us;
         self.sync_state_topics();
         self.poll_extension_changes();
         let total_us = elapsed_us(&tick_start);
+        let sync_us = total_us.saturating_sub(sync_start_us);
 
         // Telemetry: one sample per tick plus the spans of the flame view.
         let mut spans = Vec::with_capacity(6 + ext_spans.len());
@@ -649,12 +724,54 @@ impl<H: Host> Engine<H> {
             dur_us: phone_us,
             depth: 1,
         });
+        for span in phone_spans {
+            spans.push(debug::Span {
+                name: span.name,
+                start_us: phone_start_us.saturating_add(span.start_us),
+                dur_us: span.dur_us,
+                depth: span.depth + 2,
+            });
+        }
         spans.push(debug::Span {
             name: "fold".into(),
             start_us: ext_end_us,
             dur_us: fold_us,
             depth: 1,
         });
+        spans.push(debug::Span {
+            name: "apps".into(),
+            start_us: apps_start_us,
+            dur_us: apps_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "srk".into(),
+            start_us: srk_start_us,
+            dur_us: srk_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "open".into(),
+            start_us: open_start_us,
+            dur_us: open_us,
+            depth: 1,
+        });
+        spans.push(debug::Span {
+            name: "sync".into(),
+            start_us: sync_start_us,
+            dur_us: sync_us,
+            depth: 1,
+        });
+        // Not a phase: the part of the phases above spent in host (game)
+        // calls, so it overlaps them in the flame view.
+        if host_us > 0 {
+            spans.push(debug::Span {
+                name: "host".into(),
+                start_us: 0,
+                dur_us: host_us.min(total_us),
+                depth: 1,
+            });
+        }
         self.telemetry.ext_events += n_events;
         for metric in metrics {
             self.telemetry.upsert_metric(metric);
@@ -671,8 +788,14 @@ impl<H: Host> Engine<H> {
             total_us,
             ui_us,
             logic_us,
+            apps_us,
+            srk_us,
             ext_us,
+            open_us,
             fold_us,
+            sync_us,
+            host_us,
+            frame_us: 0,
             interrupted,
             spans,
         });
@@ -685,14 +808,7 @@ impl<H: Host> Engine<H> {
                 debug::draw(&mut frame, &self.telemetry, &self.debug_view);
             }
             let draw_us = elapsed_us(&draw_start);
-            if let Some(sample) = self.telemetry.samples.back_mut() {
-                sample.spans.push(debug::Span {
-                    name: "debug".into(),
-                    start_us: total_us,
-                    dur_us: draw_us,
-                    depth: 1,
-                });
-            }
+            self.telemetry.push_frame_span("debug", 0, draw_us, 1);
         }
 
         // Publish the overlay frame (toast, extensions, DebugUI).

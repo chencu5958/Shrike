@@ -20,8 +20,15 @@
 //!   the phone frame (raw, `X-Img-Width` / `X-Img-Height` headers).
 //! - `GET /audio?owner=<ext>` - the file a track has open (Range supported).
 //! - `GET /api/state` - the state as JSON.
-//! - `POST /api/mirror`, `POST /api/audio` - the two switches (`on` / `off`).
+//! - `POST /api/mirror`, `POST /api/audio`, `POST /api/preview` - the
+//!   switches (`on` / `off`): mirror the app screen on the in-game phone,
+//!   take over the audio, keep the app screen alive (and previewed here)
+//!   while the game phone is closed.
 //! - `POST /api/tap` - launch a phone app in the game (body: app id).
+//! - `POST /api/phone/tap`, `POST /api/phone/key`, `POST /api/phone/text` -
+//!   input for the app screen on the phone display: a tap (`n`, default 1),
+//!   a navigation key (`up`, `down`, `left`, `right`, `accept`, `back`) and
+//!   typed characters, handed to Core before the app draws.
 //! - `POST /api/debug` - drive the in-game DebugUI panel (`toggle`, `open`,
 //!   `close`, `next`, `page:<n>`); applied by `Engine::tick`.
 //! - `POST /eval` - run JavaScript in the QuickJS runtime, return the result.
@@ -49,6 +56,18 @@ pub const PORT_ENV: &str = "SHRIKE_DEV_PORT";
 
 const PAGE: &str = include_str!("assets/page.html");
 const DEV_JS: &str = include_str!("assets/dev.js");
+
+/// Input the dev page sends to the app screen (`/api/phone/*`), applied by
+/// `Engine::tick` before the app draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhoneInput {
+    /// Taps on the app screen (`n` since the last tick).
+    Tap(u32),
+    /// A navigation key: `up`, `down`, `left`, `right`, `accept`, `back`.
+    Key(String),
+    /// Characters typed (`shrike.phone.text()`).
+    Text(String),
+}
 
 /// The port the dev server should listen on (`SHRIKE_DEV_PORT`, default
 /// [`DEFAULT_PORT`]; `0` = do not start).
@@ -81,6 +100,11 @@ struct DevShared {
     taps: Mutex<Vec<String>>,
     /// "Mirror the phone app screen on the in-game phone" (default on).
     mirror: AtomicBool,
+    /// "Preview the phone display with the game phone closed" (default off):
+    /// the app screen stays up and the page drives it.
+    preview: AtomicBool,
+    /// Input the page sent for the app screen (`/api/phone/*`).
+    phone_input: Mutex<Vec<PhoneInput>>,
     /// "The browser plays the audio" (default off): the game's tracks are
     /// muted but keep decoding (clock + spectrum stay live).
     audio_takeover: AtomicBool,
@@ -136,6 +160,8 @@ impl DevServer {
             evals: Mutex::new(Vec::new()),
             taps: Mutex::new(Vec::new()),
             mirror: AtomicBool::new(true),
+            preview: AtomicBool::new(false),
+            phone_input: Mutex::new(Vec::new()),
             audio_takeover: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
@@ -226,6 +252,16 @@ impl DevServer {
             .unwrap_or_default()
     }
 
+    /// Input the page sent for the app screen (`/api/phone/*`) since the last
+    /// call.
+    pub fn take_phone_input(&self) -> Vec<PhoneInput> {
+        self.shared
+            .phone_input
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
     /// DebugUI commands the page sent (`POST /api/debug`) since the last call.
     pub fn take_debug_cmds(&self) -> Vec<String> {
         self.shared
@@ -243,6 +279,17 @@ impl DevServer {
     /// Turn the in-game phone mirroring on / off.
     pub fn set_mirror(&self, on: bool) {
         self.shared.mirror.store(on, Ordering::SeqCst);
+    }
+
+    /// True while the page previews the phone display with the game phone
+    /// closed (the app screen stays up and the page drives it).
+    pub fn preview(&self) -> bool {
+        self.shared.preview.load(Ordering::SeqCst)
+    }
+
+    /// Turn the phone preview on / off.
+    pub fn set_preview(&self, on: bool) {
+        self.shared.preview.store(on, Ordering::SeqCst);
     }
 
     /// True while the browser takes over the audio (the game is muted).
@@ -314,11 +361,41 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
             shared.audio_takeover.store(on_off(&body), Ordering::SeqCst);
             send(&mut stream, 200, "text/plain", b"ok");
         }
+        ("POST", "/api/preview") => {
+            shared.preview.store(on_off(&body), Ordering::SeqCst);
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
         ("POST", "/api/tap") => {
             let id = body.trim().to_string();
             if !id.is_empty() {
                 if let Ok(mut queue) = shared.taps.lock() {
                     queue.push(id);
+                }
+            }
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
+        ("POST", "/api/phone/tap") => {
+            let n = body.trim().parse::<u32>().unwrap_or(1).clamp(1, 8);
+            if let Ok(mut queue) = shared.phone_input.lock() {
+                queue.push(PhoneInput::Tap(n));
+            }
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
+        ("POST", "/api/phone/key") => {
+            let key = body.trim().to_ascii_lowercase();
+            if matches!(key.as_str(), "up" | "down" | "left" | "right" | "accept" | "back") {
+                if let Ok(mut queue) = shared.phone_input.lock() {
+                    queue.push(PhoneInput::Key(key));
+                }
+                send(&mut stream, 200, "text/plain", b"ok");
+            } else {
+                send(&mut stream, 400, "text/plain", b"unknown key");
+            }
+        }
+        ("POST", "/api/phone/text") => {
+            if !body.is_empty() {
+                if let Ok(mut queue) = shared.phone_input.lock() {
+                    queue.push(PhoneInput::Text(body));
                 }
             }
             send(&mut stream, 200, "text/plain", b"ok");
@@ -815,6 +892,11 @@ fn state_json(shared: &DevShared, with_tick: bool) -> String {
         shared.mirror.load(Ordering::SeqCst),
         shared.audio_takeover.load(Ordering::SeqCst)
     ));
+    out.push_str(&format!(
+        "\"preview\":{},\"open\":{},",
+        shared.preview.load(Ordering::SeqCst),
+        shared.phone.is_open()
+    ));
     let view = shared
         .debug_view
         .lock()
@@ -1042,6 +1124,14 @@ mod tests {
         let js = raw(port, "GET /dev.js HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(js.contains("addEventListener(\"debug\""), "{js}");
         assert!(js.contains("/api/debug"), "{js}");
+        // Phone input: the preview switch, the pad, typed text.
+        for id in ["preview", "phonePad", "phoneTextForm", "phoneText", "phoneState"] {
+            assert!(page.contains(&format!("id=\"{id}\"")), "page id {id} missing");
+        }
+        assert!(js.contains("/api/preview"), "{js}");
+        assert!(js.contains("/api/phone/key"), "{js}");
+        assert!(js.contains("/api/phone/tap"), "{js}");
+        assert!(js.contains("/api/phone/text"), "{js}");
 
         let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(state.contains("\"viewport\":[1920,1080]"), "{state}");
@@ -1087,6 +1177,56 @@ mod tests {
         assert!(server.take_taps().is_empty(), "taken once");
         let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(state.contains(r#""apps":[{"id":"calm","label":"Calm"}]"#), "{state}");
+    }
+
+    #[test]
+    fn the_preview_switch_and_phone_input_round_trip() {
+        let (server, phone) = server_with_phone();
+        let port = server.port;
+        phone.add_app("calm", "Calm", crate::phone::AppKeys::default());
+        phone.set_active("calm");
+        // The game phone is closed: without the preview switch its screen is
+        // put away; with it the screen stays up for the page.
+        phone.set(crate::api::PhoneState {
+            open: false,
+            rect: [0.0; 4],
+        });
+        assert_eq!(phone.active(), None, "closed phone: the screen is gone");
+        assert!(!server.preview(), "off by default");
+        assert!(raw(port, "POST /api/preview HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\non").contains("ok"));
+        assert!(server.preview());
+        // Engine::tick hands the switch to the phone state before the host's
+        // phone state is applied.
+        phone.set_preview(server.preview());
+        let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(state.contains(r#""preview":true"#), "{state}");
+        assert!(state.contains(r#""open":false"#), "{state}");
+        phone.set_active("calm");
+        phone.set(crate::api::PhoneState {
+            open: false,
+            rect: [0.0; 4],
+        });
+        assert_eq!(phone.active().as_deref(), Some("calm"), "preview keeps the screen up");
+        // Input: a tap, a navigation key, typed text; an unknown key is refused.
+        assert!(raw(port, "POST /api/phone/tap HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n1").contains("ok"));
+        assert!(raw(port, "POST /api/phone/key HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ndown").contains("ok"));
+        assert!(raw(port, "POST /api/phone/key HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nxyz").contains("unknown key"));
+        assert!(raw(port, "POST /api/phone/text HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi").contains("ok"));
+        assert_eq!(
+            server.take_phone_input(),
+            vec![
+                PhoneInput::Tap(1),
+                PhoneInput::Key("down".to_string()),
+                PhoneInput::Text("hi".to_string()),
+            ]
+        );
+        assert!(server.take_phone_input().is_empty(), "taken once");
+        // Turning the preview off while the game phone is closed puts the
+        // screen away.
+        assert!(raw(port, "POST /api/preview HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noff").contains("ok"));
+        assert!(!server.preview());
+        assert!(phone.set_preview(false), "the screen was put away");
+        assert_eq!(phone.active(), None);
     }
 
     #[test]
@@ -1412,8 +1552,14 @@ mod tests {
             total_us: 500,
             ui_us: 100,
             logic_us: 100,
+            apps_us: 0,
+            srk_us: 0,
             ext_us: 200,
+            open_us: 0,
             fold_us: 100,
+            sync_us: 0,
+            host_us: 0,
+            frame_us: 0,
             interrupted: false,
             spans: vec![
                 Span { name: "tick".into(), start_us: 0, dur_us: 500, depth: 0 },

@@ -585,3 +585,125 @@ fn leaving_the_app_screen_stops_media_without_background() {
         "background video keeps playing after the screen leaves"
     );
 }
+
+// The apps' draw callbacks are part of the tick's telemetry: `phone` >
+// `ext:phone:<id>` (opened by the shim around each draw) > whatever spans the
+// app (or the UI kit) opens inside it, with offsets on the tick's clock.
+#[test]
+fn phone_draw_spans_are_reported_under_the_phone_span() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "spans",
+            r#"
+            shrike.phone.app("spans", "Spans", function (w, height, taps) {
+              shrike.spanBegin("draw.phase");
+              shrike.ui.rect(0, 0, w, height, 0.1, 0.2, 0.3, 1, 12);
+              shrike.spanEnd();
+            });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_spans");
+    engine.tick(0.1);
+    assert!(engine.phone_glass_live());
+
+    let t = engine.telemetry();
+    let sample = t.samples.back().unwrap();
+    let names: Vec<&str> = sample.spans.iter().map(|s| s.name.as_str()).collect();
+    let span = |name: &str| {
+        sample
+            .spans
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing span {name}: {names:?}"))
+    };
+    let phone = span("phone");
+    let ext = span("ext:phone:spans");
+    let phase = span("draw.phase");
+    assert_eq!((phone.depth, ext.depth, phase.depth), (1, 2, 3));
+    let inside = |child: &debug::Span, parent: &debug::Span| {
+        child.start_us >= parent.start_us
+            && child.start_us + child.dur_us <= parent.start_us + parent.dur_us
+    };
+    assert!(inside(ext, phone), "{ext:?} not inside {phone:?}");
+    assert!(inside(phase, ext), "{phase:?} not inside {ext:?}");
+    // The span is cleared: the next tick's draw does not report the old one twice.
+    engine.tick(0.1);
+    let t = engine.telemetry();
+    let sample = t.samples.back().unwrap();
+    assert_eq!(
+        sample.spans.iter().filter(|s| s.name == "ext:phone:spans").count(),
+        1
+    );
+}
+
+// `shrike.host.openUrl` never launches the browser inside the callback: the
+// launch blocks (seen in game: "phone screen: draw interrupted after 50 ms"
+// right when the showcase opened github.com). The URL is queued and opened
+// after the tick's callbacks have returned.
+#[test]
+fn host_open_url_is_opened_after_the_callbacks_returned() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = opened.clone();
+    engine.set_open_url(move |url: &str| {
+        seen.lock().unwrap().push(url.to_string());
+        true
+    });
+    engine
+        .load_extension(
+            "links",
+            r#"
+            var done = false;
+            shrike.phone.app("links", "Links", function (w, height) {
+              shrike.ui.rect(0, 0, w, height, 0.1, 0.2, 0.3, 1, 12);
+              if (done) return;
+              done = true;
+              shrike.log("open " + shrike.host.openUrl("https://example.com/"));
+              shrike.log("still drawing");
+            });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_links");
+    engine.tick(0.1);
+    assert!(
+        engine.phone_glass_live(),
+        "the draw that asked for the browser finished"
+    );
+    assert_eq!(*opened.lock().unwrap(), vec!["https://example.com/"]);
+    let events = engine.events().join("\n");
+    assert!(events.contains("ext: still drawing"), "{events}");
+    assert!(
+        events.contains("host.openUrl: https://example.com/ (opened)"),
+        "{events}"
+    );
+    // Not twice: the queue is drained.
+    engine.tick(0.1);
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    // A host without an opener says so.
+    let mut bare = Engine::new(TestHost::new());
+    bare.host_mut().set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    bare.load_extension(
+        "links",
+        r#"shrike.phone.app("links", "Links", function () { shrike.host.openUrl("https://example.com/x"); });"#,
+    )
+    .unwrap();
+    bare.tick(0.1);
+    bare.host_mut().tap_tile("shrike_links");
+    bare.tick(0.1);
+    let events = bare.events().join("\n");
+    assert!(
+        events.contains("host.openUrl: https://example.com/x (failed)"),
+        "{events}"
+    );
+}

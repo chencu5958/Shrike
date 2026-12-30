@@ -45,6 +45,39 @@ impl<H: Host> Engine<H> {
         }
     }
 
+    /// True while the dev page previews the phone display: the app screen
+    /// stays up with the game phone closed, so the game's own phone controls
+    /// stay live and the host keyboard is not routed to the app (the page
+    /// sends its own input through `phone_dev_key` / `phone_typed`).
+    pub fn phone_preview(&self) -> bool {
+        self.phone.is_preview()
+    }
+
+    /// A navigation key the dev page sent (`up`, `down`, `left`, `right`,
+    /// `accept`, `back`) for the active app screen. An app with the default
+    /// key mode (`AppKeys::App`) takes it as a key press of the phone's
+    /// navigation; the game's own controls are not switched off for it.
+    pub fn phone_dev_key(&mut self, name: &str) {
+        let bit = match name {
+            "up" => phone::KEY_UP,
+            "down" => phone::KEY_DOWN,
+            "left" => phone::KEY_LEFT,
+            "right" => phone::KEY_RIGHT,
+            "accept" => phone::KEY_ACCEPT,
+            "back" => phone::KEY_BACK,
+            _ => return,
+        };
+        let Some(active) = self.phone.active() else {
+            return;
+        };
+        match self.phone.app_keys(&active).unwrap_or_default() {
+            phone::AppKeys::App(_) => self.phone.push_keys(bit),
+            // A game-mode app is driven by its SRK module's held keys, not
+            // by navigation presses.
+            phone::AppKeys::Game => {}
+        }
+    }
+
     /// Close the app screen and return to the phone home (the phone stays
     /// open). The host calls this when the phone's Back is pressed.
     pub fn phone_close_app(&mut self) {
@@ -142,6 +175,13 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
+    }
+
+    /// The host's keyboard is not routed to the app screen (the dev page
+    /// drives the app while previewing): the game's own phone controls stay
+    /// live.
+    pub fn phone_preview_keys_off(&mut self) {
+        self.phone.set_nav_override(false);
     }
 
     /// Which raw keys are held down right now (Win32 VK codes), as the host
