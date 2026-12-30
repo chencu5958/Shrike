@@ -202,9 +202,10 @@ fn page_vm(frame: &mut UiFrame, t: &Telemetry, x: f32, y0: f32, w: f32) {
         frame.text(x + w, y, "TICK", 11.0, MUTED, ALIGN_RIGHT, WEIGHT_REGULAR);
         y += 16.0;
         for ext in t.exts.iter().take(9) {
-            let (state, color) = match &ext.error {
-                None => ("loaded", GREEN),
-                Some(_) => ("failed", RED),
+            let (state, color) = match (&ext.error, ext.degraded) {
+                (Some(_), _) => ("failed", RED),
+                (None, true) => ("degraded", AMBER),
+                (None, false) => ("loaded", GREEN),
             };
             let label = if ext.version.is_empty() {
                 ext.name.clone()

@@ -74,6 +74,9 @@ pub struct ExtInfo {
     pub bytes: usize,
     /// `None` = loaded; `Some(message)` = failed to load.
     pub error: Option<String>,
+    /// True once the extension failed too many times in a row: its tick and
+    /// draw callbacks are skipped until it is loaded again (`DEGRADE_AFTER`).
+    pub degraded: bool,
     /// Time spent in this extension's tick callbacks during the last tick.
     pub last_us: u32,
 }
@@ -136,6 +139,7 @@ impl Telemetry {
             version: version.to_string(),
             bytes,
             error,
+            degraded: false,
             last_us: 0,
         };
         match self.exts.iter_mut().find(|e| e.name == name) {
@@ -215,6 +219,149 @@ impl Telemetry {
     pub fn hitches(&self) -> usize {
         self.samples.iter().filter(|s| s.total_us >= HITCH_US).count()
     }
+
+    /// Mark which loaded extensions are degraded (skipped by the runtime);
+    /// every extension not in `degraded` is cleared.
+    pub fn set_degraded(&mut self, degraded: &[String]) {
+        for e in &mut self.exts {
+            e.degraded = degraded.iter().any(|n| n == &e.name);
+        }
+    }
+}
+
+/// The telemetry as the dev page sees it (the `debug` SSE event): everything
+/// the Rust DebugUI panel draws, so the browser can show the same VM / Perf /
+/// Flame / Custom pages on its own. `view` is the DebugUI state (F3 / F4).
+pub fn snapshot_json(t: &Telemetry, view: &DebugView) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(&format!(
+        "{{\"open\":{},\"page\":{},\"pages\":[",
+        view.open,
+        view.page % PAGES.len().max(1)
+    ));
+    for (i, name) in PAGES.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_str(name));
+    }
+    out.push_str(&format!(
+        "],\"budget_ms\":{BUDGET_MS},\"history\":{HISTORY},\"hitch_us\":{HITCH_US},\"notes_cap\":{NOTES_PER_SECTION},"
+    ));
+    out.push_str(&format!(
+        "\"seq\":{},\"listeners\":{},\"interrupts\":{},\"reloads\":{},\"ext_events\":{},\"avg_us\":{:.1},\"max_us\":{},\"hitches\":{},",
+        t.seq,
+        t.listeners,
+        t.interrupts,
+        t.reloads,
+        t.ext_events,
+        t.avg_us(),
+        t.max_us(),
+        t.hitches()
+    ));
+    out.push_str("\"samples\":[");
+    for (i, s) in t.samples.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"seq\":{},\"dt\":{:.4},\"total\":{},\"ui\":{},\"logic\":{},\"ext\":{},\"fold\":{},\"interrupted\":{},\"spans\":[",
+            s.seq, s.dt, s.total_us, s.ui_us, s.logic_us, s.ext_us, s.fold_us, s.interrupted
+        ));
+        for (j, sp) in s.spans.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":{},\"start\":{},\"dur\":{},\"depth\":{}}}",
+                json_str(&sp.name),
+                sp.start_us,
+                sp.dur_us,
+                sp.depth
+            ));
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"exts\":[");
+    for (i, e) in t.exts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let error = match &e.error {
+            Some(err) => json_str(err),
+            None => "null".to_string(),
+        };
+        out.push_str(&format!(
+            "{{\"name\":{},\"version\":{},\"bytes\":{},\"error\":{error},\"degraded\":{},\"last_us\":{}}}",
+            json_str(&e.name),
+            json_str(&e.version),
+            e.bytes,
+            e.degraded,
+            e.last_us
+        ));
+    }
+    out.push_str("],\"metrics\":[");
+    for (i, m) in t.metrics.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"section\":{},\"name\":{},\"value\":{},\"unit\":{}}}",
+            json_str(&m.section),
+            json_str(&m.name),
+            m.value,
+            json_str(&m.unit)
+        ));
+    }
+    out.push_str("],\"notes\":[");
+    for (i, n) in t.notes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"section\":{},\"text\":{}}}",
+            json_str(&n.section),
+            json_str(&n.text)
+        ));
+    }
+    out.push_str("],\"logs\":[");
+    for (i, l) in t.logs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let level = match l.level {
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
+        out.push_str(&format!(
+            "{{\"t\":{:.2},\"level\":{},\"text\":{}}}",
+            l.t,
+            json_str(level),
+            json_str(&l.text)
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Quote a string as a JSON string literal.
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 mod panel;

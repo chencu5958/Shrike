@@ -267,6 +267,26 @@ impl<H: Host> Engine<H> {
             |t: &std::time::Instant| t.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.now += dt;
 
+        // Dev page probe controls: F3 / F4 equivalents requested by the
+        // browser (`POST /api/debug`), applied before anything is drawn.
+        if let Some(server) = &self.dev {
+            for cmd in server.take_debug_cmds() {
+                match cmd.as_str() {
+                    "toggle" => self.debug_view.open = !self.debug_view.open,
+                    "open" => self.debug_view.open = true,
+                    "close" => self.debug_view.open = false,
+                    "next" => self.debug_view.page = (self.debug_view.page + 1) % debug::PAGES.len(),
+                    other => {
+                        if let Some(page) =
+                            other.strip_prefix("page:").and_then(|v| v.parse::<usize>().ok())
+                        {
+                            self.debug_view.page = page % debug::PAGES.len();
+                        }
+                    }
+                }
+            }
+        }
+
         if self.now >= self.phone_until {
             self.phone
                 .tapped
@@ -533,6 +553,14 @@ impl<H: Host> Engine<H> {
                 Vec::new(),
             ),
         };
+        // Which extensions the runtime degraded (their tick / draw is
+        // skipped): shown by the DebugUI VM page and the dev page.
+        let degraded = self
+            .ext
+            .as_ref()
+            .map(|runtime| runtime.degraded_extensions())
+            .unwrap_or_default();
+        self.telemetry.set_degraded(&degraded);
         // Phone display: publish the frame the app drew this tick.
         {
             let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
@@ -676,7 +704,7 @@ impl<H: Host> Engine<H> {
         // Dev server: publish the snapshot, answer queued /eval requests and
         // app launches, and follow its audio switch.
         if let Some(server) = &self.dev {
-            server.sync(&self.telemetry, &self.ext_packages);
+            server.sync(&self.telemetry, &self.ext_packages, &self.debug_view);
         }
         let (taps, takeover) = match &self.dev {
             Some(server) => (server.take_taps(), server.audio_takeover()),

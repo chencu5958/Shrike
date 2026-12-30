@@ -1,0 +1,5 @@
+node_modules/
+# Build output: `pnpm build` / `pnpm dist` write <id>/<entry>.js (plus a copy
+# of the manifest, README and assets) into dist/; the packed copy lives in
+# packages/shrike/extensions/<id>/. `src/` holds source only.
+dist/

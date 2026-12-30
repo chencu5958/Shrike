@@ -8,6 +8,8 @@
 //! - `GET /events` - Server-Sent Events: `reload` (extensions changed on
 //!   disk), `frame` (the game's overlay draw frame as ops JSON), `phone` (the
 //!   phone app frame: ops + the images it draws), `audio` (the open tracks),
+//!   `debug` (the DebugUI telemetry snapshot: tick samples with spans,
+//!   extensions incl. degraded state, metrics, notes, logs, DebugUI view),
 //!   `state` (extensions, logs, tick, switches).
 //! - `GET /phone.stream` - the phone app frame as a binary stream at the
 //!   game's own tick rate: every packet is the ops (JSON) plus the images it
@@ -20,20 +22,22 @@
 //! - `GET /api/state` - the state as JSON.
 //! - `POST /api/mirror`, `POST /api/audio` - the two switches (`on` / `off`).
 //! - `POST /api/tap` - launch a phone app in the game (body: app id).
+//! - `POST /api/debug` - drive the in-game DebugUI panel (`toggle`, `open`,
+//!   `close`, `next`, `page:<n>`); applied by `Engine::tick`.
 //! - `POST /eval` - run JavaScript in the QuickJS runtime, return the result.
 //!
 //! Local-only (bound to 127.0.0.1). The server runs on its own thread and only
 //! shares `Arc<DevShared>` with the tick thread; `/eval` and `/api/tap`
 //! requests are queued and answered by `Engine::tick`.
 
-use crate::debug::Telemetry;
+use crate::debug::{DebugView, Telemetry};
 use crate::phone::PhoneShared;
 use crate::ui::{DrawCmd, SharedUi, UiFrame};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -86,6 +90,15 @@ struct DevShared {
     frame_seq: AtomicU64,
     wake_lock: Mutex<()>,
     wake: Condvar,
+    /// The telemetry snapshot JSON for the browser probe views (`debug` SSE
+    /// event) with its fingerprint, rebuilt by `sync` while a page listens.
+    debug: Mutex<Option<(u64, String)>>,
+    /// Pages connected to `/events` that receive `debug` snapshots.
+    debug_clients: AtomicUsize,
+    /// DebugUI commands from the page (`POST /api/debug`), applied by `tick`.
+    debug_cmds: Mutex<Vec<String>>,
+    /// The DebugUI view as of the last `sync` (open / page).
+    debug_view: Mutex<Option<DebugView>>,
 }
 
 /// Handle to a running dev server. Dropping it stops the accept loop.
@@ -128,6 +141,10 @@ impl DevServer {
             frame_seq: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
+            debug: Mutex::new(None),
+            debug_clients: AtomicUsize::new(0),
+            debug_cmds: Mutex::new(Vec::new()),
+            debug_view: Mutex::new(None),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -142,8 +159,10 @@ impl DevServer {
         format!("http://127.0.0.1:{}/", self.port)
     }
 
-    /// Copy the snapshot the page shows (extension list, log tail, tick).
-    pub fn sync(&self, telemetry: &Telemetry, exts: &[DevExt]) {
+    /// Copy the snapshot the page shows (extension list, log tail, tick) and,
+    /// while a page listens for `debug`, the telemetry snapshot of the probe
+    /// views (at most every third tick: 20 Hz at 60 fps).
+    pub fn sync(&self, telemetry: &Telemetry, exts: &[DevExt], view: &DebugView) {
         if let Ok(mut slot) = self.shared.exts.lock() {
             *slot = exts.to_vec();
         }
@@ -162,6 +181,24 @@ impl DevServer {
             }
         }
         self.shared.tick.store(telemetry.seq, Ordering::Relaxed);
+        if let Ok(mut slot) = self.shared.debug_view.lock() {
+            *slot = Some(*view);
+        }
+        if self.shared.debug_clients.load(Ordering::Relaxed) > 0
+            && (telemetry.seq % 3 == 0
+                || self
+                    .shared
+                    .debug
+                    .lock()
+                    .map(|slot| slot.is_none())
+                    .unwrap_or(false))
+        {
+            let json = crate::debug::snapshot_json(telemetry, view);
+            let hash = fnv(&json);
+            if let Ok(mut slot) = self.shared.debug.lock() {
+                *slot = Some((hash, json));
+            }
+        }
         // Wake the `/phone.stream` threads: a new frame may be up.
         {
             let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,6 +221,15 @@ impl DevServer {
     pub fn take_taps(&self) -> Vec<String> {
         self.shared
             .taps
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    /// DebugUI commands the page sent (`POST /api/debug`) since the last call.
+    pub fn take_debug_cmds(&self) -> Vec<String> {
+        self.shared
+            .debug_cmds
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default()
@@ -273,6 +319,15 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
             if !id.is_empty() {
                 if let Ok(mut queue) = shared.taps.lock() {
                     queue.push(id);
+                }
+            }
+            send(&mut stream, 200, "text/plain", b"ok");
+        }
+        ("POST", "/api/debug") => {
+            let cmd = body.trim().to_ascii_lowercase();
+            if !cmd.is_empty() {
+                if let Ok(mut queue) = shared.debug_cmds.lock() {
+                    queue.push(cmd);
                 }
             }
             send(&mut stream, 200, "text/plain", b"ok");
@@ -460,15 +515,27 @@ fn write_event(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Resu
     stream.flush()
 }
 
+/// Decrements the `debug_clients` counter when a `/events` connection ends.
+struct DebugClient<'a>(&'a AtomicUsize);
+
+impl Drop for DebugClient<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn sse(mut stream: TcpStream, shared: Arc<DevShared>) {
     let _ = stream.set_write_timeout(None);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
+    shared.debug_clients.fetch_add(1, Ordering::Relaxed);
+    let _debug_client = DebugClient(&shared.debug_clients);
     let mut last_frame: Option<u64> = None;
     let mut last_phone: Option<u64> = None;
     let mut last_audio: Option<u64> = None;
+    let mut last_debug: Option<u64> = None;
     let mut last_reload = shared.reload.load(Ordering::Relaxed);
     let mut last_state: Option<u64> = None;
     let initial = state_json(&shared, true);
@@ -523,6 +590,23 @@ fn sse(mut stream: TcpStream, shared: Arc<DevShared>) {
                 if write_event(&mut stream, "state", &state).is_err() {
                     break;
                 }
+            }
+        }
+        // The DebugUI telemetry for the browser probe views (rebuilt by
+        // `sync` at up to 20 Hz; only sent when it changed). The snapshot is
+        // cloned out of the lock before writing: a stuck page must never
+        // block the tick thread that `sync` runs on.
+        let snap = match shared.debug.lock() {
+            Ok(slot) => slot
+                .as_ref()
+                .filter(|(hash, _)| Some(*hash) != last_debug)
+                .map(|(hash, text)| (*hash, text.clone())),
+            Err(_) => None,
+        };
+        if let Some((hash, text)) = snap {
+            last_debug = Some(hash);
+            if write_event(&mut stream, "debug", &text).is_err() {
+                break;
             }
         }
         std::thread::sleep(Duration::from_millis(33));
@@ -731,6 +815,16 @@ fn state_json(shared: &DevShared, with_tick: bool) -> String {
         shared.mirror.load(Ordering::SeqCst),
         shared.audio_takeover.load(Ordering::SeqCst)
     ));
+    let view = shared
+        .debug_view
+        .lock()
+        .ok()
+        .and_then(|v| *v)
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "\"debug\":{{\"open\":{},\"page\":{}}},",
+        view.open, view.page
+    ));
     let active = shared.phone.active().unwrap_or_default();
     out.push_str(&format!("\"active\":{},", json_str(&active)));
     out.push_str("\"apps\":[");
@@ -903,6 +997,7 @@ fn fnv(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug::{LogLevel, Metric, Span, TickSample};
     use crate::ui::{Color, shared};
 
     fn raw(port: u16, request: &str) -> String {
@@ -936,6 +1031,17 @@ mod tests {
         let page = raw(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
         assert!(page.contains("Shrike Dev"), "page title missing");
+        // The devtools shell: sidebar navigation and the probe views the
+        // browser renders from the telemetry snapshot.
+        for id in ["vm", "perf", "flame", "custom", "extensions", "console"] {
+            assert!(page.contains(&format!("data-view=\"{id}\"")), "nav {id} missing");
+        }
+        for id in ["vmPage", "perfChart", "flameChart", "customPage", "probeToggle"] {
+            assert!(page.contains(&format!("id=\"{id}\"")), "view {id} missing");
+        }
+        let js = raw(port, "GET /dev.js HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(js.contains("addEventListener(\"debug\""), "{js}");
+        assert!(js.contains("/api/debug"), "{js}");
 
         let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(state.contains("\"viewport\":[1920,1080]"), "{state}");
@@ -952,6 +1058,7 @@ mod tests {
                 path: bundle.clone(),
                 error: None,
             }],
+            &DebugView::default(),
         );
         let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(
@@ -1099,7 +1206,7 @@ mod tests {
     fn the_phone_stream_sends_compressed_images_once_per_serial() {
         let (server, phone) = shared_phone_with_image();
         let mut reader = StreamReader::open(server.port);
-        server.sync(&Telemetry::default(), &[]);
+        server.sync(&Telemetry::default(), &[], &DebugView::default());
 
         // First packet: the ops plus the image as PNG (lossless).
         let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet 1"));
@@ -1123,7 +1230,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // Nothing changed: the next tick sends nothing.
-        server.sync(&Telemetry::default(), &[]);
+        server.sync(&Telemetry::default(), &[], &DebugView::default());
         assert!(
             reader.next(Duration::from_millis(300)).is_none(),
             "an unchanged tick sends no packet"
@@ -1137,7 +1244,7 @@ mod tests {
                 img.serial = 4;
             }
         }
-        server.sync(&Telemetry::default(), &[]);
+        server.sync(&Telemetry::default(), &[], &DebugView::default());
         let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet 2"));
         assert!(json.contains(r#""serial":4"#), "{json}");
         assert!(json.contains(r#""enc":"png""#), "{json}");
@@ -1161,7 +1268,7 @@ mod tests {
         }
         let server = DevServer::start(shared(), phone, 0).unwrap();
         let mut reader = StreamReader::open(server.port);
-        server.sync(&Telemetry::default(), &[]);
+        server.sync(&Telemetry::default(), &[], &DebugView::default());
         let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("packet"));
         assert!(
             json.contains(r#""images":[{"id":"9","w":4,"h":4,"serial":1,"video":true,"enc":"jpg","len":"#),
@@ -1283,5 +1390,73 @@ mod tests {
         assert!(part.ends_with("\r\n\r\n\x03\x04"), "{part:?}");
         assert!(raw(port, "GET /audio?owner=nobody HTTP/1.1\r\nHost: x\r\n\r\n").contains("404"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_debug_event_streams_the_telemetry_snapshot() {
+        let (server, _phone) = server_with_phone();
+        let port = server.port;
+        let mut t = Telemetry::default();
+        t.set_extension("probe", "0.2.0", 557, None);
+        t.set_degraded(&["probe".to_string()]);
+        t.log(1.0, LogLevel::Info, "probe up");
+        t.upsert_metric(Metric {
+            section: "probe".into(),
+            name: "frames".into(),
+            value: 7.0,
+            unit: "f".into(),
+        });
+        t.record(TickSample {
+            seq: 0,
+            dt: 0.016,
+            total_us: 500,
+            ui_us: 100,
+            logic_us: 100,
+            ext_us: 200,
+            fold_us: 100,
+            interrupted: false,
+            spans: vec![
+                Span { name: "tick".into(), start_us: 0, dur_us: 500, depth: 0 },
+                Span { name: "ext:probe".into(), start_us: 200, dur_us: 200, depth: 2 },
+            ],
+        });
+        let view = DebugView { open: true, page: 1 };
+        // The snapshot is only built while a page listens: sync until the
+        // reader has seen the event.
+        let handle = std::thread::spawn(move || sse_until(port, "event: debug"));
+        for _ in 0..80 {
+            if handle.is_finished() {
+                break;
+            }
+            server.sync(&t, &[], &view);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let seen = handle.join().unwrap();
+        assert!(seen.contains("event: debug"), "{seen}");
+        assert!(seen.contains(r#""open":true,"page":1"#), "{seen}");
+        assert!(
+            seen.contains(r#"{"name":"probe","version":"0.2.0","bytes":557,"error":null,"degraded":true,"last_us":200}"#),
+            "{seen}"
+        );
+        assert!(seen.contains(r#""samples":[{"seq":1"#), "{seen}");
+        assert!(seen.contains(r#"{"section":"probe","name":"frames","value":7,"unit":"f"}"#), "{seen}");
+        // Nothing changed: no further debug event is pushed (only the first).
+        assert_eq!(seen.matches("event: debug").count(), 1, "{seen}");
+    }
+
+    #[test]
+    fn the_debug_endpoint_queues_commands_and_state_reports_the_view() {
+        let (server, _phone) = server_with_phone();
+        let port = server.port;
+        let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(state.contains(r#""debug":{"open":false,"page":0}"#), "{state}");
+        assert!(raw(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\ntoggle").contains("ok"));
+        assert_eq!(server.take_debug_cmds(), vec!["toggle".to_string()]);
+        assert!(server.take_debug_cmds().is_empty(), "taken once");
+        assert!(raw(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\npage:2").contains("ok"));
+        assert_eq!(server.take_debug_cmds(), vec!["page:2".to_string()]);
+        server.sync(&Telemetry::default(), &[], &DebugView { open: true, page: 2 });
+        let state = raw(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(state.contains(r#""debug":{"open":true,"page":2}"#), "{state}");
     }
 }

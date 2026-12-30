@@ -631,6 +631,18 @@ impl ExtRuntime {
             .unwrap_or(0)
     }
 
+    /// Names of the extensions that were degraded (their tick and draw
+    /// callbacks are skipped until they are loaded again).
+    pub fn degraded_extensions(&self) -> Vec<String> {
+        self.shared
+            .borrow()
+            .health
+            .iter()
+            .filter(|(_, h)| h.degraded)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Remember the package's `extensions/` folder so extensions can open
     /// `assets/` files (`shrike.phone.video`).
     /// The hosts extension `id` may talk to (`"net": { "allow": [...] }` in

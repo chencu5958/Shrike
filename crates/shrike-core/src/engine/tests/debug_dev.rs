@@ -350,3 +350,53 @@ fn extensions_see_the_host_phone_state_and_rect() {
     assert!(!engine.phone_state().open);
     assert_eq!(engine.phone_state().rect, [0.5, 0.25, 0.2, 0.5]);
 }
+
+#[test]
+fn a_degraded_extension_is_marked_in_telemetry_and_the_vm_page() {
+    let mut engine = Engine::new(TestHost::new());
+    set_viewport(&engine);
+    engine
+        .load_extension("flaky", r#"shrike.onTick(function () { throw new Error("boom"); });"#)
+        .unwrap();
+    for _ in 0..3 {
+        engine.tick(0.1);
+    }
+    let t = engine.telemetry();
+    let flaky = t.exts.iter().find(|e| e.name == "flaky").unwrap();
+    assert!(flaky.degraded, "degraded after 3 failures: {flaky:?}");
+    assert!(flaky.error.is_none(), "it loaded, it just fails: {flaky:?}");
+
+    engine.toggle_debug();
+    engine.tick(0.1);
+    let texts = frame_texts(&engine);
+    assert!(texts.iter().any(|t| t == "degraded"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "flaky"), "{texts:?}");
+}
+
+#[test]
+fn the_dev_page_drives_the_debug_panel() {
+    let mut engine = Engine::new(TestHost::new());
+    set_viewport(&engine);
+    let port = engine.start_dev(0).unwrap();
+    engine.tick(0.1);
+    assert!(!engine.debug_open(), "closed until asked");
+
+    let _ = http_request(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\ntoggle");
+    engine.tick(0.1);
+    assert!(engine.debug_open());
+    assert!(frame_texts(&engine).iter().any(|t| t == "Shrike Debug"), "the panel is drawn");
+
+    let _ = http_request(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nnext");
+    engine.tick(0.1);
+    assert_eq!(engine.debug_page(), 1, "F4 equivalent");
+    let _ = http_request(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\npage:3");
+    engine.tick(0.1);
+    assert_eq!(engine.debug_page(), 3);
+    let state = http_request(port, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(state.contains(r#""debug":{"open":true,"page":3}"#), "{state}");
+
+    let _ = http_request(port, "POST /api/debug HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nclose");
+    engine.tick(0.1);
+    assert!(!engine.debug_open());
+    assert!(frame_texts(&engine).iter().all(|t| t != "Shrike Debug"));
+}

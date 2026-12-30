@@ -5,79 +5,188 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Shrike Dev</title>
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  html, body { min-height: 100%; }
-  body { margin: 0; background: #0d1015; color: #d8dee9; font: 13px/1.5 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; background: #12161d; border-bottom: 1px solid #222936; }
-  header b { color: #ffb840; font-size: 15px; }
-  header span { color: #8b96a8; }
-  header .spacer { flex: 1 1 auto; }
-  header label { display: inline-flex; align-items: center; gap: 6px; color: #d8dee9; cursor: pointer; user-select: none; }
-  button { background: #1d2531; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
-  button:hover { background: #263040; }
-  main { flex: 1; min-height: 0; display: grid; gap: 16px; padding: 16px; align-items: start;
-    grid-template-columns: clamp(200px, 22vw, 300px) minmax(0, 1fr) clamp(240px, 22vw, 360px); }
-  canvas#phone { max-width: 100%; margin: 0 auto; }
-  section { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-  h2 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #8b96a8; }
-  canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #15181e; border: 1px solid #222936; border-radius: 6px; }
-  aside { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-  ul { margin: 0; padding: 0; list-style: none; }
-  li { padding: 3px 8px; border-radius: 4px; background: #12161d; margin-bottom: 4px; font-family: Consolas, monospace; }
-  li.ok { color: #33d973; }
-  li.bad { color: #f25454; }
-  pre { margin: 0; padding: 8px; background: #12161d; border: 1px solid #222936; border-radius: 6px; max-height: min(260px, 30vh); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; }
-  form { display: flex; gap: 6px; min-width: 0; }
-  input[type="text"], input:not([type]) { flex: 1; min-width: 0; background: #12161d; color: #d8dee9; border: 1px solid #2c3646; border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
-  #phoneApps button { margin: 0 6px 6px 0; }
-  #phoneApps button.on { border-color: #ffb840; color: #ffb840; }
-  @media (max-width: 1100px) {
-    main { grid-template-columns: clamp(180px, 28vw, 260px) minmax(0, 1fr); }
-    aside { grid-column: 1 / -1; }
+  :root {
+    color-scheme: dark;
+    --bg: #0d1015; --panel: #12161d; --panel2: #171c25; --line: #222936; --line2: #2c3646;
+    --text: #d8dee9; --muted: #8b96a8; --amber: #ffb840; --green: #33d973; --red: #f25454;
+    --blue: #5aa6ff; --violet: #a687ff;
   }
-  @media (max-width: 720px) {
-    main { grid-template-columns: minmax(0, 1fr); }
-    header .spacer { display: none; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.5 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  button { background: #1d2531; color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; }
+  button:hover { background: #263040; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  .app { display: grid; grid-template-columns: 214px minmax(0, 1fr); height: 100vh; }
+
+  /* sidebar */
+  aside.sidebar { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .brand { padding: 14px 16px 8px; font-size: 15px; letter-spacing: 0.02em; }
+  .brand b { color: var(--amber); }
+  .conn { display: flex; align-items: center; gap: 8px; padding: 0 16px 12px; color: var(--muted); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); flex: none; }
+  .dot.on { background: var(--green); }
+  nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 8px; }
+  nav .group { padding: 12px 8px 4px; font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+  nav button.nav { display: block; width: 100%; text-align: left; background: none; border: 0; border-left: 2px solid transparent; color: var(--text); padding: 5px 10px; border-radius: 0 5px 5px 0; }
+  nav button.nav:hover { background: var(--panel2); }
+  nav button.nav.active { background: #1b2330; border-left-color: var(--amber); color: var(--amber); }
+  nav .badge { float: right; font-size: 11px; color: var(--muted); }
+  nav .badge.bad { color: var(--red); }
+  .side-foot { border-top: 1px solid var(--line); padding: 10px 14px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .side-foot label { display: flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; font-size: 12px; }
+  .side-foot button { width: 100%; }
+
+  /* main */
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .topbar { display: flex; align-items: center; gap: 12px; padding: 9px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .topbar h1 { margin: 0; font-size: 15px; font-weight: 600; white-space: nowrap; }
+  .topbar .sub { color: var(--muted); font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topbar .stat { font-family: Consolas, monospace; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .topbar .probe-actions { display: none; align-items: center; gap: 6px; }
+  .topbar.probe .probe-actions { display: flex; }
+  .view { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 22px; display: none; }
+  .view.active { display: block; }
+  .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+  h2 { margin: 18px 0 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  h2:first-child { margin-top: 0; }
+  .stage { display: flex; justify-content: center; }
+  canvas.frame { display: block; background: #15181e; border: 1px solid var(--line); border-radius: 6px; max-width: 100%; }
+  #phone { height: calc(100vh - 170px); aspect-ratio: 690 / 1206; }
+  #live { width: 100%; aspect-ratio: 16 / 9; }
+  canvas.chart { display: block; width: 100%; height: 200px; background: #0f131a; border: 1px solid var(--line); border-radius: 6px; }
+  .probe { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+  .probe .sec { margin: 14px 0 4px; color: var(--amber); font-weight: 600; letter-spacing: 0.06em; }
+  .probe .sec:first-child { margin-top: 0; }
+  .probe .line { white-space: pre-wrap; word-break: break-word; }
+  .probe .dim { color: var(--muted); }
+  .probe .ok { color: var(--green); }
+  .probe .warn { color: var(--amber); }
+  .probe .bad { color: var(--red); }
+  .probe .blue { color: var(--blue); }
+  table.ext { border-collapse: collapse; width: 100%; font-family: Consolas, monospace; font-size: 12px; }
+  table.ext th { text-align: left; color: var(--muted); font-weight: 400; padding: 3px 10px 3px 0; border-bottom: 1px solid var(--line); }
+  table.ext td { padding: 3px 10px 3px 0; border-bottom: 1px solid #1a202b; vertical-align: top; white-space: nowrap; }
+  table.ext td.err { white-space: normal; color: var(--red); }
+  table.ext td.num { text-align: right; }
+  .cards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; min-width: 110px; }
+  .card .k { color: var(--muted); font-size: 11px; }
+  .card .v { font-family: Consolas, monospace; font-size: 15px; }
+  .card .v.warn { color: var(--amber); }
+  .card .v.bad { color: var(--red); }
+  pre { margin: 0; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; max-height: calc(100vh - 200px); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; font-size: 12px; }
+  form { display: flex; gap: 6px; margin-bottom: 8px; }
+  input[type="text"] { flex: 1; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 5px 8px; font-family: Consolas, monospace; }
+  #phoneApps button { margin: 0 6px 6px 0; }
+  #phoneApps button.on { border-color: var(--amber); color: var(--amber); }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); gap: 16px; align-items: start; }
+  @media (max-width: 860px) {
+    .app { grid-template-columns: 180px minmax(0, 1fr); }
+    .split { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
 <body>
-<header>
-  <b>Shrike Dev</b>
-  <span id="status">connecting...</span>
-  <span id="tick"></span>
-  <span class="spacer"></span>
-  <label title="Show the app screen on the in-game phone too (off: only here)"><input type="checkbox" id="mirror" checked> Mirror UI in game</label>
-  <label title="Play the audio here and mute the game (the game keeps decoding: clock + spectrum stay live)"><input type="checkbox" id="takeover"> Browser takes over audio</label>
-  <button id="reload" title="Reload the page">Reload</button>
-</header>
-<main>
-  <section>
-    <h2>Phone display - the app screen the game draws (690 x 1206)</h2>
-    <canvas id="phone"></canvas>
-  </section>
-  <section>
-    <h2>Game (live) - the frame the game is drawing right now</h2>
-    <canvas id="live"></canvas>
-  </section>
-  <aside>
-    <h2>Extensions</h2>
-    <ul id="exts"></ul>
-    <h2>Phone apps - tap to launch in game</h2>
-    <div id="phoneApps"></div>
-    <h2>Audio</h2>
-    <pre id="audio">nothing playing</pre>
-    <h2>Console</h2>
-    <form id="evalForm">
-      <input id="evalInput" placeholder="shrike.toast('hi')  /  1 + 1">
-      <button>Run in game</button>
-    </form>
-    <pre id="evalOut"></pre>
-    <h2>Core log</h2>
-    <pre id="logs"></pre>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">Shrike <b>Dev</b></div>
+    <div class="conn"><span id="dot" class="dot"></span><span id="status">connecting...</span></div>
+    <nav id="nav">
+      <div class="group">Screens</div>
+      <button class="nav" data-view="phone">Phone display</button>
+      <button class="nav" data-view="overlay">Game overlay</button>
+      <div class="group">Probe - DebugUI</div>
+      <button class="nav" data-view="vm">VM <span class="badge" id="extBadge"></span></button>
+      <button class="nav" data-view="perf">Perf</button>
+      <button class="nav" data-view="flame">Flame</button>
+      <button class="nav" data-view="custom">Custom</button>
+      <div class="group">Tools</div>
+      <button class="nav" data-view="extensions">Extensions</button>
+      <button class="nav" data-view="audio">Audio</button>
+      <button class="nav" data-view="console">Console</button>
+      <button class="nav" data-view="logs">Core log</button>
+    </nav>
+    <div class="side-foot">
+      <label title="Show the app screen on the in-game phone too (off: only here)"><input type="checkbox" id="mirror" checked> Mirror UI in game</label>
+      <label title="Play the audio here and mute the game (the game keeps decoding: clock + spectrum stay live)"><input type="checkbox" id="takeover"> Browser takes over audio</label>
+      <button id="reload" title="Reload the page">Reload page</button>
+    </div>
   </aside>
-</main>
+  <main>
+    <div class="topbar" id="topbar">
+      <h1 id="viewTitle">Phone display</h1>
+      <span class="sub" id="viewSub"></span>
+      <span class="stat" id="tick"></span>
+      <span class="probe-actions">
+        <span class="stat" id="probeState">in-game panel: closed</span>
+        <button id="probeToggle" title="Show / hide the in-game DebugUI panel (F3)">Toggle panel</button>
+        <button id="probeNext" title="Next page of the in-game DebugUI panel (F4)">Next page</button>
+      </span>
+    </div>
+
+    <section class="view active" id="view-phone">
+      <div class="stage"><canvas id="phone" class="frame"></canvas></div>
+      <p class="hint" id="phoneHint">The app screen the game draws on its phone, streamed at the game's tick rate. Tap an app in Extensions to launch it.</p>
+    </section>
+
+    <section class="view" id="view-overlay">
+      <div class="stage"><canvas id="live" class="frame"></canvas></div>
+      <p class="hint">The overlay frame the game is drawing right now: toast, extensions and the DebugUI panel.</p>
+    </section>
+
+    <section class="view" id="view-vm">
+      <div class="probe" id="vmPage"></div>
+      <p class="hint">Rendered by the browser from Core telemetry, not by QuickJS: it keeps working when the extension runtime fails or an extension is degraded.</p>
+    </section>
+
+    <section class="view" id="view-perf">
+      <div class="cards" id="perfCards"></div>
+      <canvas id="perfChart" class="chart"></canvas>
+      <div class="probe" id="perfDetail" style="margin-top: 10px"></div>
+    </section>
+
+    <section class="view" id="view-flame">
+      <div class="probe" id="flameInfo"></div>
+      <canvas id="flameChart" class="chart" style="height: 176px; margin-top: 10px"></canvas>
+      <div class="probe" id="flameList" style="margin-top: 10px"></div>
+    </section>
+
+    <section class="view" id="view-custom">
+      <div class="probe" id="customPage"></div>
+    </section>
+
+    <section class="view" id="view-extensions">
+      <div class="split">
+        <div>
+          <h2>Extensions</h2>
+          <table class="ext" id="extTable"></table>
+        </div>
+        <div>
+          <h2>Phone apps</h2>
+          <div id="phoneApps"></div>
+          <p class="hint">Tap an app to launch it in the game.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-audio">
+      <pre id="audio">nothing playing</pre>
+    </section>
+
+    <section class="view" id="view-console">
+      <form id="evalForm">
+        <input id="evalInput" placeholder="shrike.toast('hi')  /  1 + 1">
+        <button>Run in game</button>
+      </form>
+      <pre id="evalOut">Runs in the QuickJS runtime. When the runtime is gone the answer says so.</pre>
+    </section>
+
+    <section class="view" id="view-logs">
+      <pre id="logs"></pre>
+    </section>
+  </main>
+</div>
 <script src="/dev.js"></script>
 </body>
 </html>

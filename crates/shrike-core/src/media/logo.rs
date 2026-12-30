@@ -52,5 +52,10 @@ mod tests {
         assert!(colours.len() > 16, "only {} colours", colours.len());
         assert!(icon.chunks_exact(4).any(|p| p[3] == 0), "no transparent pixel");
         assert!(icon.chunks_exact(4).any(|p| p[3] == 255), "no opaque pixel");
+        // The hexagon in the middle is blue (41, 130, 229): red must stay the
+        // small channel — a swapped red/blue would make the icon orange.
+        let c = ((ICON_SIZE / 2 * ICON_SIZE + ICON_SIZE / 2) * 4) as usize;
+        let (r, g, b, a) = (icon[c], icon[c + 1], icon[c + 2], icon[c + 3]);
+        assert!(b > 180 && r < 90 && g > 90 && g < 180 && a == 255, "centre is {:?}, not blue", (r, g, b, a));
     }
 }

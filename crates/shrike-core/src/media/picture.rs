@@ -3,8 +3,14 @@
 //! On Windows the pixels come from the Windows Imaging Component (WIC), so
 //! every codec the system has (JPEG, PNG, GIF, BMP, WebP if installed…) works
 //! without a decoder in the tree. The picture is downscaled to `max_side`
-//! (WIC's scaler) so a 1000 px album cover does not sit in the image list at
-//! full size.
+//! (our own RGBA box filter) so a 1000 px album cover does not sit in the
+//! image list at full size.
+//!
+//! The scaling is deliberately not WIC's `IWICBitmapScaler`: asked for
+//! `32bppRGBA` it hands back BGRA pixels (red and blue swapped — blue icons
+//! came out orange), so the scaler is never used. WIC only converts the
+//! frame to RGBA at its own size, which is right; scaling happens on those
+//! RGBA bytes with [`downscale_rgba`].
 
 /// Decode `path` into (width, height, RGBA8). When `max_side` is not 0 and the
 /// image is larger, it is scaled down keeping the aspect ratio.
@@ -121,23 +127,61 @@ fn frame_to_rgba(
         (src_w, src_h)
     };
 
-    let stride = out_w * 4;
-    let mut rgba = vec![0u8; (stride * out_h) as usize];
-    if (out_w, out_h) == (src_w, src_h) {
-        converter
-            .CopyPixels(std::ptr::null(), stride, &mut rgba)
-            .map_err(|e| format!("image pixels: {e}"))?;
-    } else {
-        let scaler = factory.CreateBitmapScaler().map_err(|e| format!("WIC scaler: {e}"))?;
-        scaler
-            .Initialize(&converter, out_w, out_h, WICBitmapInterpolationModeLinear)
-            .map_err(|e| format!("scale: {e}"))?;
-        scaler
-            .CopyPixels(std::ptr::null(), stride, &mut rgba)
-            .map_err(|e| format!("image pixels: {e}"))?;
+    let stride = src_w * 4;
+    let mut rgba = vec![0u8; (stride * src_h) as usize];
+    converter
+        .CopyPixels(std::ptr::null(), stride, &mut rgba)
+        .map_err(|e| format!("image pixels: {e}"))?;
+    if (out_w, out_h) != (src_w, src_h) {
+        rgba = downscale_rgba(&rgba, src_w, src_h, out_w, out_h);
     }
     Ok((out_w, out_h, rgba))
     }
+}
+
+/// Shrink an RGBA8 image to `dw` x `dh` with a box filter: every target
+/// pixel is the average of the source pixels under it, averaged on
+/// premultiplied alpha so transparent edges do not bleed their colour.
+/// Channels stay in place (no red/blue swap).
+pub fn downscale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    let fx = sw as f64 / dw as f64;
+    let fy = sh as f64 / dh as f64;
+    for y in 0..dh {
+        let y0 = ((y as f64 * fy).floor() as u32).min(sh - 1);
+        let y1 = (((y + 1) as f64 * fy).ceil() as u32).clamp(y0 + 1, sh);
+        for x in 0..dw {
+            let x0 = ((x as f64 * fx).floor() as u32).min(sw - 1);
+            let x1 = (((x + 1) as f64 * fx).ceil() as u32).clamp(x0 + 1, sw);
+            let mut acc = [0f64; 4];
+            let mut n = 0f64;
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let i = ((yy as usize) * (sw as usize) + xx as usize) * 4;
+                    if i + 3 >= src.len() {
+                        continue;
+                    }
+                    let a = src[i + 3] as f64;
+                    acc[0] += src[i] as f64 * a;
+                    acc[1] += src[i + 1] as f64 * a;
+                    acc[2] += src[i + 2] as f64 * a;
+                    acc[3] += a;
+                    n += 1.0;
+                }
+            }
+            let o = ((y as usize) * (dw as usize) + x as usize) * 4;
+            if n > 0.0 && acc[3] > 0.0 {
+                out[o] = (acc[0] / acc[3] + 0.5) as u8;
+                out[o + 1] = (acc[1] / acc[3] + 0.5) as u8;
+                out[o + 2] = (acc[2] / acc[3] + 0.5) as u8;
+                out[o + 3] = (acc[3] / n + 0.5) as u8;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -337,7 +381,24 @@ mod tests {
         let (w, h, px) = decode_rgba(&path, 2).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(px.len(), 2 * 2 * 4);
+        // Scaling keeps the channel order: the red corner stays red-dominant
+        // (a swapped red/blue made every scaled picture come out wrong).
+        assert_eq!(&px[0..4], &[255, 191, 191, 255], "top-left stays red");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downscaling_keeps_channels_and_averages_on_alpha() {
+        // 2x2 -> 1x1: opaque blue, transparent red, transparent green, white.
+        // The transparent pixels contribute nothing (premultiplied average):
+        // red/green are the white's share only, blue stays full, alpha is
+        // the mean of 255, 0, 0, 255.
+        let src = [0u8, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255];
+        let out = downscale_rgba(&src, 2, 2, 1, 1);
+        assert_eq!(out, vec![128, 128, 255, 128], "blue stays blue: {out:?}");
+        // Non-square: 4x1 -> 2x1, each half averaged separately.
+        let row = [255u8, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255];
+        assert_eq!(downscale_rgba(&row, 4, 1, 2, 1), vec![255, 0, 0, 255, 0, 0, 255, 255]);
     }
 
     #[test]

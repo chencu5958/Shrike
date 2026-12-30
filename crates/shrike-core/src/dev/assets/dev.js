@@ -1,16 +1,35 @@
-// Dev page logic: shows the frames the running game sends (the phone app
-// screen over the binary /phone.stream, the overlay over SSE) and drives the
-// two dev switches: whether the in-game phone mirrors the app screen, and
-// whether the browser takes over the audio.
+// Dev page logic: a devtools-style view of the running game. The sidebar
+// switches between the screens the game sends (the phone app screen over the
+// binary /phone.stream, the overlay over SSE), the probe pages rendered here
+// from Core's telemetry (`debug` SSE event, so they work when QuickJS is down),
+// and the tools (extensions, audio, console, log).
 (function () {
-	const phoneCanvas = document.getElementById("phone");
-	const liveCanvas = document.getElementById("live");
+	"use strict";
+	const $ = (id) => document.getElementById(id);
+	const phoneCanvas = $("phone");
+	const liveCanvas = $("live");
 	const pctx = phoneCanvas.getContext("2d");
 	const lctx = liveCanvas.getContext("2d");
-	const statusEl = document.getElementById("status");
-	const mirrorBox = document.getElementById("mirror");
-	const takeoverBox = document.getElementById("takeover");
+	const statusEl = $("status");
+	const dotEl = $("dot");
+	const mirrorBox = $("mirror");
+	const takeoverBox = $("takeover");
 
+	const VIEWS = {
+		phone: { title: "Phone display", sub: "The app screen the game draws on its phone (690 x 1206)" },
+		overlay: { title: "Game overlay", sub: "The overlay frame the game is drawing right now" },
+		vm: { title: "Probe - VM", sub: "Extension runtime, core counters and the log tail", probe: true },
+		perf: { title: "Probe - Perf", sub: "Tick times of the last 120 ticks", probe: true },
+		flame: { title: "Probe - Flame", sub: "Spans of the last tick, one row per depth", probe: true },
+		custom: { title: "Probe - Custom", sub: "Metrics and notes published by extensions", probe: true },
+		extensions: { title: "Extensions", sub: "Loaded packages and the phone apps they register" },
+		audio: { title: "Audio", sub: "The tracks an extension has open" },
+		console: { title: "Console", sub: "Run JavaScript in the game's QuickJS runtime" },
+		logs: { title: "Core log", sub: "Core's log ring (also on the VM probe page)" },
+	};
+	let view = "phone";
+	let st = null; // the last `state` event (extensions, apps, logs, tick, switches)
+	let dbg = null; // the last `debug` event (telemetry snapshot)
 	let liveOps = null;
 	let liveSize = [1280, 720];
 	let phoneOps = null;
@@ -21,19 +40,21 @@
 	// click on the takeover switch or anywhere on the page.
 	let audioUnlocked = false;
 
-	// --- adaptive sizing: the canvases fill their grid column, keep the game's
+	// --- adaptive sizing: the canvases fill their box, keep the game's
 	// aspect ratio, and back themselves at device pixel resolution ---
 
 	const DPR_CAP = 2;
 
 	function fitCanvas(canvas) {
 		const dpr = Math.min(DPR_CAP, window.devicePixelRatio || 1);
-		const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
-		const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+		const w = Math.round(canvas.clientWidth * dpr);
+		const h = Math.round(canvas.clientHeight * dpr);
+		if (w <= 0 || h <= 0) return false;
 		if (canvas.width !== w || canvas.height !== h) {
 			canvas.width = w;
 			canvas.height = h;
 		}
+		return true;
 	}
 
 	function setAspect(canvas, w, h) {
@@ -210,7 +231,7 @@
 	}
 
 	function renderAudioStatus(list) {
-		const out = document.getElementById("audio");
+		const out = $("audio");
 		if (!list.length) {
 			out.textContent = "nothing playing";
 			return;
@@ -225,6 +246,356 @@
 			.join("\n");
 	}
 
+	// --- small DOM helpers for the probe pages ---
+
+	function clear(node) {
+		while (node.firstChild) node.removeChild(node.firstChild);
+	}
+	function line(parent, text, cls) {
+		const d = document.createElement("div");
+		d.className = "line" + (cls ? " " + cls : "");
+		d.textContent = text;
+		parent.appendChild(d);
+		return d;
+	}
+	function sec(parent, text) {
+		const d = document.createElement("div");
+		d.className = "sec";
+		d.textContent = text;
+		parent.appendChild(d);
+		return d;
+	}
+	function cell(text, cls) {
+		const td = document.createElement("td");
+		td.textContent = text;
+		if (cls) td.className = cls;
+		return td;
+	}
+	function table(parent, headers, rows) {
+		const tb = document.createElement("table");
+		tb.className = "ext";
+		const head = document.createElement("tr");
+		for (const h of headers) {
+			const th = document.createElement("th");
+			if (typeof h === "string") th.textContent = h;
+			else {
+				th.textContent = h.text;
+				if (h.num) th.style.textAlign = "right";
+			}
+			head.appendChild(th);
+		}
+		tb.appendChild(head);
+		for (const r of rows) {
+			const tr = document.createElement("tr");
+			for (const c of r) tr.appendChild(c);
+			tb.appendChild(tr);
+		}
+		parent.appendChild(tb);
+		return tb;
+	}
+	const ms = (us) => (us / 1000).toFixed(2) + " ms";
+	function metricText(m) {
+		const v = Number(m.value);
+		const num = Number.isInteger(v) && Math.abs(v) < 1e12 ? String(v) : v.toFixed(2);
+		return m.unit ? num + " " + m.unit : num;
+	}
+
+	// --- sidebar views ---
+
+	function setView(id) {
+		if (!VIEWS[id]) id = "phone";
+		view = id;
+		document.querySelectorAll("#nav button.nav").forEach((b) => b.classList.toggle("active", b.dataset.view === id));
+		document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + id));
+		const meta = VIEWS[id];
+		$("viewTitle").textContent = meta.title;
+		$("viewSub").textContent = meta.sub;
+		$("topbar").classList.toggle("probe", !!meta.probe);
+		if (meta.probe) renderProbe();
+		if (id === "extensions") renderExtTable();
+	}
+
+	// --- probe pages (rendered here from the Rust telemetry) ---
+
+	function probeView() {
+		if (dbg) return { open: !!dbg.open, page: dbg.page, pages: dbg.pages || [] };
+		if (st && st.debug) return { open: !!st.debug.open, page: st.debug.page, pages: ["VM", "Perf", "Flame", "Custom"] };
+		return null;
+	}
+
+	function renderProbe() {
+		const pv = probeView();
+		$("probeState").textContent = pv
+			? `in-game panel: ${pv.open ? "open" : "closed"} · page ${pv.pages[pv.page] || "?"}`
+			: "in-game panel: -";
+		if (!dbg) {
+			if (view === "vm") {
+				const page = $("vmPage");
+				clear(page);
+				line(page, "waiting for telemetry...", "dim");
+			} else if (view === "custom") {
+				const page = $("customPage");
+				clear(page);
+				line(page, "waiting for telemetry...", "dim");
+			}
+			return;
+		}
+		if (view === "vm") renderVm();
+		else if (view === "perf") renderPerf();
+		else if (view === "flame") renderFlame();
+		else if (view === "custom") renderCustom();
+	}
+
+	function renderVm() {
+		const page = $("vmPage");
+		clear(page);
+		const t = dbg;
+		sec(page, "QUICKJS RUNTIME");
+		line(page, `${t.exts.length} extension(s) · ${t.listeners} tick listener(s) · ${t.budget_ms} ms budget`);
+		if (!t.exts.length) {
+			line(page, "no extensions loaded", "dim");
+		} else {
+			const rows = [];
+			for (const e of t.exts.slice(0, 9)) {
+				const label = e.version ? `${e.name} ${e.version}` : e.name;
+				const state = e.error ? ["failed", "bad"] : e.degraded ? ["degraded", "warn"] : ["loaded", "ok"];
+				rows.push([
+					cell(label),
+					cell(state[0], state[1]),
+					cell(`${e.last_us} us`, e.last_us > 2000 ? "num bad" : "num"),
+				]);
+				if (e.error) rows.push([cell(e.error, "err")]);
+			}
+			const tb = table(page, ["EXTENSION", "STATE", { text: "TICK", num: true }], []);
+			for (const r of rows) {
+				const tr = document.createElement("tr");
+				if (r.length === 1) {
+					r[0].colSpan = 3;
+					tr.appendChild(r[0]);
+				} else {
+					for (const c of r) tr.appendChild(c);
+				}
+				tb.appendChild(tr);
+			}
+			if (t.exts.length > 9) line(page, `+${t.exts.length - 9} more`, "dim");
+		}
+		sec(page, "CORE");
+		line(page, `ticks ${t.seq} · interrupts ${t.interrupts} · reloads ${t.reloads}`);
+		line(page, `ext events ${t.ext_events} · log lines ${t.logs.length}`);
+		sec(page, "LOG");
+		if (!t.logs.length) line(page, "no log lines yet", "dim");
+		const tail = t.logs.slice(-14);
+		for (const l of tail) {
+			const cls = l.level === "error" ? "bad" : l.level === "warn" ? "warn" : "";
+			line(page, `[${Number(l.t).toFixed(1)}] ${l.text}`, cls);
+		}
+	}
+
+	function renderPerf() {
+		const t = dbg;
+		const cards = $("perfCards");
+		clear(cards);
+		const add = (k, v, cls) => {
+			const d = document.createElement("div");
+			d.className = "card";
+			const kk = document.createElement("div");
+			kk.className = "k";
+			kk.textContent = k;
+			const vv = document.createElement("div");
+			vv.className = "v" + (cls ? " " + cls : "");
+			vv.textContent = v;
+			d.append(kk, vv);
+			cards.appendChild(d);
+		};
+		const n = t.samples.length;
+		const last = n ? t.samples[n - 1] : null;
+		add("tick last", last ? ms(last.total) : "-", last && last.total >= t.hitch_us ? "bad" : last && last.total >= 1000 ? "warn" : "");
+		add("tick avg", ms(t.avg_us));
+		add("tick max", ms(t.max_us), t.max_us >= t.hitch_us ? "bad" : "");
+		add("samples", String(n));
+		add("dt", last ? Number(last.dt).toFixed(3) + " s" : "-");
+		add("hitches", String(t.hitches), t.hitches ? "warn" : "");
+		add("interrupts", String(t.interrupts), t.interrupts ? "bad" : "");
+		add("reloads", String(t.reloads));
+		const d = $("perfDetail");
+		clear(d);
+		if (!n) {
+			line(d, "no ticks recorded yet", "dim");
+			return;
+		}
+		let worst = t.samples[0];
+		for (const s of t.samples) if (s.total > worst.total) worst = s;
+		line(d, `worst #${worst.seq} ${ms(worst.total)}  ui ${ms(worst.ui)} · logic ${ms(worst.logic)} · ext ${ms(worst.ext)} · fold ${ms(worst.fold)}`);
+		line(d, `last  #${last.seq} ${ms(last.total)}  ui ${ms(last.ui)} · logic ${ms(last.logic)} · ext ${ms(last.ext)} · fold ${ms(last.fold)}`);
+		line(d, `each bar = one tick · green < 1 ms · amber < ${t.hitch_us / 1000} ms · red >= ${t.hitch_us / 1000} ms`, "dim");
+	}
+
+	function drawPerfChart() {
+		const canvas = $("perfChart");
+		if (!dbg || !fitCanvas(canvas)) return;
+		const dpr = canvas.width / Math.max(1, canvas.clientWidth);
+		const ctx = canvas.getContext("2d");
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		const w = canvas.clientWidth;
+		const h = canvas.clientHeight;
+		ctx.clearRect(0, 0, w, h);
+		const t = dbg;
+		const n = Math.max(1, t.history || 120);
+		const scale = Math.max(t.max_us, 2000);
+		const bw = w / n;
+		const off = n - t.samples.length;
+		for (let i = 0; i < t.samples.length; i++) {
+			const s = t.samples[i];
+			const bh = Math.max(1, (s.total / scale) * (h - 4));
+			ctx.fillStyle = s.total >= t.hitch_us ? "#f25454" : s.total >= 1000 ? "#ffb840" : "#33d973";
+			ctx.fillRect((off + i) * bw, h - bh, Math.max(1, bw - 0.5), bh);
+		}
+	}
+
+	function spanColor(name, depth) {
+		if (depth === 0) return "#4d566e";
+		if (name === "ext.tick") return "#3873cc";
+		if (name.indexOf("ext:") === 0) return "#5aa6ff";
+		if (name === "debug") return "#a687ff";
+		return "#ffb840";
+	}
+
+	function renderFlame() {
+		const t = dbg;
+		const info = $("flameInfo");
+		const list = $("flameList");
+		clear(info);
+		clear(list);
+		if (!t.samples.length) {
+			line(info, "no ticks recorded yet", "dim");
+			return;
+		}
+		const s = t.samples[t.samples.length - 1];
+		sec(info, "LAST TICK · FLAME");
+		line(info, `tick #${s.seq} · ${ms(s.total)} · ${s.spans.length} span(s) · row = depth · wider = longer`);
+		const scale = Math.max(s.total, 100);
+		for (const sp of s.spans.slice(0, 11)) {
+			const indent = "  ".repeat(sp.depth);
+			const pct = ((sp.dur * 100) / scale).toFixed(1) + "%";
+			line(list, `${indent}${sp.name}  ${Math.round(sp.dur)} us  ${pct}`, sp.depth === 0 ? "" : "dim");
+		}
+	}
+
+	function drawFlameChart() {
+		const canvas = $("flameChart");
+		if (!dbg || !dbg.samples.length || !fitCanvas(canvas)) return;
+		const dpr = canvas.width / Math.max(1, canvas.clientWidth);
+		const ctx = canvas.getContext("2d");
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		const w = canvas.clientWidth;
+		const h = canvas.clientHeight;
+		ctx.clearRect(0, 0, w, h);
+		const s = dbg.samples[dbg.samples.length - 1];
+		const scale = Math.max(s.total, 100);
+		const rowH = 19;
+		for (const sp of s.spans) {
+			if (sp.depth >= 8) continue;
+			const x = (sp.start / scale) * w;
+			const bw = Math.max(1.5, (sp.dur / scale) * w);
+			const y = 4 + sp.depth * rowH;
+			ctx.fillStyle = spanColor(sp.name, sp.depth);
+			ctx.fillRect(x, y, bw, rowH - 3);
+			if (bw > 76) {
+				ctx.fillStyle = "#0a0d12";
+				ctx.font = '600 11px Consolas, monospace';
+				ctx.textBaseline = "top";
+				ctx.fillText(`${sp.name} ${Math.round(sp.dur)}us`, x + 4, y + 2);
+			}
+		}
+	}
+
+	function renderCustom() {
+		const page = $("customPage");
+		clear(page);
+		const t = dbg;
+		if (!t.metrics.length && !t.notes.length) {
+			line(page, "no custom metrics from extensions", "dim");
+			line(page, "extensions publish with shrike.debug.metric(section, name, value, unit) and shrike.debug.note(section, text)", "dim");
+			return;
+		}
+		let section = null;
+		for (const m of t.metrics) {
+			if (section !== m.section) {
+				section = m.section;
+				sec(page, m.section.toUpperCase());
+			}
+			line(page, `${m.name}  ${metricText(m)}`);
+		}
+		if (t.notes.length) {
+			sec(page, "NOTES");
+			let noteSection = null;
+			for (const n of t.notes) {
+				const prefix = noteSection === n.section ? "" : ((noteSection = n.section), n.section + ": ");
+				line(page, `${prefix}${n.text}`);
+			}
+		}
+	}
+
+	// --- extensions view ---
+
+	function extList() {
+		if (dbg && dbg.exts && dbg.exts.length) return dbg.exts;
+		const list = (st && st.exts) || [];
+		return list.map((e) => ({ name: e.id, version: e.version, error: e.error, degraded: false, last_us: 0, bytes: 0 }));
+	}
+
+	function renderExtTable() {
+		const tb = $("extTable");
+		clear(tb);
+		const head = document.createElement("tr");
+		for (const h of ["EXTENSION", "STATE", { text: "TICK", num: true }, { text: "BUNDLE", num: true }]) {
+			const th = document.createElement("th");
+			if (typeof h === "string") th.textContent = h;
+			else {
+				th.textContent = h.text;
+				if (h.num) th.style.textAlign = "right";
+			}
+			head.appendChild(th);
+		}
+		tb.appendChild(head);
+		const exts = extList();
+		if (!exts.length) {
+			const tr = document.createElement("tr");
+			const td = document.createElement("td");
+			td.colSpan = 4;
+			td.textContent = "no extensions loaded";
+			td.style.color = "#8b96a8";
+			tr.appendChild(td);
+			tb.appendChild(tr);
+			return;
+		}
+		for (const e of exts) {
+			const state = e.error ? ["failed", "bad"] : e.degraded ? ["degraded", "warn"] : ["loaded", "ok"];
+			const tr = document.createElement("tr");
+			tr.append(
+				cell(e.version ? `${e.name} ${e.version}` : e.name),
+				cell(state[0], state[1]),
+				cell(`${e.last_us} us`, e.last_us > 2000 ? "num bad" : "num"),
+				cell(e.bytes ? `${e.bytes} B` : "-", "num")
+			);
+			tb.appendChild(tr);
+			if (e.error) {
+				const r2 = document.createElement("tr");
+				const td = cell(e.error, "err");
+				td.colSpan = 4;
+				r2.appendChild(td);
+				tb.appendChild(r2);
+			}
+		}
+	}
+	function renderExtBadge() {
+		const exts = extList();
+		const bad = exts.filter((e) => e.error || e.degraded).length;
+		const b = $("extBadge");
+		b.textContent = bad ? `${bad} bad` : "";
+		b.className = "badge" + (bad ? " bad" : "");
+	}
+
 	// --- phone apps: one button per shrike.phone.app, a click launches it in
 	// the game (POST /api/tap) ---
 
@@ -233,7 +604,7 @@
 		const key = active + "|" + apps.map((a) => a.id + "|" + a.label).join(",");
 		if (key === appsShown) return;
 		appsShown = key;
-		const box = document.getElementById("phoneApps");
+		const box = $("phoneApps");
 		box.innerHTML = "";
 		if (!apps.length) {
 			box.textContent = "no phone apps registered";
@@ -250,42 +621,50 @@
 
 	// --- state panel ---
 
-	function renderState(st) {
-		const list = document.getElementById("exts");
-		list.innerHTML = "";
-		for (const e of st.exts) {
-			const li = document.createElement("li");
-			li.textContent = e.id + " " + e.version + (e.error ? " - FAILED: " + e.error : " - loaded");
-			li.className = e.error ? "bad" : "ok";
-			list.appendChild(li);
-		}
-		if (st.tick !== undefined) document.getElementById("tick").textContent = "tick " + st.tick;
+	function renderState(s) {
+		st = Object.assign(st || {}, s);
+		if (st.tick !== undefined) $("tick").textContent = "tick " + st.tick;
 		if (st.mirror !== undefined) mirrorBox.checked = !!st.mirror;
 		if (st.audio !== undefined) takeoverBox.checked = !!st.audio;
 		if (st.apps) renderPhoneApps(st.apps, st.active || "");
-		if (st.logs) document.getElementById("logs").textContent = st.logs.join("\n");
+		if (st.logs) $("logs").textContent = st.logs.join("\n");
+		renderExtBadge();
+		if (view === "extensions") renderExtTable();
+		renderProbe();
 	}
 
 	// --- frame loop ---
 
+	function drawPhonePlaceholder() {
+		pctx.setTransform(1, 0, 0, 1, 0, 0);
+		pctx.fillStyle = "#15181e";
+		pctx.fillRect(0, 0, phoneCanvas.width, phoneCanvas.height);
+		pctx.fillStyle = "rgba(139,150,168,0.8)";
+		pctx.font = `${Math.max(12, Math.round(phoneCanvas.height * 0.025))}px "Segoe UI", sans-serif`;
+		pctx.textAlign = "center";
+		pctx.textBaseline = "middle";
+		pctx.fillText(phoneActive ? "no screen drawn by " + phoneActive : "no app screen (phone home)", phoneCanvas.width / 2, phoneCanvas.height / 2);
+	}
+
 	function frame() {
-		fitCanvas(liveCanvas);
-		fitCanvas(phoneCanvas);
-		renderOps(lctx, liveOps, liveCanvas.width, liveCanvas.height, liveSize[0], liveSize[1]);
-		renderOps(pctx, phoneOps, phoneCanvas.width, phoneCanvas.height, phoneSize[0], phoneSize[1]);
-		if (!phoneLive || !phoneOps || !phoneOps.length) {
-			pctx.setTransform(1, 0, 0, 1, 0, 0);
-			pctx.fillStyle = "rgba(139,150,168,0.8)";
-			pctx.font = `${Math.max(12, Math.round(phoneCanvas.height * 0.025))}px "Segoe UI", sans-serif`;
-			pctx.textAlign = "center";
-			pctx.textBaseline = "middle";
-			pctx.fillText(phoneActive ? "no screen drawn by " + phoneActive : "no app screen (phone home)", phoneCanvas.width / 2, phoneCanvas.height / 2);
+		if (view === "phone") {
+			if (fitCanvas(phoneCanvas)) {
+				renderOps(pctx, phoneOps, phoneCanvas.width, phoneCanvas.height, phoneSize[0], phoneSize[1]);
+				if (!phoneLive || !phoneOps || !phoneOps.length) drawPhonePlaceholder();
+			}
+		} else if (view === "overlay") {
+			if (fitCanvas(liveCanvas)) renderOps(lctx, liveOps, liveCanvas.width, liveCanvas.height, liveSize[0], liveSize[1]);
+		} else if (view === "perf") {
+			drawPerfChart();
+		} else if (view === "flame") {
+			drawFlameChart();
 		}
 		requestAnimationFrame(frame);
 	}
 
-	function setStatus(text) {
+	function setStatus(text, ok) {
 		statusEl.textContent = text;
+		dotEl.classList.toggle("on", !!ok);
 	}
 
 	async function post(url, body) {
@@ -298,13 +677,13 @@
 
 	async function boot() {
 		try {
-			const st = await (await fetch("/api/state")).json();
-			setAspect(liveCanvas, st.viewport[0], st.viewport[1]);
-			renderState(st);
+			const s = await (await fetch("/api/state")).json();
+			renderState(s);
 		} catch (e) {
-			setStatus("not connected");
+			setStatus("not connected", false);
 		}
 		setAspect(phoneCanvas, 690, 1206);
+		setView("phone");
 		requestAnimationFrame(frame);
 		phoneStream();
 	}
@@ -316,8 +695,8 @@
 	// are JPEG, everything else PNG.
 
 	function takePhonePacket(payload) {
-		const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-		const jsonLen = view.getUint32(4, true);
+		const view2 = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+		const jsonLen = view2.getUint32(4, true);
 		const data = JSON.parse(new TextDecoder().decode(payload.subarray(8, 8 + jsonLen)));
 		phoneOps = data.ops;
 		phoneActive = data.active || "";
@@ -338,7 +717,7 @@
 			try {
 				const res = await fetch("/phone.stream", { cache: "no-store" });
 				if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
-				setStatus("connected");
+				setStatus("connected", true);
 				const reader = res.body.getReader();
 				let buf = new Uint8Array(0);
 				for (;;) {
@@ -362,7 +741,7 @@
 			} catch (e) {
 				// The game stopped or the page lost the server: retry shortly.
 			}
-			setStatus("reconnecting...");
+			setStatus("reconnecting...", false);
 			await new Promise((r) => setTimeout(r, 1000));
 		}
 	}
@@ -379,7 +758,18 @@
 		}
 	});
 	events.addEventListener("audio", (ev) => syncAudio(JSON.parse(ev.data)));
+	events.addEventListener("debug", (ev) => {
+		dbg = JSON.parse(ev.data);
+		renderExtBadge();
+		renderProbe();
+		if (view === "extensions") renderExtTable();
+	});
 
+	document.querySelectorAll("#nav button.nav").forEach((b) => {
+		b.addEventListener("click", () => setView(b.dataset.view));
+	});
+	$("probeToggle").onclick = () => post("/api/debug", "toggle");
+	$("probeNext").onclick = () => post("/api/debug", "next");
 	mirrorBox.onchange = () => post("/api/mirror", mirrorBox.checked ? "on" : "off");
 	takeoverBox.onchange = () => {
 		// A user gesture: from here on the page may start the audio elements.
@@ -391,11 +781,11 @@
 	document.addEventListener("pointerdown", () => {
 		audioUnlocked = true;
 	});
-	document.getElementById("reload").onclick = () => location.reload();
-	document.getElementById("evalForm").onsubmit = async (ev) => {
+	$("reload").onclick = () => location.reload();
+	$("evalForm").onsubmit = async (ev) => {
 		ev.preventDefault();
-		const input = document.getElementById("evalInput");
-		const out = document.getElementById("evalOut");
+		const input = $("evalInput");
+		const out = $("evalOut");
 		try {
 			const res = await fetch("/eval", { method: "POST", body: input.value });
 			out.textContent = await res.text();

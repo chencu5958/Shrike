@@ -241,3 +241,64 @@ fn record_keeps_a_bounded_history_and_attributes_ext_spans() {
     let phone = t.exts.iter().find(|e| e.name == "phone.js").unwrap();
     assert_eq!(phone.last_us, 100);
 }
+
+#[test]
+fn degraded_extensions_are_marked_in_the_telemetry_and_the_vm_page() {
+    let mut t = telemetry();
+    t.set_degraded(&["phone.js".to_string()]);
+    assert!(t.exts.iter().find(|e| e.name == "phone.js").unwrap().degraded);
+    assert!(!t.exts.iter().find(|e| e.name == "bad.js").unwrap().degraded);
+    let mut f = frame();
+    draw(&mut f, &t, &DebugView { open: true, page: 0 });
+    let ts = texts(&f);
+    assert!(ts.iter().any(|s| s == "degraded"), "{ts:?}");
+    assert!(ts.iter().any(|s| s == "failed"), "{ts:?}");
+    // Clearing the list puts the state back.
+    t.set_degraded(&[]);
+    assert!(t.exts.iter().all(|e| !e.degraded));
+}
+
+#[test]
+fn snapshot_json_carries_everything_the_panel_shows() {
+    let mut t = telemetry();
+    t.set_degraded(&["phone.js".to_string()]);
+    t.upsert_metric(Metric {
+        section: "probe".into(),
+        name: "frames".into(),
+        value: 7.0,
+        unit: "f".into(),
+    });
+    t.push_note(Note {
+        section: "probe".into(),
+        text: "alive \"quoted\"".into(),
+    });
+    t.record(sample(
+        0,
+        900,
+        vec![
+            Span { name: "tick".into(), start_us: 0, dur_us: 900, depth: 0 },
+            Span { name: "ext:phone.js".into(), start_us: 300, dur_us: 120, depth: 2 },
+        ],
+    ));
+    let json = snapshot_json(&t, &DebugView { open: true, page: 2 });
+    for want in [
+        r#""open":true,"page":2,"pages":["VM","Perf","Flame","Custom"]"#,
+        r#""budget_ms":50,"history":120,"hitch_us":4000"#,
+        r#""listeners":2"#,
+        r#""seq":1"#,
+        r#""samples":[{"seq":1,"dt":0.0830,"total":900,"ui":225,"logic":225,"ext":225,"fold":225,"interrupted":false,"spans":[{"name":"tick","start":0,"dur":900,"depth":0},{"name":"ext:phone.js","start":300,"dur":120,"depth":2}]}]"#,
+        r#"{"name":"phone.js","version":"0.1.0","bytes":1048,"error":null,"degraded":true,"last_us":120}"#,
+        r#"{"name":"bad.js","version":"","bytes":120,"error":"SyntaxError: unexpected token","degraded":false,"last_us":0}"#,
+        r#"{"section":"probe","name":"frames","value":7,"unit":"f"}"#,
+        r#"{"section":"probe","text":"alive \"quoted\""}"#,
+        r#"{"t":1.50,"level":"info","text":"extension phone.js loaded"}"#,
+        r#"{"t":2.00,"level":"error","text":"ext: tick error: boom"}"#,
+    ] {
+        assert!(json.contains(want), "missing {want} in {json}");
+    }
+    // The snapshot is a valid JSON object: braces and brackets balance and
+    // every string is closed (the panel's own reader relies on it).
+    assert!(json.starts_with('{') && json.ends_with('}'));
+    assert_eq!(json.matches('{').count(), json.matches('}').count(), "{json}");
+    assert_eq!(json.matches('[').count(), json.matches(']').count(), "{json}");
+}
