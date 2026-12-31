@@ -1,0 +1,1501 @@
+//! The Shrike 911 dispatch core: response scenes, units, the 911 call state
+//! machine and the switch set.
+//!
+//! Written from scratch for Shrike-NextGen (clean-room): no code, data or
+//! table comes from the old Shrike 2.x Luau mod, which is GPL-3.0 licensed.
+//! The model here is the one the phone app has always shown — two response
+//! scenes, their units, a call that goes dial -> service -> sent — moved out
+//! of the TypeScript extension into a native SRK module so the app is only
+//! the screen.
+//!
+//! Every switch in [`SETTINGS`] drives the model: the wanted level
+//! (`wanted`), the waypoint assault (`assault`), the crash exemption
+//! (`exempt`), bystander calls (`bystander`), kneeling medics (`kneel`),
+//! firefighters with hoses (`hose`) or the truck's water cannon (`cannon`),
+//! K9 units (`k9`), the tow truck (`tow`, `tow_fixed`), automatic EMS and
+//! fire (`auto_ems`, `auto_fire`), the coast guard (`coast_guard`), the tank
+//! (`tank`) and John Wick mode (`john_wick`).
+//!
+//! The core is a deterministic state machine with no clock of its own: the
+//! owner calls [`Dispatch::advance`] with the elapsed seconds, and every
+//! action returns whether it changed anything.
+
+use std::collections::BTreeMap;
+
+use shrike_common::json::Json;
+
+/// The unit roles the display draws (initial of the badge, colour).
+pub const ROLES: [&str; 9] = ["patrol", "swat", "air", "ems", "fire", "k9", "tow", "boat", "tank"];
+
+/// The services a 911 call can be routed to: key, the unit it sends (role,
+/// name, ETA in seconds). The unit reaches the scene six seconds after the
+/// ETA (`total = eta + 6`), 240 m away — the same figures the app drew.
+pub const SERVICES: [(&str, &str, &str, f64); 3] = [
+    ("police", "patrol", "Patrol 12", 18.0),
+    ("fire", "fire", "Fire 2", 24.0),
+    ("ems", "ems", "EMS 5", 21.0),
+];
+
+/// The switches: key and default. The app shows the labels; the core owns
+/// the values and answers with them.
+pub const SETTINGS: [(&str, bool); 15] = [
+    ("wanted", true),
+    ("assault", false),
+    ("exempt", true),
+    ("bystander", true),
+    ("kneel", true),
+    ("hose", true),
+    ("cannon", false),
+    ("k9", true),
+    ("tow", true),
+    ("tow_fixed", false),
+    ("auto_ems", true),
+    ("auto_fire", true),
+    ("coast_guard", false),
+    ("tank", false),
+    ("john_wick", false),
+];
+
+/// How long suspects on an armed scene flee once units are dispatched.
+pub const FLEE_SECONDS: f64 = 20.0;
+/// Longest `advance` step accepted (seconds): a stalled tick cannot fast
+/// forward the whole scene.
+const MAX_STEP: f64 = 10.0;
+/// Seconds a scene stays quiet (no shooters, nobody fleeing, no fire, nobody
+/// waiting for a medic, nothing blocking the road, units on site) before it
+/// resolves: the units go idle and the scene is back to standby.
+pub const RESOLVE_SECONDS: f64 = 10.0;
+/// Seconds a firefighter needs to knock down one step of a fire.
+pub const FIRE_SECONDS: f64 = 6.0;
+/// Seconds a kneeling medic needs to treat one injured person.
+pub const TREAT_SECONDS: f64 = 8.0;
+/// Seconds a tow unit needs to hook a blocking vehicle.
+pub const HOOK_SECONDS: f64 = 5.0;
+/// Highest fire intensity on a scene.
+pub const MAX_FIRE: u8 = 3;
+/// Highest wanted level.
+pub const MAX_WANTED: u8 = 5;
+
+/// What happened at a scene. The app reports it and the core turns it into a
+/// dispatch: the settings decide whether a unit is sent and the tier decides
+/// how far the response escalates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Incident {
+    /// Shots fired: another gunman on the scene.
+    Shots,
+    /// A fire broke out (one step more intense, up to [`MAX_FIRE`]).
+    Fire,
+    /// Someone is injured (one more person waiting for a medic).
+    Injury,
+    /// A bystander called 911.
+    Bystander,
+    /// The player attacked an officer: the wanted level rises when the
+    /// `wanted` switch is on.
+    Assault,
+    /// The player's car crashed: reported as a bystander call unless the
+    /// `exempt` switch is on.
+    Crash,
+    /// The scene is on water: the coast guard answers instead of patrol.
+    Water,
+    /// A vehicle is blocking the road: a tow truck is sent.
+    Blocked,
+    /// The suspects are down: the scene goes quiet and starts resolving.
+    Cleared,
+}
+
+impl Incident {
+    pub fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "shots" => Some(Self::Shots),
+            "fire" => Some(Self::Fire),
+            "injury" => Some(Self::Injury),
+            "bystander" => Some(Self::Bystander),
+            "assault" => Some(Self::Assault),
+            "crash" => Some(Self::Crash),
+            "water" => Some(Self::Water),
+            "blocked" => Some(Self::Blocked),
+            "cleared" => Some(Self::Cleared),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Enroute,
+    OnScene,
+    Searching,
+    Idle,
+    /// A medic kneeling beside the injured.
+    Treating,
+    /// Firefighters fighting the fire (with hoses, or the truck's cannon).
+    Fighting,
+    /// A tow unit hooking a blocking vehicle.
+    Towing,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Enroute => "enroute",
+            Self::OnScene => "onscene",
+            Self::Searching => "searching",
+            Self::Idle => "idle",
+            Self::Treating => "treating",
+            Self::Fighting => "fighting",
+            Self::Towing => "towing",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Unit {
+    pub id: u32,
+    pub role: &'static str,
+    pub name: String,
+    pub status: Status,
+    /// Seconds until it reaches the scene (`0` once it is there).
+    pub eta: f64,
+    /// The ETA it started with: the progress bar is `1 - eta / total`.
+    pub total: f64,
+    /// Metres to the scene (the app's "240 m").
+    pub dist: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scene {
+    pub id: &'static str,
+    /// The scene the "map waypoint" dispatch button targets.
+    pub waypoint: bool,
+    /// Response tier 0..=4.
+    pub tier: u8,
+    /// Suspects still shooting.
+    pub shooters: u32,
+    /// Seconds the suspects keep fleeing (`> 0` while they do).
+    pub evading: f64,
+    /// Seconds the scene has been quiet: counts up while nobody shoots, nobody
+    /// flees and at least one unit is on scene; the scene resolves at
+    /// [`RESOLVE_SECONDS`].
+    pub quiet: f64,
+    /// The scene is on water: the coast guard answers instead of patrol.
+    pub water: bool,
+    /// Fire on the scene (`0` none, up to [`MAX_FIRE`]).
+    pub fire: u8,
+    /// People waiting for a medic.
+    pub injured: u32,
+    /// Vehicles blocking the road, waiting for a tow.
+    pub blocked: u32,
+    /// Waypoint assault: units sent there advance with weapons drawn.
+    pub assault: bool,
+    /// Seconds the medics have worked on the injured.
+    pub treat_t: f64,
+    /// Seconds the firefighters have worked on the fire.
+    pub fire_t: f64,
+    /// Seconds the tow unit has worked on the hook.
+    pub hook_t: f64,
+    pub units: Vec<Unit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallState {
+    Idle,
+    Menu,
+    Sent,
+}
+
+impl CallState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Menu => "menu",
+            Self::Sent => "sent",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub state: CallState,
+    /// The service chosen in the menu.
+    pub service: Option<&'static str>,
+    /// The unit sent for the call (its [`Unit::id`]).
+    pub unit: Option<u32>,
+}
+
+/// The dispatch core.
+#[derive(Clone, Debug)]
+pub struct Dispatch {
+    scenes: Vec<Scene>,
+    call: Call,
+    settings: BTreeMap<String, bool>,
+    next_id: u32,
+    patrol_n: u32,
+    swat_n: u32,
+    air_n: u32,
+    fire_n: u32,
+    ems_n: u32,
+    k9_n: u32,
+    tow_n: u32,
+    boat_n: u32,
+    tank_n: u32,
+    /// The player's wanted level (0..=[`MAX_WANTED`]).
+    wanted: u8,
+    /// Seconds not yet stepped (the simulation runs in whole seconds).
+    acc: f64,
+    /// Seconds simulated so far.
+    clock: f64,
+}
+
+fn unit(id: u32, role: &'static str, name: &str, status: Status, eta: f64, total: f64, dist: f64) -> Unit {
+    Unit {
+        id,
+        role,
+        name: name.to_string(),
+        status,
+        eta,
+        total,
+        dist,
+    }
+}
+
+fn scene(id: &'static str, waypoint: bool, tier: u8, shooters: u32, units: Vec<Unit>) -> Scene {
+    Scene {
+        id,
+        waypoint,
+        tier,
+        shooters,
+        evading: 0.0,
+        quiet: 0.0,
+        water: false,
+        fire: 0,
+        injured: 0,
+        blocked: 0,
+        assault: false,
+        treat_t: 0.0,
+        fire_t: 0.0,
+        hook_t: 0.0,
+        units,
+    }
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Dispatch {
+    pub fn new() -> Self {
+        let scenes = vec![
+            scene(
+                "self",
+                false,
+                3,
+                1,
+                vec![
+                    unit(1, "patrol", "Patrol 12", Status::Enroute, 14.0, 24.0, 240.0),
+                    unit(2, "swat", "SWAT 2", Status::OnScene, 0.0, 0.0, 0.0),
+                    unit(3, "air", "Air 1", Status::Searching, 0.0, 0.0, 0.0),
+                    unit(4, "ems", "EMS 3", Status::OnScene, 0.0, 0.0, 0.0),
+                ],
+            ),
+            scene(
+                "wp",
+                true,
+                1,
+                0,
+                vec![unit(5, "patrol", "Patrol 7", Status::Enroute, 22.0, 26.0, 240.0)],
+            ),
+        ];
+        let settings = SETTINGS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        Self {
+            scenes,
+            call: Call {
+                state: CallState::Idle,
+                service: None,
+                unit: None,
+            },
+            settings,
+            next_id: 10,
+            patrol_n: 13,
+            swat_n: 3,
+            air_n: 2,
+            fire_n: 3,
+            ems_n: 6,
+            k9_n: 1,
+            tow_n: 1,
+            boat_n: 1,
+            tank_n: 1,
+            wanted: 0,
+            acc: 0.0,
+            clock: 0.0,
+        }
+    }
+
+    pub fn scenes(&self) -> &[Scene] {
+        &self.scenes
+    }
+
+    pub fn call(&self) -> &Call {
+        &self.call
+    }
+
+    pub fn settings(&self) -> &BTreeMap<String, bool> {
+        &self.settings
+    }
+
+    /// Seconds simulated so far.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// The player's wanted level.
+    pub fn wanted(&self) -> u8 {
+        self.wanted
+    }
+
+    /// The scene with this id.
+    pub fn scene(&self, id: &str) -> Option<&Scene> {
+        self.scenes.iter().find(|s| s.id == id)
+    }
+
+    /// Whether a switch is on (a missing key reads as off).
+    fn setting(&self, key: &str) -> bool {
+        self.settings.get(key).copied().unwrap_or(false)
+    }
+
+    /// The index of the scene a target names: `"self"` or `"wp"`.
+    fn target_index(&self, target: &str) -> Option<usize> {
+        match target {
+            "self" => self.scenes.iter().position(|s| !s.waypoint),
+            "wp" => self.scenes.iter().position(|s| s.waypoint),
+            _ => None,
+        }
+    }
+
+    /// Whether the scene at `index` already has a unit of `role`.
+    fn has_role(&self, index: usize, role: &str) -> bool {
+        self.scenes[index].units.iter().any(|u| u.role == role)
+    }
+
+    /// The response tier a scene is at, from what is happening on it: 0
+    /// standby (no units), 1 routine response, 2 reinforcing (suspects
+    /// fleeing), 3 armed standoff (one gunman), 4 heavy escalation (two or
+    /// more gunmen). The caller's scene is at least as high as the wanted
+    /// level calls for (up to 4).
+    fn tier_of(scene: &Scene, wanted: u8) -> u8 {
+        let base = if scene.shooters >= 2 {
+            4
+        } else if scene.shooters == 1 {
+            3
+        } else if scene.evading > 0.0 {
+            2
+        } else if !scene.units.is_empty() {
+            1
+        } else {
+            0
+        };
+        if scene.waypoint {
+            base
+        } else {
+            base.max(wanted.min(4))
+        }
+    }
+
+    fn refresh_tiers(&mut self) -> bool {
+        let mut changed = false;
+        for scene in &mut self.scenes {
+            let tier = Self::tier_of(scene, self.wanted);
+            if scene.tier != tier {
+                scene.tier = tier;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Send a unit of `role` to the scene at `index`: its name comes from the
+    /// role's own counter, its ETA from the role's response time. A patrol
+    /// sent to a water scene becomes a coast guard boat when that switch is
+    /// on. Returns the new unit's id and name.
+    fn send(&mut self, index: usize, role: &'static str) -> (u32, String) {
+        let role = if role == "patrol" && self.scenes[index].water && self.setting("coast_guard") {
+            "boat"
+        } else {
+            role
+        };
+        let (name, eta, total) = match role {
+            "patrol" => {
+                let n = format!("Patrol {}", self.patrol_n);
+                self.patrol_n += 1;
+                (n, 16.0, 22.0)
+            }
+            "swat" => {
+                let n = format!("SWAT {}", self.swat_n);
+                self.swat_n += 1;
+                (n, 12.0, 18.0)
+            }
+            "air" => {
+                let n = format!("Air {}", self.air_n);
+                self.air_n += 1;
+                (n, 8.0, 12.0)
+            }
+            "fire" => {
+                let n = format!("Fire {}", self.fire_n);
+                self.fire_n += 1;
+                (n, 18.0, 24.0)
+            }
+            "ems" => {
+                let n = format!("EMS {}", self.ems_n);
+                self.ems_n += 1;
+                (n, 15.0, 21.0)
+            }
+            "k9" => {
+                let n = format!("K9 {}", self.k9_n);
+                self.k9_n += 1;
+                (n, 14.0, 20.0)
+            }
+            "tow" => {
+                let n = format!("Tow {}", self.tow_n);
+                self.tow_n += 1;
+                (n, 20.0, 26.0)
+            }
+            "boat" => {
+                let n = format!("Coast Guard {}", self.boat_n);
+                self.boat_n += 1;
+                (n, 26.0, 32.0)
+            }
+            _ => {
+                let n = format!("Tank {}", self.tank_n);
+                self.tank_n += 1;
+                (n, 24.0, 30.0)
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let scene = &mut self.scenes[index];
+        scene.units.push(unit(id, role, &name, Status::Enroute, eta, total, 240.0));
+        (id, name)
+    }
+
+    /// Send what the scene calls for: the coast guard for a water scene, a
+    /// tow truck for a blocking vehicle, fire and EMS while the scene burns
+    /// or has injured (their automatic switches), a SWAT unit (plus a K9 when
+    /// the K9 switch is on) at an armed standoff, an air unit once two gunmen
+    /// are on scene — unless John Wick mode is on, which sends foot units and
+    /// SWAT waves only — and the tank at the highest wanted level when the
+    /// tank switch allows it.
+    fn escalate(&mut self, index: usize) -> bool {
+        let mut changed = false;
+        if self.scenes[index].water && self.setting("coast_guard") && !self.has_role(index, "boat") {
+            self.send(index, "boat");
+            changed = true;
+        }
+        if self.scenes[index].blocked > 0 && self.setting("tow") && !self.has_role(index, "tow") {
+            self.send(index, "tow");
+            changed = true;
+        }
+        if self.scenes[index].fire > 0 && self.setting("auto_fire") && !self.has_role(index, "fire") {
+            self.send(index, "fire");
+            changed = true;
+        }
+        if self.scenes[index].injured > 0 && self.setting("auto_ems") && !self.has_role(index, "ems") {
+            self.send(index, "ems");
+            changed = true;
+        }
+        let tier = self.scenes[index].tier;
+        if tier >= 3 && !self.has_role(index, "swat") {
+            self.send(index, "swat");
+            changed = true;
+            if self.setting("k9") {
+                self.send(index, "k9");
+            }
+        }
+        if tier >= 4 && !self.setting("john_wick") && !self.has_role(index, "air") {
+            self.send(index, "air");
+            changed = true;
+        }
+        if !self.scenes[index].waypoint
+            && self.wanted >= MAX_WANTED
+            && !self.setting("john_wick")
+            && self.setting("tank")
+            && !self.has_role(index, "tank")
+        {
+            self.send(index, "tank");
+            changed = true;
+        }
+        changed
+    }
+
+    /// The wanted switch at work: the player's scene gets a patrol unit on
+    /// the way while there is no police unit left on it, and the suspects
+    /// start fleeing once units respond.
+    fn respond_wanted(&mut self) -> bool {
+        if !self.setting("wanted") || self.wanted == 0 {
+            return false;
+        }
+        let Some(index) = self.target_index("self") else {
+            return false;
+        };
+        let mut changed = false;
+        let police = self.scenes[index]
+            .units
+            .iter()
+            .any(|u| matches!(u.role, "patrol" | "swat" | "air" | "k9" | "tank"));
+        if !police {
+            self.send(index, "patrol");
+            changed = true;
+        }
+        if self.scenes[index].shooters > 0 && self.scenes[index].evading <= 0.0 {
+            self.scenes[index].evading = FLEE_SECONDS;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Report an incident at `target` (`self` / `wp`): the core updates the
+    /// scene and dispatches what the settings and the tier call for.
+    pub fn report(&mut self, kind: Incident, target: &str) -> bool {
+        let Some(index) = self.target_index(target) else {
+            return false;
+        };
+        let mut changed = false;
+        match kind {
+            Incident::Shots => {
+                self.scenes[index].shooters += 1;
+                changed = true;
+            }
+            Incident::Fire => {
+                let fire = &mut self.scenes[index].fire;
+                if *fire < MAX_FIRE {
+                    *fire += 1;
+                    changed = true;
+                }
+            }
+            Incident::Injury => {
+                self.scenes[index].injured += 1;
+                changed = true;
+            }
+            Incident::Bystander => {
+                if self.setting("bystander") {
+                    self.send(index, "patrol");
+                    changed = true;
+                }
+            }
+            Incident::Assault => {
+                if self.setting("wanted") && self.wanted < MAX_WANTED {
+                    self.wanted += 1;
+                    changed = true;
+                }
+            }
+            Incident::Crash => {
+                if !self.setting("exempt") && self.setting("bystander") {
+                    self.send(index, "patrol");
+                    changed = true;
+                }
+            }
+            Incident::Water => {
+                if !self.scenes[index].water {
+                    self.scenes[index].water = true;
+                    changed = true;
+                }
+            }
+            Incident::Blocked => {
+                self.scenes[index].blocked += 1;
+                changed = true;
+            }
+            Incident::Cleared => {
+                if self.scenes[index].shooters > 0 || self.scenes[index].evading > 0.0 {
+                    self.scenes[index].shooters = 0;
+                    self.scenes[index].evading = 0.0;
+                    changed = true;
+                }
+            }
+        }
+        changed |= self.refresh_tiers();
+        changed |= self.escalate(index);
+        changed |= self.respond_wanted();
+        changed
+    }
+
+    /// Start a 911 call: dialled, waiting for the service to be chosen.
+    pub fn dial(&mut self) -> bool {
+        if self.call.state != CallState::Idle {
+            return false;
+        }
+        self.call = Call {
+            state: CallState::Menu,
+            service: None,
+            unit: None,
+        };
+        true
+    }
+
+    /// Route the call to `service` (`police`, `fire`, `ems`): its unit is
+    /// sent to the caller's scene and the call is marked sent. A police call
+    /// from a water scene gets the coast guard boat when that switch is on.
+    pub fn choose(&mut self, service: &str) -> bool {
+        if self.call.state != CallState::Menu {
+            return false;
+        }
+        let Some(&(key, role, name, eta)) = SERVICES.iter().find(|s| s.0 == service) else {
+            return false;
+        };
+        let water_redirect = role == "patrol"
+            && self.scenes.first().map(|s| s.water).unwrap_or(false)
+            && self.setting("coast_guard");
+        let id = if water_redirect {
+            self.send(0, "boat").0
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            let unit = unit(id, role, name, Status::Enroute, eta, eta + 6.0, 240.0);
+            if let Some(scene) = self.scenes.first_mut() {
+                scene.units.push(unit);
+            }
+            id
+        };
+        if !self.scenes.is_empty() {
+            self.refresh_tiers();
+            self.escalate(0);
+            self.respond_wanted();
+        }
+        self.call = Call {
+            state: CallState::Sent,
+            service: Some(key),
+            unit: Some(id),
+        };
+        true
+    }
+
+    /// End the call (any state).
+    pub fn hangup(&mut self) -> bool {
+        if self.call.state == CallState::Idle {
+            return false;
+        }
+        self.call = Call {
+            state: CallState::Idle,
+            service: None,
+            unit: None,
+        };
+        true
+    }
+
+    /// Send another patrol unit to `target`: `"self"` (the caller's scene) or
+    /// `"wp"` (the waypoint scene). Returns the new unit's name, or `None`
+    /// when there is no such scene.
+    pub fn dispatch(&mut self, target: &str) -> Option<String> {
+        let index = self.target_index(target)?;
+        let name = self.send(index, "patrol").1;
+        // Suspects on an armed scene flee once units are on the way.
+        if self.scenes[index].shooters > 0 && self.scenes[index].evading <= 0.0 {
+            self.scenes[index].evading = FLEE_SECONDS;
+        }
+        self.refresh_tiers();
+        self.escalate(index);
+        self.respond_wanted();
+        Some(name)
+    }
+
+    /// Set the switch `key` to `on`. False (nothing changed) for a key that
+    /// is not one of [`SETTINGS`]. A switch takes effect immediately: the
+    /// response is re-evaluated on the spot.
+    pub fn set(&mut self, key: &str, on: bool) -> bool {
+        match self.settings.get_mut(key) {
+            Some(slot) => {
+                let changed = *slot != on;
+                *slot = on;
+                if changed {
+                    self.reevaluate();
+                }
+                changed
+            }
+            None => false,
+        }
+    }
+
+    /// Put every switch back to its default. True when something changed.
+    pub fn reset(&mut self) -> bool {
+        let mut changed = false;
+        for (key, default) in SETTINGS {
+            if let Some(slot) = self.settings.get_mut(key) {
+                if *slot != default {
+                    *slot = default;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.reevaluate();
+        }
+        changed
+    }
+
+    /// Run the response policy over every scene after a switch changed.
+    fn reevaluate(&mut self) -> bool {
+        let mut changed = self.refresh_tiers();
+        for index in 0..self.scenes.len() {
+            changed |= self.escalate(index);
+        }
+        changed |= self.respond_wanted();
+        changed
+    }
+
+    /// Let `dt` seconds pass: ETAs count down, a unit whose ETA reaches zero
+    /// is on scene, and fleeing suspects stop after their time. True when
+    /// anything changed.
+    pub fn advance(&mut self, dt: f64) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        self.acc += dt.min(MAX_STEP);
+        let mut changed = false;
+        while self.acc + 1.0e-9 >= 1.0 {
+            self.acc -= 1.0;
+            if self.acc < 0.0 {
+                self.acc = 0.0;
+            }
+            self.clock += 1.0;
+            changed |= self.step();
+        }
+        changed
+    }
+
+    /// One whole second of the simulation.
+    fn step(&mut self) -> bool {
+        let assault = self.setting("assault");
+        let kneel = self.setting("kneel");
+        let hose = self.setting("hose");
+        let cannon = self.setting("cannon");
+        let tow_fixed = self.setting("tow_fixed");
+        let mut changed = false;
+        let mut resolved_self = false;
+        for scene in &mut self.scenes {
+            // Arrivals.
+            for unit in &mut scene.units {
+                if unit.status != Status::Enroute {
+                    continue;
+                }
+                unit.eta -= 1.0;
+                changed = true;
+                if unit.eta <= 0.0 {
+                    unit.eta = 0.0;
+                    unit.status = Status::OnScene;
+                    changed = true;
+                    // Waypoint assault: the arriving unit advances with
+                    // weapons drawn and takes down one gunman.
+                    if scene.waypoint && assault {
+                        scene.assault = true;
+                        if scene.shooters > 0 {
+                            scene.shooters -= 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if scene.evading > 0.0 {
+                scene.evading -= 1.0;
+                changed = true;
+            }
+            // Medics: kneeling beside the injured (kneel on) or standing
+            // (kneel off, nobody is treated).
+            if scene.injured > 0 {
+                let mut working = false;
+                for unit in &mut scene.units {
+                    if unit.role != "ems" {
+                        continue;
+                    }
+                    if unit.status == Status::OnScene && kneel {
+                        unit.status = Status::Treating;
+                        changed = true;
+                    }
+                    if unit.status == Status::Treating {
+                        working = true;
+                    }
+                }
+                if working {
+                    scene.treat_t += 1.0;
+                    changed = true;
+                    if scene.treat_t >= TREAT_SECONDS {
+                        scene.treat_t = 0.0;
+                        scene.injured -= 1;
+                        changed = true;
+                        if scene.injured == 0 {
+                            for unit in &mut scene.units {
+                                if unit.status == Status::Treating {
+                                    unit.status = Status::OnScene;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    scene.treat_t = 0.0;
+                }
+            } else {
+                scene.treat_t = 0.0;
+                for unit in &mut scene.units {
+                    if unit.status == Status::Treating {
+                        unit.status = Status::OnScene;
+                        changed = true;
+                    }
+                }
+            }
+            // Firefighters: on foot with hoses and/or the truck's water
+            // cannon. Each step needs FIRE_SECONDS; hoses and the cannon
+            // each knock down one step per round.
+            if scene.fire > 0 {
+                let mut crew = 0u32;
+                for unit in &mut scene.units {
+                    if unit.role != "fire" {
+                        continue;
+                    }
+                    if unit.status == Status::OnScene && (hose || cannon) {
+                        unit.status = Status::Fighting;
+                        changed = true;
+                    }
+                    if unit.status == Status::Fighting {
+                        crew += 1;
+                    }
+                }
+                if crew > 0 {
+                    let rate = u32::from(hose) + u32::from(cannon);
+                    if rate > 0 {
+                        scene.fire_t += 1.0;
+                        changed = true;
+                        if scene.fire_t >= FIRE_SECONDS {
+                            scene.fire_t = 0.0;
+                            scene.fire = scene.fire.saturating_sub(rate as u8);
+                            changed = true;
+                            if scene.fire == 0 {
+                                for unit in &mut scene.units {
+                                    if unit.status == Status::Fighting {
+                                        unit.status = Status::OnScene;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    scene.fire_t = 0.0;
+                }
+            } else {
+                scene.fire_t = 0.0;
+                for unit in &mut scene.units {
+                    if unit.status == Status::Fighting {
+                        unit.status = Status::OnScene;
+                        changed = true;
+                    }
+                }
+            }
+            // Tow truck: hooks a blocking vehicle in HOOK_SECONDS once the
+            // scene is safe; on a hot scene the hook fails and the truck
+            // retries — unless force tow is on, which drags it away anyway.
+            if scene.blocked > 0 {
+                let mut tow = 0u32;
+                for unit in &mut scene.units {
+                    if unit.role != "tow" {
+                        continue;
+                    }
+                    if unit.status == Status::OnScene {
+                        unit.status = Status::Towing;
+                        changed = true;
+                    }
+                    if unit.status == Status::Towing {
+                        tow += 1;
+                    }
+                }
+                if tow > 0 {
+                    let hot = scene.shooters > 0 || scene.evading > 0.0;
+                    if hot {
+                        if tow_fixed {
+                            scene.blocked -= 1;
+                            changed = true;
+                        } else {
+                            scene.hook_t = 0.0;
+                        }
+                    } else {
+                        scene.hook_t += 1.0;
+                        changed = true;
+                        if scene.hook_t >= HOOK_SECONDS {
+                            scene.hook_t = 0.0;
+                            scene.blocked -= 1;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    scene.hook_t = 0.0;
+                }
+            } else {
+                scene.hook_t = 0.0;
+                for unit in &mut scene.units {
+                    if unit.status == Status::Towing {
+                        unit.status = Status::OnScene;
+                        changed = true;
+                    }
+                }
+            }
+            // Quiet scene with units on site: the response ends after
+            // RESOLVE_SECONDS and the units go idle.
+            let quiet_now = scene.shooters == 0
+                && scene.evading <= 0.0
+                && scene.fire == 0
+                && scene.injured == 0
+                && scene.blocked == 0
+                && scene.units.iter().any(|u| u.status == Status::OnScene);
+            if quiet_now {
+                scene.quiet += 1.0;
+                changed = true;
+                if scene.quiet >= RESOLVE_SECONDS {
+                    scene.quiet = 0.0;
+                    scene.units.clear();
+                    scene.assault = false;
+                    scene.water = false;
+                    if !scene.waypoint {
+                        resolved_self = true;
+                    }
+                    changed = true;
+                }
+            } else if scene.quiet > 0.0 {
+                scene.quiet = 0.0;
+                changed = true;
+            }
+        }
+        if resolved_self && self.wanted > 0 {
+            self.wanted = 0;
+            changed = true;
+        }
+        changed |= self.refresh_tiers();
+        for index in 0..self.scenes.len() {
+            changed |= self.escalate(index);
+        }
+        changed |= self.respond_wanted();
+        changed
+    }
+
+    /// The whole state as JSON: `{ clock, wanted, call, scenes, settings }`.
+    pub fn to_json(&self) -> Json {
+        let call = {
+            let mut map = BTreeMap::new();
+            map.insert("state".to_string(), Json::Str(self.call.state.name().to_string()));
+            map.insert(
+                "service".to_string(),
+                self.call.service.map(|s| Json::Str(s.to_string())).unwrap_or(Json::Null),
+            );
+            map.insert(
+                "unit".to_string(),
+                self.call
+                    .unit
+                    .map(|id| Json::Str(format!("u{id}")))
+                    .unwrap_or(Json::Null),
+            );
+            Json::Object(map)
+        };
+        let scenes = self
+            .scenes
+            .iter()
+            .map(|scene| {
+                let units = scene
+                    .units
+                    .iter()
+                    .map(|u| {
+                        let mut map = BTreeMap::new();
+                        map.insert("id".to_string(), Json::Str(format!("u{}", u.id)));
+                        map.insert("role".to_string(), Json::Str(u.role.to_string()));
+                        map.insert("name".to_string(), Json::Str(u.name.clone()));
+                        map.insert("status".to_string(), Json::Str(u.status.name().to_string()));
+                        map.insert("eta".to_string(), Json::Number(u.eta));
+                        map.insert("total".to_string(), Json::Number(u.total));
+                        map.insert("dist".to_string(), Json::Number(u.dist));
+                        Json::Object(map)
+                    })
+                    .collect();
+                let mut map = BTreeMap::new();
+                map.insert("id".to_string(), Json::Str(scene.id.to_string()));
+                map.insert("waypoint".to_string(), Json::Bool(scene.waypoint));
+                map.insert("tier".to_string(), Json::Number(scene.tier as f64));
+                map.insert("shooters".to_string(), Json::Number(scene.shooters as f64));
+                map.insert("evading".to_string(), Json::Number(scene.evading));
+                map.insert("quiet".to_string(), Json::Number(scene.quiet));
+                map.insert("water".to_string(), Json::Bool(scene.water));
+                map.insert("fire".to_string(), Json::Number(scene.fire as f64));
+                map.insert("injured".to_string(), Json::Number(scene.injured as f64));
+                map.insert("blocked".to_string(), Json::Number(scene.blocked as f64));
+                map.insert("assault".to_string(), Json::Bool(scene.assault));
+                map.insert("units".to_string(), Json::Array(units));
+                Json::Object(map)
+            })
+            .collect();
+        let settings = self
+            .settings
+            .iter()
+            .map(|(k, v)| (k.clone(), Json::Bool(*v)))
+            .collect();
+        let mut map = BTreeMap::new();
+        map.insert("clock".to_string(), Json::Number(self.clock));
+        map.insert("wanted".to_string(), Json::Number(self.wanted as f64));
+        map.insert("call".to_string(), call);
+        map.insert("scenes".to_string(), Json::Array(scenes));
+        map.insert("settings".to_string(), Json::Object(settings));
+        Json::Object(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_named<'a>(d: &'a Dispatch, scene: &str, name: &str) -> Option<&'a Unit> {
+        d.scene(scene)?.units.iter().find(|u| u.name == name)
+    }
+
+    fn unit_role<'a>(d: &'a Dispatch, scene: &str, role: &str) -> Option<&'a Unit> {
+        d.scene(scene)?.units.iter().find(|u| u.role == role)
+    }
+
+    fn run(d: &mut Dispatch, seconds: u32) {
+        for _ in 0..seconds {
+            d.advance(1.0);
+        }
+    }
+
+    #[test]
+    fn the_initial_state_has_two_scenes_and_an_idle_call() {
+        let d = Dispatch::new();
+        assert_eq!(d.scenes().len(), 2);
+        assert_eq!(d.call().state, CallState::Idle);
+        assert_eq!(d.scene("self").unwrap().units.len(), 4);
+        assert_eq!(d.scene("wp").unwrap().units.len(), 1);
+        assert!(d.scene("wp").unwrap().waypoint);
+        assert_eq!(d.settings().len(), SETTINGS.len());
+        assert_eq!(d.settings().get("wanted"), Some(&true));
+        assert_eq!(d.settings().get("assault"), Some(&false));
+        assert_eq!(d.wanted(), 0);
+    }
+
+    #[test]
+    fn a_call_goes_dial_menu_sent_hangup() {
+        let mut d = Dispatch::new();
+        assert!(!d.choose("police"), "nothing is chosen before dialling");
+        assert!(d.dial());
+        assert!(!d.dial(), "already dialled");
+        assert_eq!(d.call().state, CallState::Menu);
+        assert!(!d.choose("tow"), "not a service");
+        assert_eq!(d.call().state, CallState::Menu);
+        assert!(d.choose("fire"));
+        assert_eq!(d.call().state, CallState::Sent);
+        assert_eq!(d.call().service, Some("fire"));
+        let id = d.call().unit.unwrap();
+        let sent = d.scene("self").unwrap().units.iter().find(|u| u.id == id).expect("the unit is on the caller's scene");
+        assert_eq!(sent.name, "Fire 2");
+        assert_eq!(sent.role, "fire");
+        assert_eq!(sent.status, Status::Enroute);
+        assert_eq!(sent.eta, 24.0);
+        assert_eq!(sent.total, 30.0);
+        assert!(d.hangup());
+        assert_eq!(d.call().state, CallState::Idle);
+        assert_eq!(d.call().service, None);
+        assert_eq!(d.call().unit, None);
+        assert!(!d.hangup(), "already idle");
+    }
+
+    #[test]
+    fn dispatch_sends_a_patrol_and_starts_the_flee() {
+        let mut d = Dispatch::new();
+        let name = d.dispatch("self").unwrap();
+        assert_eq!(name, "Patrol 13");
+        let u = unit_named(&d, "self", "Patrol 13").unwrap();
+        assert_eq!(u.status, Status::Enroute);
+        assert_eq!(u.eta, 16.0);
+        assert_eq!(u.total, 22.0);
+        // The armed scene's suspects start fleeing for 20 s.
+        assert_eq!(d.scene("self").unwrap().evading, FLEE_SECONDS);
+        // The waypoint scene has no shooters: no flee, but its own unit.
+        let name = d.dispatch("wp").unwrap();
+        assert_eq!(name, "Patrol 14");
+        assert!(unit_named(&d, "wp", "Patrol 14").is_some());
+        assert_eq!(d.scene("wp").unwrap().evading, 0.0);
+        assert!(d.dispatch("nowhere").is_none());
+    }
+
+    #[test]
+    fn advance_counts_eta_down_and_puts_units_on_scene() {
+        let mut d = Dispatch::new();
+        assert!(!d.advance(0.0));
+        assert!(!d.advance(-1.0));
+        assert!(!d.advance(f64::NAN));
+        // 14 s: Patrol 12 (self) and 22 s: Patrol 7 (wp).
+        assert!(d.advance(10.0));
+        assert!(d.advance(3.0));
+        assert_eq!(unit_named(&d, "self", "Patrol 12").unwrap().status, Status::Enroute);
+        assert_eq!(unit_named(&d, "self", "Patrol 12").unwrap().eta, 1.0);
+        assert!(d.advance(1.0));
+        let p = unit_named(&d, "self", "Patrol 12").unwrap();
+        assert_eq!(p.status, Status::OnScene);
+        assert_eq!(p.eta, 0.0);
+        // The fleeing suspects stop after 20 s in total.
+        let mut d = Dispatch::new();
+        d.dispatch("self");
+        assert!(d.advance(10.0));
+        assert!(d.advance(9.0));
+        assert_eq!(d.scene("self").unwrap().evading, 1.0);
+        assert!(d.advance(1.0));
+        assert_eq!(d.scene("self").unwrap().evading, 0.0);
+        // A long gap is capped: ten seconds a call at most.
+        let mut d = Dispatch::new();
+        d.advance(3600.0);
+        assert_eq!(d.clock(), MAX_STEP);
+    }
+
+    #[test]
+    fn fractional_time_accumulates_until_a_whole_second() {
+        let mut d = Dispatch::new();
+        assert!(!d.advance(0.4));
+        assert!(!d.advance(0.4));
+        assert_eq!(d.clock(), 0.0);
+        assert!(d.advance(0.2));
+        assert_eq!(d.clock(), 1.0);
+        assert_eq!(unit_named(&d, "self", "Patrol 12").unwrap().eta, 13.0);
+    }
+
+    #[test]
+    fn switches_toggle_reset_and_ignore_unknown_keys() {
+        let mut d = Dispatch::new();
+        assert!(d.set("k9", false));
+        assert!(!d.set("k9", false), "no change");
+        assert!(!d.set("nope", true), "unknown key");
+        assert!(!d.settings().contains_key("nope"));
+        assert_eq!(d.settings().get("k9"), Some(&false));
+        assert!(d.reset());
+        assert_eq!(d.settings().get("k9"), Some(&true));
+        assert!(!d.reset(), "already at the defaults");
+    }
+
+    #[test]
+    fn the_json_snapshot_carries_the_whole_state() {
+        let mut d = Dispatch::new();
+        d.dial();
+        d.choose("police");
+        let v = d.to_json();
+        assert_eq!(v.get("call").and_then(|c| c.get("state")).and_then(Json::as_str), Some("sent"));
+        assert_eq!(v.get("call").and_then(|c| c.get("service")).and_then(Json::as_str), Some("police"));
+        assert_eq!(v.get("wanted").and_then(Json::as_f64), Some(0.0));
+        let unit = v.get("call").and_then(|c| c.get("unit")).and_then(Json::as_str).unwrap().to_string();
+        let scenes = v.get("scenes").and_then(|s| match s {
+            Json::Array(items) => Some(items),
+            _ => None,
+        }).unwrap();
+        assert_eq!(scenes.len(), 2);
+        let units = scenes[0].get("units").and_then(|u| match u {
+            Json::Array(items) => Some(items),
+            _ => None,
+        }).unwrap();
+        let sent = units.iter().find(|u| u.get("id").and_then(Json::as_str) == Some(unit.as_str())).expect("unit id in scenes");
+        assert_eq!(sent.get("name").and_then(Json::as_str), Some("Patrol 12"));
+        assert_eq!(sent.get("eta").and_then(Json::as_f64), Some(18.0));
+        assert_eq!(v.get("settings").and_then(|s| s.get("wanted")).and_then(|b| match b {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }), Some(true));
+        // Round-trips through the text form.
+        let text = shrike_common::json::stringify(&v);
+        assert!(shrike_common::json::parse(&text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn incidents_dispatch_by_the_switches_and_escalate_by_tier() {
+        let mut d = Dispatch::new();
+        // wp starts quiet with one patrol en route: tier 1.
+        assert_eq!(d.scene("wp").unwrap().tier, 1);
+        assert!(d.report(Incident::Bystander, "wp"));
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.name == "Patrol 13"));
+        assert!(d.report(Incident::Fire, "wp"));
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.role == "fire"));
+        assert!(d.report(Incident::Injury, "wp"));
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.role == "ems"));
+        // Switches off: nothing new is sent (the scene still changes).
+        d.set("auto_fire", false);
+        d.set("auto_ems", false);
+        d.set("bystander", false);
+        let before = d.scene("wp").unwrap().units.len();
+        assert!(!d.report(Incident::Bystander, "wp"));
+        d.report(Incident::Fire, "wp");
+        d.report(Incident::Injury, "wp");
+        assert_eq!(d.scene("wp").unwrap().units.len(), before);
+        // A gunman: tier 3, a SWAT unit and a K9 (k9 is on).
+        assert!(d.report(Incident::Shots, "wp"));
+        assert_eq!(d.scene("wp").unwrap().tier, 3);
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.role == "swat"));
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.name.starts_with("K9")));
+        // A second gunman: tier 4, an air unit as well.
+        assert!(d.report(Incident::Shots, "wp"));
+        assert_eq!(d.scene("wp").unwrap().tier, 4);
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.role == "air"));
+        // John Wick mode: foot units and SWAT waves only, no air, no K9.
+        let mut jw = Dispatch::new();
+        jw.set("john_wick", true);
+        jw.set("k9", false);
+        jw.report(Incident::Shots, "wp");
+        jw.report(Incident::Shots, "wp");
+        let wp = jw.scene("wp").unwrap();
+        assert_eq!(wp.tier, 4);
+        assert!(wp.units.iter().any(|u| u.role == "swat"));
+        assert!(!wp.units.iter().any(|u| u.role == "air"));
+        assert!(!wp.units.iter().any(|u| u.name.starts_with("K9")));
+        // An unknown target changes nothing.
+        assert!(!d.report(Incident::Shots, "nowhere"));
+    }
+
+    #[test]
+    fn a_quiet_scene_resolves_after_ten_seconds() {
+        let mut d = Dispatch::new();
+        // wp: one patrol en route (22 s), no gunmen, nobody fleeing.
+        for _ in 0..22 {
+            d.advance(1.0);
+        }
+        assert_eq!(d.scene("wp").unwrap().units[0].status, Status::OnScene);
+        assert_eq!(d.scene("wp").unwrap().tier, 1);
+        // The arrival second already counts as the first quiet second.
+        for _ in 0..8 {
+            d.advance(1.0);
+        }
+        assert_eq!(d.scene("wp").unwrap().units.len(), 1);
+        d.advance(1.0); // quiet for 10 s: the scene is back to standby
+        assert!(d.scene("wp").unwrap().units.is_empty());
+        assert_eq!(d.scene("wp").unwrap().tier, 0);
+        // self still has its gunman: it never resolves.
+        assert!(d.scene("self").unwrap().units.len() >= 4);
+    }
+
+    #[test]
+    fn the_wanted_level_raises_the_response_and_the_tank_comes_last() {
+        let mut d = Dispatch::new();
+        assert!(d.set("tank", true));
+        // Assault: the player attacked an officer -> one wanted star.
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 1);
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 2);
+        // Wanted 3: the caller's scene is at tier 3 at least, with SWAT/K9.
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 3);
+        assert_eq!(d.scene("self").unwrap().tier, 3);
+        // Wanted 4: the air unit (the scene already has one).
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 4);
+        assert!(d.scene("self").unwrap().units.iter().any(|u| u.role == "air"));
+        // Wanted 5: the tank, because the tank switch is on.
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 5);
+        assert!(d.scene("self").unwrap().units.iter().any(|u| u.role == "tank"));
+        // No more than five stars, and then nothing changes any more.
+        assert!(!d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 5);
+        // The wanted switch off: attacking an officer raises nothing.
+        let mut d = Dispatch::new();
+        d.set("wanted", false);
+        assert!(!d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 0);
+    }
+
+    #[test]
+    fn john_wick_mode_sends_no_air_and_no_tank() {
+        let mut jw = Dispatch::new();
+        jw.set("john_wick", true);
+        jw.set("tank", true);
+        jw.set("k9", false);
+        for _ in 0..5 {
+            jw.report(Incident::Assault, "self");
+        }
+        assert_eq!(jw.wanted(), 5);
+        let self_scene = jw.scene("self").unwrap();
+        assert_eq!(self_scene.tier, 4);
+        assert!(self_scene.units.iter().any(|u| u.role == "swat"));
+        // Only the air unit the scene started with: no new one is sent.
+        assert_eq!(self_scene.units.iter().filter(|u| u.role == "air").count(), 1);
+        assert!(!self_scene.units.iter().any(|u| u.role == "tank"));
+        assert!(!self_scene.units.iter().any(|u| u.role == "k9"));
+    }
+
+    #[test]
+    fn the_wanted_level_clears_when_the_scene_resolves() {
+        let mut d = Dispatch::new();
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 1);
+        assert!(d.report(Incident::Cleared, "self"));
+        run(&mut d, 40);
+        assert_eq!(d.wanted(), 0);
+        assert_eq!(d.scene("self").unwrap().tier, 0);
+        assert!(d.scene("self").unwrap().units.is_empty());
+    }
+
+    #[test]
+    fn firefighters_put_the_fire_out_with_hoses_or_the_cannon() {
+        // Hoses on, cannon off: one step per FIRE_SECONDS.
+        let mut d = Dispatch::new();
+        for _ in 0..3 {
+            d.report(Incident::Fire, "wp");
+        }
+        assert_eq!(d.scene("wp").unwrap().fire, 3);
+        assert!(unit_role(&d, "wp", "fire").is_some(), "auto_fire sends the fire unit");
+        run(&mut d, 17);
+        assert_eq!(d.scene("wp").unwrap().fire, 3);
+        d.advance(1.0); // 18 s: on scene, first second of fighting
+        assert_eq!(unit_role(&d, "wp", "fire").unwrap().status, Status::Fighting);
+        run(&mut d, 4);
+        assert_eq!(d.scene("wp").unwrap().fire, 3);
+        d.advance(1.0); // FIRE_SECONDS of fighting: one step down
+        assert_eq!(d.scene("wp").unwrap().fire, 2);
+        // Hoses and the water cannon together: two steps per round.
+        let mut c = Dispatch::new();
+        c.set("cannon", true);
+        for _ in 0..3 {
+            c.report(Incident::Fire, "wp");
+        }
+        run(&mut c, 23);
+        assert_eq!(c.scene("wp").unwrap().fire, 1);
+        // Neither: the crew stands on scene and the fire stays.
+        let mut n = Dispatch::new();
+        n.set("hose", false);
+        n.report(Incident::Fire, "wp");
+        run(&mut n, 30);
+        assert_eq!(n.scene("wp").unwrap().fire, 1);
+        assert_eq!(unit_role(&n, "wp", "fire").unwrap().status, Status::OnScene);
+    }
+
+    #[test]
+    fn medics_kneel_and_treat_the_injured() {
+        let mut d = Dispatch::new();
+        d.report(Incident::Injury, "wp");
+        assert_eq!(d.scene("wp").unwrap().injured, 1);
+        run(&mut d, 15); // EMS arrives 15 s later
+        assert_eq!(unit_role(&d, "wp", "ems").unwrap().status, Status::Treating);
+        run(&mut d, 6);
+        assert_eq!(d.scene("wp").unwrap().injured, 1);
+        d.advance(1.0); // TREAT_SECONDS of kneeling: the injured is treated
+        assert_eq!(d.scene("wp").unwrap().injured, 0);
+        assert_eq!(unit_role(&d, "wp", "ems").unwrap().status, Status::OnScene);
+        // Kneel off: the medic stands and nobody is treated.
+        let mut n = Dispatch::new();
+        n.set("kneel", false);
+        n.report(Incident::Injury, "wp");
+        run(&mut n, 30);
+        assert_eq!(n.scene("wp").unwrap().injured, 1);
+        assert_eq!(unit_role(&n, "wp", "ems").unwrap().status, Status::OnScene);
+    }
+
+    #[test]
+    fn a_blocking_vehicle_is_towed_off_once_the_scene_is_safe() {
+        let mut d = Dispatch::new();
+        assert!(d.report(Incident::Blocked, "wp"));
+        assert_eq!(d.scene("wp").unwrap().blocked, 1);
+        assert!(unit_role(&d, "wp", "tow").is_some(), "the tow switch sends the truck");
+        run(&mut d, 20); // the truck arrives after 20 s
+        assert_eq!(unit_role(&d, "wp", "tow").unwrap().status, Status::Towing);
+        run(&mut d, 3);
+        assert_eq!(d.scene("wp").unwrap().blocked, 1);
+        d.advance(1.0); // HOOK_SECONDS: the vehicle is hooked away
+        assert_eq!(d.scene("wp").unwrap().blocked, 0);
+        // A hot scene: the hook fails and the truck retries.
+        let mut h = Dispatch::new();
+        h.report(Incident::Shots, "wp");
+        h.report(Incident::Blocked, "wp");
+        run(&mut h, 40);
+        assert_eq!(h.scene("wp").unwrap().blocked, 1);
+        // Force tow: the vehicle is dragged away anyway.
+        let mut f = Dispatch::new();
+        f.set("tow_fixed", true);
+        f.report(Incident::Shots, "wp");
+        f.report(Incident::Blocked, "wp");
+        run(&mut f, 20);
+        assert_eq!(f.scene("wp").unwrap().blocked, 0);
+        // The tow switch off: no truck, the vehicle stays.
+        let mut o = Dispatch::new();
+        o.set("tow", false);
+        o.report(Incident::Blocked, "wp");
+        run(&mut o, 30);
+        assert_eq!(o.scene("wp").unwrap().blocked, 1);
+        assert!(unit_role(&o, "wp", "tow").is_none());
+    }
+
+    #[test]
+    fn water_scenes_get_a_coast_guard_boat() {
+        // coast_guard is off by default: a water scene gets a patrol.
+        let mut d = Dispatch::new();
+        assert!(d.report(Incident::Water, "wp"));
+        assert!(d.scene("wp").unwrap().water);
+        assert!(d.dispatch("wp").is_some());
+        assert!(d.scene("wp").unwrap().units.iter().any(|u| u.name == "Patrol 13"));
+        assert!(!d.scene("wp").unwrap().units.iter().any(|u| u.role == "boat"));
+        // On: the boat answers instead.
+        let mut d = Dispatch::new();
+        d.set("coast_guard", true);
+        assert!(d.report(Incident::Water, "wp"));
+        assert!(unit_role(&d, "wp", "boat").is_some());
+        // A police call from a water scene sends the boat too.
+        let mut d = Dispatch::new();
+        d.set("coast_guard", true);
+        d.report(Incident::Water, "self");
+        d.dial();
+        assert!(d.choose("police"));
+        let id = d.call().unit.unwrap();
+        let u = d.scene("self").unwrap().units.iter().find(|u| u.id == id).unwrap();
+        assert_eq!(u.role, "boat");
+        // A land scene still gets the patrol.
+        let mut d = Dispatch::new();
+        d.set("coast_guard", true);
+        d.dial();
+        d.choose("police");
+        let id = d.call().unit.unwrap();
+        let u = d.scene("self").unwrap().units.iter().find(|u| u.id == id).unwrap();
+        assert_eq!(u.role, "patrol");
+    }
+
+    #[test]
+    fn the_waypoint_assault_advances_with_weapons_drawn() {
+        // assault is off by default: units arrive and hold.
+        let mut d = Dispatch::new();
+        d.report(Incident::Shots, "wp");
+        run(&mut d, 30);
+        assert_eq!(d.scene("wp").unwrap().shooters, 1);
+        assert!(!d.scene("wp").unwrap().assault);
+        // On: the first unit to arrive takes down the gunman.
+        let mut a = Dispatch::new();
+        a.set("assault", true);
+        a.report(Incident::Shots, "wp");
+        run(&mut a, 12); // the SWAT unit arrives after 12 s
+        assert!(a.scene("wp").unwrap().assault);
+        assert_eq!(a.scene("wp").unwrap().shooters, 0);
+        // The caller's scene is not a waypoint: assault does not apply there.
+        let mut s = Dispatch::new();
+        s.set("assault", true);
+        run(&mut s, 30);
+        assert_eq!(s.scene("self").unwrap().shooters, 1);
+        assert!(!s.scene("self").unwrap().assault);
+    }
+
+    #[test]
+    fn a_crash_is_reported_unless_the_player_is_exempt() {
+        let mut d = Dispatch::new();
+        assert!(!d.report(Incident::Crash, "self"), "exempt is on by default");
+        d.set("exempt", false);
+        assert!(d.report(Incident::Crash, "self"));
+        assert!(d.scene("self").unwrap().units.iter().any(|u| u.name == "Patrol 13"));
+        // With bystander calls off, a crash is not reported either.
+        let mut n = Dispatch::new();
+        n.set("exempt", false);
+        n.set("bystander", false);
+        assert!(!n.report(Incident::Crash, "self"));
+    }
+
+    #[test]
+    fn clearing_the_suspects_lets_the_scene_resolve() {
+        let mut d = Dispatch::new();
+        assert!(d.report(Incident::Cleared, "self"));
+        assert_eq!(d.scene("self").unwrap().shooters, 0);
+        run(&mut d, 40);
+        assert!(d.scene("self").unwrap().units.is_empty());
+        assert_eq!(d.scene("self").unwrap().tier, 0);
+        // Nothing to clear: no change.
+        assert!(!d.report(Incident::Cleared, "self"));
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "schema": "shrike.ext.v1",
+  "id": "shrike-911",
+  "name": "Shrike 911",
+  "version": "0.1.0",
+  "entry": "shrike-911.js",
+  "author": "chencu5958",
+  "description": "Shrike emergency-response app on the phone display: response scenes, 911 call flow and settings; the dispatch core is the SRK module shrike-911 (the app falls back to a built-in mock when the module is not loaded)",
+  "api": 1,
+  "bus": {
+    "namespace": "shrike",
+    "publish": [
+      "shrike.911.call"
+    ]
+  }
+}

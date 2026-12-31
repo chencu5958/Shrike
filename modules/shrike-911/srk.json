@@ -1,0 +1,14 @@
+{
+  "schema": "shrike.srk.v1",
+  "id": "shrike-911",
+  "name": "Shrike 911",
+  "version": "0.1.0",
+  "author": "chencu5958",
+  "repo": "https://github.com/chencu5958/Shrike",
+  "description": "Shrike 911 dispatch core: response scenes, units, the 911 call state machine and the switch set, exposed to the shrike-911 app as shrike.srk[\"shrike-911\"]",
+  "app": "shrike-911",
+  "permissions": ["log"],
+  "functions": ["state", "dial", "choose", "hangup", "dispatch", "set", "reset", "advance", "report"],
+  "dll": "srk_shrike_911.dll",
+  "sha256": "<sha256>"
+}
