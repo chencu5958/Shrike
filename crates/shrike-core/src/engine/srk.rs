@@ -14,11 +14,7 @@ impl<H: Host> Engine<H> {
     /// [`Engine::load_srk_modules`], never compiled into Core.
     #[cfg(test)]
     pub fn register_srk_module(&mut self, module: Box<dyn crate::srk::SrkModule>) -> bool {
-        let ok = self
-            .srk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(module);
+        let ok = self.srk.with(|reg| reg.register(module)).unwrap_or(false);
         if !ok {
             self.log("srk: module refused (empty or duplicate id)".into());
         }
@@ -84,11 +80,7 @@ impl<H: Host> Engine<H> {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        let loaded = self
-            .srk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .loaded_sha(&name);
+        let loaded = self.srk.with(|reg| reg.loaded_sha(&name)).flatten();
         if let Some(sha) = loaded {
             // Already in the process. Say so once when the folder now names
             // another binary: a module is never swapped under a live frame.
@@ -105,11 +97,7 @@ impl<H: Host> Engine<H> {
         let audit = manifest::audit(folder, allowed)?;
         let module = DllModule::load(&audit)?;
         let sha = audit.sha256.clone();
-        let ok = self
-            .srk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(Box::new(module));
+        let ok = self.srk.with(|reg| reg.register(Box::new(module))).unwrap_or(false);
         if !ok {
             return Err("its id is already taken".to_string());
         }
@@ -141,8 +129,7 @@ impl<H: Host> Engine<H> {
         let active = self.phone.active();
         let mut logs = Vec::new();
         let mut game = crate::api::HostGame(&mut self.host);
-        {
-            let mut reg = self.srk.lock().unwrap_or_else(|e| e.into_inner());
+        let ticked = self.srk.with(|reg| {
             reg.tick(
                 dt,
                 active.as_deref(),
@@ -153,6 +140,11 @@ impl<H: Host> Engine<H> {
                 Some(&mut game),
                 &mut logs,
             );
+        });
+        if ticked.is_none() {
+            // A module call re-entered Core: refuse instead of deadlocking on
+            // the registry this thread already holds.
+            logs.push("tick skipped: the registry is already in use on this thread".to_string());
         }
         for line in logs {
             self.log(format!("srk: {line}"));

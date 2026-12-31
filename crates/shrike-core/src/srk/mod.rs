@@ -25,8 +25,12 @@ pub mod pe;
 
 pub use dll::DllModule;
 
+use std::any::Any;
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::phone::PhoneShared;
 use crate::ui::{Color, SharedUi};
@@ -133,6 +137,8 @@ pub struct SrkEntry {
     pub frame: SrkFrame,
     /// `crate::video::image_id("srk-<id>")`: never collides with a video's.
     pub image: u64,
+    /// Why the module was disabled, once it was (a panic or an overrun).
+    fault: Option<String>,
 }
 
 /// A native capability registered with Core. Everything a module can do goes
@@ -168,19 +174,83 @@ pub trait SrkModule {
     }
 }
 
-/// The registered modules, shared between the tick side (`Engine`) and the
-/// JS bindings (`__shrike_srk_*`).
-pub type SrkShared = Arc<Mutex<SrkRegistry>>;
+/// The registry as the rest of Core sees it. `with` is the only way in, and
+/// it refuses (returns `None`) when the calling thread is already inside: a
+/// host callback or a game call that re-enters Core while a module is
+/// running would otherwise wait on the mutex this thread already holds,
+/// which is a deadlock. `None` means "not now".
+#[derive(Clone)]
+pub struct SrkShared {
+    registry: Arc<Mutex<SrkRegistry>>,
+}
+
+thread_local! {
+    static INSIDE_SRK: Cell<bool> = const { Cell::new(false) };
+}
+
+impl SrkShared {
+    pub fn new() -> Self {
+        Self {
+            registry: Arc::new(Mutex::new(SrkRegistry::default())),
+        }
+    }
+
+    /// Run `f` with the registry. `None` when this thread is already inside
+    /// one (a call made from a module, or from a host callback it started):
+    /// the caller gets nothing instead of a deadlock.
+    pub fn with<R>(&self, f: impl FnOnce(&mut SrkRegistry) -> R) -> Option<R> {
+        if INSIDE_SRK.with(|inside| inside.get()) {
+            return None;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INSIDE_SRK.with(|inside| inside.set(false));
+            }
+        }
+        INSIDE_SRK.with(|inside| inside.set(true));
+        let _reset = Reset;
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        Some(f(&mut reg))
+    }
+}
+
+/// A module call at least this slow is named in the log (milliseconds).
+pub const SLOW_CALL_MS: u64 = 50;
+/// A module call that took at least this long disables the module: the tick
+/// was frozen for that long and the next call must not freeze it again.
+pub const OVERRUN_CALL_MS: u64 = 2000;
 
 /// Every module registered with Core, in registration order.
-#[derive(Default)]
 pub struct SrkRegistry {
     entries: Vec<SrkEntry>,
+    slow_ms: u64,
+    overrun_ms: u64,
+}
+
+impl Default for SrkRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            slow_ms: SLOW_CALL_MS,
+            overrun_ms: OVERRUN_CALL_MS,
+        }
+    }
 }
 
 impl SrkRegistry {
     pub fn new_shared() -> SrkShared {
-        Arc::new(Mutex::new(Self::default()))
+        SrkShared::new()
+    }
+
+    /// A registry with other timing limits (tests).
+    #[cfg(test)]
+    fn with_limits(slow_ms: u64, overrun_ms: u64) -> Self {
+        Self {
+            slow_ms,
+            overrun_ms,
+            ..Self::default()
+        }
     }
 
     /// Add a module. False (and nothing added) when its id is empty or
@@ -195,6 +265,7 @@ impl SrkRegistry {
             module,
             frame: SrkFrame::default(),
             image,
+            fault: None,
         });
         true
     }
@@ -212,6 +283,14 @@ impl SrkRegistry {
             .map(str::to_string)
     }
 
+    /// True when the module `id` was disabled after a fault (a panic or a
+    /// call that overran).
+    pub fn faulted(&self, id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.module.id() == id && e.fault.is_some())
+    }
+
     /// True when the module whose app screen is `app` may read held keys
     /// (`input` permission): its app takes every keyboard key.
     pub fn app_reads_input(&self, app: &str) -> bool {
@@ -221,13 +300,16 @@ impl SrkRegistry {
     }
 
     /// The JSON the shim builds `shrike.srk` from: every module id and the
-    /// functions it exposes.
+    /// functions it exposes. A module disabled after a fault is left out, so
+    /// its functions go away from `shrike.srk` and the app can fall back.
     pub fn manifest_json(&self) -> String {
         let mut out = String::from("[");
-        for (i, e) in self.entries.iter().enumerate() {
-            if i > 0 {
+        let mut first = true;
+        for e in self.entries.iter().filter(|e| e.fault.is_none()) {
+            if !first {
                 out.push(',');
             }
+            first = false;
             out.push_str("{\"id\":");
             out.push_str(&json_string(e.module.id()));
             out.push_str(",\"functions\":[");
@@ -244,7 +326,10 @@ impl SrkRegistry {
     }
 
     /// Call one of module `id`'s functions. Refused (and logged) when the
-    /// module does not exist or does not expose `func`.
+    /// module does not exist, does not expose `func`, or was disabled after a
+    /// fault. A call that panics or overruns disables the module: the reply
+    /// is empty and the game keeps running.
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &mut self,
         id: &str,
@@ -261,6 +346,9 @@ impl SrkRegistry {
         let Some(entry) = self.entries.iter_mut().find(|e| e.module.id() == id) else {
             return String::new();
         };
+        if entry.fault.is_some() {
+            return String::new();
+        }
         if !entry.module.functions().iter().any(|f| f == func) {
             logs.push(format!(
                 "module {id}: `{func}` is not one of its functions ({:?})",
@@ -270,8 +358,13 @@ impl SrkRegistry {
         }
         let perms = entry.module.permissions().to_vec();
         let id = entry.module.id().to_string();
+        let slow_ms = self.slow_ms;
+        let overrun_ms = self.overrun_ms;
         let SrkEntry {
-            module, frame, ..
+            module,
+            frame,
+            fault,
+            ..
         } = entry;
         let mut ctx = SrkContext {
             phone,
@@ -287,11 +380,41 @@ impl SrkRegistry {
             game: game_ptr(game),
             reply: Vec::new(),
         };
-        module.call(func, args, &mut ctx)
+        let started = Instant::now();
+        watch::begin(&id, func);
+        let out = catch_unwind(AssertUnwindSafe(|| module.call(func, args, &mut ctx)));
+        let took_ms = started.elapsed().as_millis() as u64;
+        watch::end();
+        drop(ctx);
+        logs.extend(watch::take());
+        match out {
+            Ok(reply) => {
+                if took_ms >= overrun_ms {
+                    disable(&id, fault, logs, format!("{func}() took {took_ms} ms"));
+                    String::new()
+                } else {
+                    if took_ms >= slow_ms {
+                        logs.push(format!("module {id}: {func}() took {took_ms} ms"));
+                    }
+                    reply
+                }
+            }
+            Err(payload) => {
+                disable(
+                    &id,
+                    fault,
+                    logs,
+                    format!("{func}() panicked: {}", panic_message(&*payload)),
+                );
+                String::new()
+            }
+        }
     }
 
     /// Tick every module whose app screen is the active one. Returns the log
-    /// lines the modules wrote.
+    /// lines the modules wrote. A tick that panics or overruns disables that
+    /// module; the other modules are still ticked.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         dt: f64,
@@ -303,7 +426,12 @@ impl SrkRegistry {
         mut game: Option<&mut dyn crate::api::GameOps>,
         logs: &mut Vec<String>,
     ) {
+        let slow_ms = self.slow_ms;
+        let overrun_ms = self.overrun_ms;
         for entry in self.entries.iter_mut() {
+            if entry.fault.is_some() {
+                continue;
+            }
             let perms = entry.module.permissions().to_vec();
             if !perms.contains(&SrkPermission::Tick) || paused {
                 continue;
@@ -312,7 +440,12 @@ impl SrkRegistry {
                 continue;
             }
             let id = entry.module.id().to_string();
-            let SrkEntry { module, frame, .. } = entry;
+            let SrkEntry {
+                module,
+                frame,
+                fault,
+                ..
+            } = entry;
             // Reborrow the game reference for this module's context.
             let game = match game.as_mut() {
                 Some(g) => Some(&mut **g),
@@ -332,8 +465,130 @@ impl SrkRegistry {
                 game: game_ptr(game),
                 reply: Vec::new(),
             };
-            module.tick(dt, &mut ctx);
+            let started = Instant::now();
+            watch::begin(&id, "tick");
+            let out = catch_unwind(AssertUnwindSafe(|| module.tick(dt, &mut ctx)));
+            let took_ms = started.elapsed().as_millis() as u64;
+            watch::end();
+            drop(ctx);
+            logs.extend(watch::take());
+            match out {
+                Ok(()) => {
+                    if took_ms >= overrun_ms {
+                        disable(&id, fault, logs, format!("tick() took {took_ms} ms"));
+                    } else if took_ms >= slow_ms {
+                        logs.push(format!("module {id}: tick() took {took_ms} ms"));
+                    }
+                }
+                Err(payload) => {
+                    disable(
+                        &id,
+                        fault,
+                        logs,
+                        format!("tick() panicked: {}", panic_message(&*payload)),
+                    );
+                }
+            }
         }
+    }
+}
+
+/// Disable a module after a fault: it is skipped from now on and its
+/// functions leave the `shrike.srk` manifest, so the app that used it sees
+/// them go away and can fall back. Logged once.
+fn disable(id: &str, fault: &mut Option<String>, logs: &mut Vec<String>, why: String) {
+    if fault.is_some() {
+        return;
+    }
+    logs.push(format!("module {id} disabled: {why}"));
+    *fault = Some(why);
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// The call in progress, seen from a thread of Core's own. It is the only way
+/// to tell that a module call has been running too long: a module that hangs
+/// freezes the tick thread, and the tick thread cannot report anything while
+/// it is inside the call.
+mod watch {
+    use super::{Duration, Instant, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A call running at least this long is named in the log (milliseconds).
+    pub const HANG_WARN_MS: u64 = 1000;
+
+    struct InFlight {
+        module: String,
+        func: String,
+        started: Instant,
+    }
+
+    static NOW: Mutex<Option<InFlight>> = Mutex::new(None);
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    /// A module call is starting on this thread.
+    pub fn begin(module: &str, func: &str) {
+        ensure_thread();
+        WARNED.store(false, Ordering::Relaxed);
+        let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+        *now = Some(InFlight {
+            module: module.to_string(),
+            func: func.to_string(),
+            started: Instant::now(),
+        });
+    }
+
+    /// The call is over (whatever its outcome).
+    pub fn end() {
+        let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+        *now = None;
+    }
+
+    /// The watchdog's notes, for Core's log (drained by the next call).
+    pub fn take() -> Vec<String> {
+        std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn ensure_thread() {
+        if STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("srk-watch".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(250));
+                check();
+            });
+    }
+
+    fn check() {
+        let (module, func, ms) = {
+            let now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+            match now.as_ref() {
+                Some(c) => (
+                    c.module.clone(),
+                    c.func.clone(),
+                    c.started.elapsed().as_millis() as u64,
+                ),
+                None => return,
+            }
+        };
+        if ms < HANG_WARN_MS || WARNED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let line = format!(
+            "module {module}: {func}() has been running for {ms} ms; the game tick is inside it"
+        );
+        eprintln!("srk: {line}");
+        NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(line);
     }
 }
 
@@ -808,7 +1063,7 @@ mod tests {
         let allowed = [SrkPermission::Native];
         let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, Some(&mut game));
         let state = ffi::HostState::new();
-        state.set(&mut ctx);
+        let prev = state.set(&mut ctx);
         let api = ffi::game_api(&state);
         let native = api.native.unwrap();
         let native_hash = api.native_hash.unwrap();
@@ -846,7 +1101,7 @@ mod tests {
             native(host, 0x1234, args.as_ptr(), 33, returns.as_mut_ptr()),
             srk_abi::SRK_NATIVE_INVALID
         );
-        state.clear();
+        state.clear(prev);
         drop(ctx);
 
         // No call in progress: unavailable, not a crash.
@@ -856,5 +1111,150 @@ mod tests {
         );
         assert_eq!(native_hash(host, name.as_ptr(), name.len()), 0);
         assert_eq!(native_hash(host, std::ptr::null(), 5), 0);
+    }
+
+    /// A module whose behaviour the test picks: panic or sleep inside `call` /
+    /// `tick`, or behave.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Panic,
+        Sleep(u64),
+        Fine,
+    }
+
+    struct GuardModule {
+        id: &'static str,
+        perms: Vec<SrkPermission>,
+        functions: Vec<String>,
+        mode: Mode,
+    }
+
+    impl GuardModule {
+        fn new(id: &'static str, mode: Mode) -> Self {
+            Self {
+                id,
+                perms: vec![SrkPermission::Tick, SrkPermission::Log],
+                functions: vec!["ping".to_string()],
+                mode,
+            }
+        }
+    }
+
+    impl SrkModule for GuardModule {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn app(&self) -> &str {
+            "app"
+        }
+        fn permissions(&self) -> &[SrkPermission] {
+            &self.perms
+        }
+        fn functions(&self) -> &[String] {
+            &self.functions
+        }
+        fn call(&mut self, func: &str, _args: &str, _ctx: &mut SrkContext<'_>) -> String {
+            match self.mode {
+                Mode::Panic => panic!("boom in {func}"),
+                Mode::Sleep(ms) => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    "ok".to_string()
+                }
+                Mode::Fine => "ok".to_string(),
+            }
+        }
+        fn tick(&mut self, _dt: f64, _ctx: &mut SrkContext<'_>) {
+            if self.mode == Mode::Panic {
+                panic!("boom in tick");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_module_is_disabled_and_its_functions_leave_the_manifest() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut reg = SrkRegistry::default();
+        assert!(reg.register(Box::new(GuardModule::new("bad", Mode::Panic))));
+        assert!(reg.register(Box::new(GuardModule::new("good", Mode::Fine))));
+        assert!(reg.manifest_json().contains("\"bad\""));
+        let mut logs = Vec::new();
+        let out = reg.call("bad", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs);
+        assert_eq!(out, "");
+        assert!(reg.faulted("bad"));
+        assert!(!reg.faulted("good"));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("module bad disabled") && l.contains("panicked")),
+            "{logs:?}"
+        );
+        // Gone from the manifest: `shrike.srk.bad` disappears and the app can
+        // fall back. The other module is untouched.
+        assert!(!reg.manifest_json().contains("\"bad\""), "{}", reg.manifest_json());
+        assert!(reg.manifest_json().contains("\"good\""));
+        logs.clear();
+        assert_eq!(reg.call("bad", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "");
+        assert!(logs.is_empty(), "a disabled module is not asked again: {logs:?}");
+        assert_eq!(reg.call("good", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "ok");
+    }
+
+    #[test]
+    fn a_panicking_tick_disables_that_module_and_the_others_still_tick() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut reg = SrkRegistry::default();
+        assert!(reg.register(Box::new(GuardModule::new("bad", Mode::Panic))));
+        assert!(reg.register(Box::new(GuardModule::new("good", Mode::Fine))));
+        let mut logs = Vec::new();
+        reg.tick(0.1, Some("app"), false, &phone, &ui, 0.0, None, &mut logs);
+        assert!(reg.faulted("bad"));
+        assert!(!reg.faulted("good"));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("module bad disabled") && l.contains("tick() panicked")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_call_is_logged_and_an_overrun_disables_the_module() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        // Slow: logged, the module stays usable.
+        let mut reg = SrkRegistry::with_limits(5, 1000);
+        assert!(reg.register(Box::new(GuardModule::new("slow", Mode::Sleep(20)))));
+        let mut logs = Vec::new();
+        assert_eq!(reg.call("slow", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "ok");
+        assert!(
+            logs.iter().any(|l| l.contains("module slow: ping() took")),
+            "{logs:?}"
+        );
+        assert!(!reg.faulted("slow"));
+        // Overrun: the reply is dropped and the module is disabled.
+        let mut reg = SrkRegistry::with_limits(5, 10);
+        assert!(reg.register(Box::new(GuardModule::new("hung", Mode::Sleep(30)))));
+        logs.clear();
+        assert_eq!(reg.call("hung", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "");
+        assert!(reg.faulted("hung"));
+        assert!(
+            logs.iter().any(|l| l.contains("module hung disabled") && l.contains("took")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn the_registry_refuses_re_entry_instead_of_deadlocking() {
+        let shared = SrkShared::new();
+        let inside = shared.with(|reg| {
+            assert!(reg.ids().is_empty());
+            // A second entry on this thread (a host callback asking Core for
+            // the registry while a module call is running) gets nothing
+            // instead of waiting on the mutex this thread already holds.
+            assert!(shared.with(|reg| reg.ids()).is_none());
+            7
+        });
+        assert_eq!(inside, Some(7));
+        // Outside a call the registry is reachable again.
+        assert_eq!(shared.with(|reg| reg.ids()).map(|v| v.len()), Some(0));
     }
 }

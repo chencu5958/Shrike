@@ -7,6 +7,7 @@
 //! The DLL is never unloaded: a module lives as long as Core does, since a
 //! frame it presented may still be on screen.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use srk_abi::*;
@@ -101,7 +102,11 @@ impl DllModule {
             function_count: 0,
             _pad: 0,
         };
-        if query(&mut info) != 0 {
+        // Every entry into the DLL goes through `catch_unwind`: Core must not
+        // let a panic of its own (or one a module failed to catch) take the
+        // game down with it.
+        let queried = catch_unwind(AssertUnwindSafe(|| query(&mut info)));
+        if !matches!(queried, Ok(0)) {
             return Err(format!("{QUERY_SYMBOL} failed"));
         }
         if info.size != std::mem::size_of::<SrkModuleInfo>() as u32
@@ -165,7 +170,10 @@ impl DllModule {
         let api = match create2 {
             Some(ptr) => {
                 let create: SrkCreate2Fn = unsafe { std::mem::transmute(ptr) };
-                create(&*host as *const SrkHostApiV1, &*game as *const SrkGameApiV1)
+                catch_unwind(AssertUnwindSafe(|| {
+                    create(&*host as *const SrkHostApiV1, &*game as *const SrkGameApiV1)
+                }))
+                .unwrap_or(std::ptr::null_mut())
             }
             None => {
                 let create_ptr = unsafe {
@@ -173,7 +181,8 @@ impl DllModule {
                 }
                 .ok_or_else(|| format!("the DLL does not export {CREATE_SYMBOL}"))?;
                 let create: SrkCreateFn = unsafe { std::mem::transmute(create_ptr) };
-                create(&*host as *const SrkHostApiV1)
+                catch_unwind(AssertUnwindSafe(|| create(&*host as *const SrkHostApiV1)))
+                    .unwrap_or(std::ptr::null_mut())
             }
         };
         if api.is_null() {
@@ -240,15 +249,18 @@ impl SrkModule for DllModule {
         let Some(call) = api.call else {
             return String::new();
         };
-        self.state.set(ctx);
-        let out = call(
-            api.instance,
-            func.as_ptr(),
-            func.len(),
-            args.as_ptr(),
-            args.len(),
-        );
-        self.state.clear();
+        let prev = self.state.set(ctx);
+        let out = catch_unwind(AssertUnwindSafe(|| {
+            call(
+                api.instance,
+                func.as_ptr(),
+                func.len(),
+                args.as_ptr(),
+                args.len(),
+            )
+        }))
+        .unwrap_or(std::ptr::null());
+        self.state.clear(prev);
         if out.is_null() {
             return String::new();
         }
@@ -263,9 +275,9 @@ impl SrkModule for DllModule {
         let Some(tick) = api.tick else {
             return;
         };
-        self.state.set(ctx);
-        tick(api.instance, dt);
-        self.state.clear();
+        let prev = self.state.set(ctx);
+        let _ = catch_unwind(AssertUnwindSafe(|| tick(api.instance, dt)));
+        self.state.clear(prev);
     }
 }
 
@@ -273,7 +285,7 @@ impl Drop for DllModule {
     fn drop(&mut self) {
         let api = unsafe { &*self.api };
         if let Some(destroy) = api.destroy {
-            destroy(api.instance);
+            let _ = catch_unwind(AssertUnwindSafe(|| destroy(api.instance)));
         }
     }
 }

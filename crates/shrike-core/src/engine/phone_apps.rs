@@ -239,9 +239,8 @@ impl<H: Host> Engine<H> {
         keys.dedup();
         let all = self
             .srk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .app_reads_input(&active);
+            .with(|reg| reg.app_reads_input(&active))
+            .unwrap_or(false);
         (all, keys)
     }
 

@@ -7,8 +7,10 @@
 //! the middle of. Every function checks the permission it needs; a refusal
 //! is logged once per call.
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use srk_abi::{
     SRK_ABI_MAJOR, SRK_ABI_MINOR, SRK_SOUND_CLOSE, SRK_SOUND_PAUSE, SRK_SOUND_RESUME,
@@ -21,26 +23,49 @@ use super::{SoundOp, SrkContext};
 /// The largest frame `present` accepts (8192 x 2048 RGBA).
 const MAX_FRAME_BYTES: usize = 8192 * 2048 * 4;
 
-/// Where the host functions find the context of the call in progress.
+/// Where the host functions find the context of the call in progress: a
+/// thread-local slot holding `(the state that set it, the context)`. Only
+/// the thread that entered the call sees it, and only until it leaves: a
+/// module that calls a host function from a thread of its own (or after its
+/// call returned) gets the default answer instead of another thread's
+/// context, and a stale or made-up `ctx` pointer is never dereferenced.
 pub struct HostState {
-    current: AtomicPtr<SrkContext<'static>>,
+    _private: (),
 }
+
+/// The context this thread had current before [`HostState::set`].
+pub struct Prev {
+    host: *const HostState,
+    ctx: *mut SrkContext<'static>,
+}
+
+thread_local! {
+    static CALL: Cell<(*const HostState, *mut SrkContext<'static>)> =
+        const { Cell::new((std::ptr::null(), std::ptr::null_mut())) };
+}
+
+/// Set when a host call panicked inside Core once: the log gets one line.
+static HOST_PANICKED: AtomicBool = AtomicBool::new(false);
 
 impl HostState {
     pub fn new() -> Self {
-        Self {
-            current: AtomicPtr::new(std::ptr::null_mut()),
+        Self { _private: () }
+    }
+
+    /// Make `ctx` current on this thread until [`Self::clear`].
+    pub fn set(&self, ctx: &mut SrkContext<'_>) -> Prev {
+        let p = ctx as *mut SrkContext<'_> as *mut SrkContext<'static>;
+        let host = self as *const HostState;
+        let prev = CALL.with(|c| c.replace((host, p)));
+        Prev {
+            host: prev.0,
+            ctx: prev.1,
         }
     }
 
-    /// Make `ctx` current until [`Self::clear`].
-    pub fn set(&self, ctx: &mut SrkContext<'_>) {
-        let p = ctx as *mut SrkContext<'_> as *mut SrkContext<'static>;
-        self.current.store(p, Ordering::Relaxed);
-    }
-
-    pub fn clear(&self) {
-        self.current.store(std::ptr::null_mut(), Ordering::Relaxed);
+    /// Take `ctx` back out of the slot, restoring what was there before.
+    pub fn clear(&self, prev: Prev) {
+        CALL.with(|c| c.set((prev.host, prev.ctx)));
     }
 }
 
@@ -68,17 +93,35 @@ pub fn host_api(state: &HostState) -> SrkHostApiV1 {
     }
 }
 
-/// Run `f` with the context of the call in progress, when there is one.
+/// Run `f` with the context of the call in progress on this thread, when
+/// there is one. A panic inside Core's own host code is caught here: it must
+/// not unwind across the ABI boundary into the module (that aborts the
+/// game), so the caller gets its default answer instead.
 fn with<R>(host: *mut c_void, f: impl FnOnce(&mut SrkContext<'static>) -> R) -> Option<R> {
     if host.is_null() {
         return None;
     }
-    let state = unsafe { &*(host as *const HostState) };
-    let p = state.current.load(Ordering::Relaxed);
-    if p.is_null() {
+    let host = host as *const HostState;
+    let ctx = CALL.with(|c| {
+        let (h, p) = c.get();
+        if h == host {
+            p
+        } else {
+            std::ptr::null_mut()
+        }
+    });
+    if ctx.is_null() {
         return None;
     }
-    Some(f(unsafe { &mut *p }))
+    match catch_unwind(AssertUnwindSafe(|| f(unsafe { &mut *ctx }))) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            if !HOST_PANICKED.swap(true, Ordering::Relaxed) {
+                eprintln!("srk: a host call panicked inside Core; the module got the default answer");
+            }
+            None
+        }
+    }
 }
 
 /// A UTF-8 view the module handed over: `None` for a null pointer or
@@ -259,4 +302,78 @@ extern "C" fn game_native_hash(host: *mut c_void, name: *const u8, name_len: usi
         return 0;
     };
     with(host, |ctx| ctx.game_native_hash(name).unwrap_or(0)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phone::PhoneShared;
+    use crate::srk::{SrkContext, SrkFrame, SrkPermission};
+    use std::sync::Arc;
+
+    fn ctx<'a>(
+        phone: &'a Arc<PhoneShared>,
+        ui: &'a crate::ui::SharedUi,
+        frame: &'a mut SrkFrame,
+        logs: &'a mut Vec<String>,
+        allowed: &'a [SrkPermission],
+    ) -> SrkContext<'a> {
+        SrkContext::for_test(phone, ui, frame, "m", allowed, logs)
+    }
+
+    #[test]
+    fn the_call_context_is_only_visible_on_the_thread_that_set_it() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let allowed: [SrkPermission; 0] = [];
+        let mut c = ctx(&phone, &ui, &mut frame, &mut logs, &allowed);
+        let state = HostState::new();
+        let prev = state.set(&mut c);
+        let host = &state as *const HostState as *mut c_void;
+        assert_eq!(with(host, |c| c.id().to_string()), Some("m".to_string()));
+
+        // A thread of the module's own gets the default answer, not this
+        // thread's context.
+        let addr = host as usize;
+        let seen = std::thread::scope(|s| {
+            s.spawn(move || with(addr as *mut c_void, |c| c.id().to_string()))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(seen, None);
+
+        // After the call the context is gone: a late host call gets nothing.
+        state.clear(prev);
+        assert_eq!(with(host, |c| c.id().to_string()), None);
+        // A pointer that was never set is never dereferenced.
+        let other = HostState::new();
+        assert_eq!(
+            with(&other as *const HostState as *mut c_void, |c| c.id().to_string()),
+            None
+        );
+        drop(c);
+    }
+
+    #[test]
+    fn a_panic_inside_a_host_callback_answers_with_the_default() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let allowed: [SrkPermission; 0] = [];
+        let mut c = ctx(&phone, &ui, &mut frame, &mut logs, &allowed);
+        let state = HostState::new();
+        let prev = state.set(&mut c);
+        let host = &state as *const HostState as *mut c_void;
+
+        let out: Option<u32> = with(host, |_| -> u32 { panic!("boom in Core") });
+        assert_eq!(out, None);
+        // The context is still current and usable after the panic.
+        assert_eq!(with(host, |c| c.id().to_string()), Some("m".to_string()));
+
+        state.clear(prev);
+        drop(c);
+    }
 }

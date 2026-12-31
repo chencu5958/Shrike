@@ -438,7 +438,7 @@ fn the_shipped_doom_module_is_audited_loaded_from_modules_and_runs() {
     // Drive it the way Core does: an app screen that draws the module's
     // frame, the registry ticking the module while that screen is up.
     let mut engine = Engine::new(TestHost::new());
-    assert!(engine.srk.lock().unwrap().register(Box::new(module)));
+    assert!(engine.srk.with(|reg| reg.register(Box::new(module))).unwrap());
     let script = format!(
         r#"
         shrike.phone.app("doom", "DOOM", function (w, h, taps) {{

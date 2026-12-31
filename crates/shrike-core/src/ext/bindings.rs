@@ -697,9 +697,8 @@ pub(super) fn install(
         globals.set(
             "__shrike_srk_modules",
             Function::new(ctx.clone(), move || -> String {
-                srk.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .manifest_json()
+                srk.with(|reg| reg.manifest_json())
+                    .unwrap_or_else(|| "[]".to_string())
             })?,
         )?;
     }
@@ -728,10 +727,8 @@ pub(super) fn install(
                     // as long as the tick runs; `None` outside one).
                     let game = game.map(|p| unsafe { &mut *p });
                     let mut logs = Vec::new();
-                    let out = srk
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .call(
+                    let called = srk.with(|reg| {
+                        reg.call(
                             &id,
                             &func,
                             &args,
@@ -742,7 +739,14 @@ pub(super) fn install(
                             apps.paused(),
                             game,
                             &mut logs,
-                        );
+                        )
+                    });
+                    if called.is_none() {
+                        // A module call re-entered Core: refuse instead of
+                        // deadlocking on the registry this thread already holds.
+                        logs.push("call refused: the registry is already in use on this thread".to_string());
+                    }
+                    let out = called.unwrap_or_default();
                     if !logs.is_empty() {
                         // Same prefix the tick side gives them (`srk: ...`).
                         let lines = logs.into_iter().map(|l| format!("srk: {l}"));
