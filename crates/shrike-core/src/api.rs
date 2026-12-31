@@ -26,10 +26,6 @@ impl Vec3 {
     }
 }
 
-/// Opaque host entity handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct EntityId(pub u64);
-
 /// What the host exposes. Core and extensions check capabilities instead of assuming a loader.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
@@ -42,19 +38,49 @@ pub struct Capabilities {
     pub storage: bool,
 }
 
-/// Police unit types Core can ask the host to create.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoliceRole {
-    Patrol,
-    Swat,
-    Noose,
+/// The game operations a module reaches through the SRK game table (`native`
+/// permission): the game's own natives, called by hash. Core knows nothing
+/// about what a module does with them.
+pub trait GameOps {
+    /// Call a game native by its hash: `args` are the 64-bit argument slots
+    /// (the game's script stack cells), `returns` (at most
+    /// [`srk_abi::SRK_NATIVE_MAX_RETURNS`] slots) receives the return slots.
+    /// Returns a `srk_abi::SRK_NATIVE_*` code.
+    fn native(&mut self, hash: u64, args: &[u64], returns: &mut [u64]) -> i32 {
+        let _ = (hash, args, returns);
+        srk_abi::SRK_NATIVE_UNAVAILABLE
+    }
+
+    /// The hash of the game native called `name` in the loaded build's native
+    /// map, when the host has one.
+    fn native_hash(&mut self, name: &str) -> Option<u64> {
+        let _ = name;
+        None
+    }
 }
 
-/// Player state as reported by the host each tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PlayerState {
-    pub pos: Vec3,
-    pub wanted_level: u32,
+/// The [`GameOps`] a host provides, over the [`Host`] trait.
+pub struct HostGame<'a, H: Host>(pub &'a mut H);
+
+impl<H: Host> GameOps for HostGame<'_, H> {
+    fn native(&mut self, hash: u64, args: &[u64], returns: &mut [u64]) -> i32 {
+        if hash == 0 || args.len() > srk_abi::SRK_NATIVE_MAX_ARGS as usize {
+            return srk_abi::SRK_NATIVE_INVALID;
+        }
+        for r in returns.iter_mut() {
+            *r = 0;
+        }
+        match Host::invoke_native(self.0, hash, args, returns) {
+            Ok(()) => srk_abi::SRK_NATIVE_OK,
+            Err(HostError::Unsupported(_)) => srk_abi::SRK_NATIVE_UNAVAILABLE,
+            Err(HostError::NotFound(_)) => srk_abi::SRK_NATIVE_NOT_FOUND,
+            Err(HostError::Failed(_)) => srk_abi::SRK_NATIVE_FAILED,
+        }
+    }
+
+    fn native_hash(&mut self, name: &str) -> Option<u64> {
+        Host::native_hash(self.0, name)
+    }
 }
 
 /// What the game's phone is doing, as reported by the host every tick.
@@ -123,6 +149,8 @@ pub struct GameTime {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
     Unsupported(&'static str),
+    /// The host knows no such thing (a native its map lacks, ...).
+    NotFound(String),
     Failed(String),
 }
 
@@ -130,6 +158,7 @@ impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(what) => write!(f, "unsupported by host: {what}"),
+            Self::NotFound(what) => write!(f, "not found on this host: {what}"),
             Self::Failed(msg) => write!(f, "host call failed: {msg}"),
         }
     }
@@ -146,23 +175,29 @@ pub trait Host {
     /// Capabilities the current loader can provide.
     fn capabilities(&self) -> Capabilities;
 
-    /// Current player snapshot (position and real wanted level).
-    fn player(&self) -> PlayerState;
+    /// Call a game native by hash with raw 64-bit slots: `args` are the
+    /// argument slots (at most `srk_abi::SRK_NATIVE_MAX_ARGS`), `returns`
+    /// receives the return slots (the caller zeroed it; the host fills at
+    /// most `srk_abi::SRK_NATIVE_MAX_RETURNS`). `Unsupported`: the host has
+    /// no native bridge or the call is not on the game's script thread;
+    /// `NotFound`: the loaded build has no such native; `Failed`: the call
+    /// itself failed.
+    fn invoke_native(
+        &mut self,
+        hash: u64,
+        args: &[u64],
+        returns: &mut [u64],
+    ) -> Result<(), HostError> {
+        let _ = (hash, args, returns);
+        Err(HostError::Unsupported("invoke_native"))
+    }
 
-    /// Overwrite the player's wanted level (0 clears it).
-    fn set_wanted(&mut self, level: u32) -> Result<(), HostError>;
-
-    /// Spawn a police unit on a road near `target`.
-    fn spawn_police(&mut self, role: PoliceRole, target: Vec3) -> Result<EntityId, HostError>;
-
-    /// Remove a unit created by Core.
-    fn despawn(&mut self, id: EntityId);
-
-    /// Current position of a live unit, or None if it is gone.
-    fn unit_position(&self, id: EntityId) -> Option<Vec3>;
-
-    /// Whether the unit currently has line of sight to the player at `at`.
-    fn officer_has_los(&self, id: EntityId, at: Vec3) -> bool;
+    /// The hash of the native called `name` in the host's native map, when
+    /// it has one.
+    fn native_hash(&self, name: &str) -> Option<u64> {
+        let _ = name;
+        None
+    }
 
     /// The game phone's state this tick: open flag and the normalized phone
     /// screen rectangle (used to anchor an overlay to the phone glass).
@@ -212,4 +247,77 @@ pub trait Host {
         false
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host whose native answers the test scripts: `0xDEAD` is unknown,
+    /// `0xBAD` failed, `0x00FF` unsupported, anything else returns the
+    /// argument count and 7.
+    struct StubHost;
+
+    impl Host for StubHost {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn invoke_native(
+            &mut self,
+            hash: u64,
+            args: &[u64],
+            returns: &mut [u64],
+        ) -> Result<(), HostError> {
+            match hash {
+                0xDEAD => Err(HostError::NotFound("0xDEAD".into())),
+                0xBAD => Err(HostError::Failed("0xBAD".into())),
+                0x00FF => Err(HostError::Unsupported("natives")),
+                _ => {
+                    returns[0] = args.len() as u64;
+                    returns[1] = 7;
+                    Ok(())
+                }
+            }
+        }
+        fn native_hash(&self, name: &str) -> Option<u64> {
+            (name == "A::B").then_some(0x1234)
+        }
+    }
+
+    #[test]
+    fn host_game_maps_the_hosts_answer_to_native_codes_and_zeroes_the_slots() {
+        let mut host = StubHost;
+        let mut game = HostGame(&mut host);
+        let mut returns = [9u64; 4];
+        assert_eq!(
+            game.native(0x1234, &[1, 2], &mut returns),
+            srk_abi::SRK_NATIVE_OK
+        );
+        assert_eq!(returns, [2, 7, 0, 0]);
+        assert_eq!(
+            game.native(0xDEAD, &[], &mut returns),
+            srk_abi::SRK_NATIVE_NOT_FOUND
+        );
+        assert_eq!(returns, [0, 0, 0, 0]);
+        assert_eq!(
+            game.native(0xBAD, &[], &mut returns),
+            srk_abi::SRK_NATIVE_FAILED
+        );
+        assert_eq!(
+            game.native(0x00FF, &[], &mut returns),
+            srk_abi::SRK_NATIVE_UNAVAILABLE
+        );
+        // Bad arguments never reach the host.
+        assert_eq!(
+            game.native(0, &[], &mut returns),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        let too_many = [0u64; srk_abi::SRK_NATIVE_MAX_ARGS as usize + 1];
+        assert_eq!(
+            game.native(0x1234, &too_many, &mut returns),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        assert_eq!(game.native_hash("A::B"), Some(0x1234));
+        assert_eq!(game.native_hash("C::D"), None);
+    }
 }

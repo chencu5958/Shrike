@@ -26,11 +26,17 @@ extern "C" {
 #endif
 
 #define SRK_ABI_MAJOR 1u
-#define SRK_ABI_MINOR 0u
+/* 1.1: the game table is the game's native surface only (native / native_hash),
+ * behind the native permission. */
+#define SRK_ABI_MINOR 1u
 
 /* The exported symbols a module DLL must provide. */
 #define SRK_QUERY_SYMBOL  "srk_module_query"
 #define SRK_CREATE_SYMBOL "srk_module_create"
+/* Optional second create symbol: a module that wants game operations exports
+ * srk_module_create2(host, game); Core calls it instead of srk_module_create.
+ * game may be NULL (no game access). */
+#define SRK_CREATE2_SYMBOL "srk_module_create2"
 
 /* Permission bits: what a module may ask Core for. A permission the module
  * did not declare is refused by Core (the host function returns 0 / does
@@ -40,8 +46,22 @@ extern "C" {
 #define SRK_PERM_TICK   4u /* be ticked while its app screen is up */
 #define SRK_PERM_LOG    8u /* write lines to the log */
 #define SRK_PERM_SOUND  16u /* the phone's audio: open, control, state */
+#define SRK_PERM_NATIVE 32u /* any game native the loaded build has (srk_game_api_v1) */
 #define SRK_PERM_ALL \
-    (SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND)
+    (SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND | \
+     SRK_PERM_NATIVE)
+
+/* One native call: up to 32 argument slots, 4 return slots. */
+#define SRK_NATIVE_MAX_ARGS    32u
+#define SRK_NATIVE_MAX_RETURNS 4u
+
+/* native() results. */
+#define SRK_NATIVE_OK          0
+#define SRK_NATIVE_INVALID     1 /* hash 0, argc > 32, or NULL args with argc > 0 */
+#define SRK_NATIVE_REFUSED     2 /* the module did not declare the native permission */
+#define SRK_NATIVE_UNAVAILABLE 3 /* no game access, no native bridge, or not on the script thread */
+#define SRK_NATIVE_NOT_FOUND   4 /* the loaded build has no native with this hash */
+#define SRK_NATIVE_FAILED      5 /* the game's call failed */
 
 /* sound_control ops. */
 #define SRK_SOUND_PAUSE  0u
@@ -103,6 +123,32 @@ typedef struct srk_host_api_v1 {
     void (*sound_state)(void *ctx, int32_t *playing, double *position, double *duration);
 } srk_host_api_v1;
 
+/* The game's native surface: the only thing Core gives a module that declares
+ * the native permission (srk_module_create2). Core knows nothing about what a
+ * module does with the game: the module calls the game's own natives itself,
+ * by hash. ctx is the same call context as the host table's. The table only
+ * ever grows by appending. sizeof == 40. */
+typedef struct srk_game_api_v1 {
+    uint32_t size;      /* sizeof(srk_game_api_v1) */
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    void *ctx;          /* opaque: pass it back to every function below */
+
+    /* native permission. Call the game native `hash` on the game's script
+     * thread. args[0..argc] and returns[0..SRK_NATIVE_MAX_RETURNS] are 64-bit
+     * slots: u64 / i64 / u32 / i32 / bool / f32 (bits in the low 32) take one
+     * slot, a 16-byte entity handle (lo, hi) and a Vec3 (bits(x) | bits(y)<<32,
+     * bits(z)) two, a pointer to module-owned memory one. `returns` is zeroed
+     * first and may be NULL. Returns SRK_NATIVE_OK or a SRK_NATIVE_* error. */
+    int32_t (*native)(void *ctx, uint64_t hash, const uint64_t *args, uint32_t argc,
+                      uint64_t *returns);
+    /* native permission. The hash of the native called `name` in the loaded
+     * build's native map ("PLAYER::GET_PLAYER_PED", exact spelling); 0 when
+     * the build has no such native. */
+    uint64_t (*native_hash)(void *ctx, const uint8_t *name, size_t name_len);
+} srk_game_api_v1;
+
+
 /* What Core gets from srk_module_create. Owned by the module (static or
  * heap, freed by destroy); the strings in it stay valid while the module is
  * loaded. sizeof == 48. */
@@ -124,6 +170,8 @@ typedef struct srk_module_v1 {
 
 typedef int32_t (*srk_query_fn)(srk_module_info *out);
 typedef srk_module_v1 *(*srk_create_fn)(const srk_host_api_v1 *host);
+typedef srk_module_v1 *(*srk_create2_fn)(const srk_host_api_v1 *host,
+                                         const srk_game_api_v1 *game);
 
 /* A module exports exactly these two symbols:
  *
@@ -135,6 +183,9 @@ typedef srk_module_v1 *(*srk_create_fn)(const srk_host_api_v1 *host);
  *
  *   SRK_EXPORT int32_t srk_module_query(srk_module_info *out);   // 0 on success
  *   SRK_EXPORT srk_module_v1 *srk_module_create(const srk_host_api_v1 *host);
+ *   // optional: with the game table (game may be NULL)
+ *   SRK_EXPORT srk_module_v1 *srk_module_create2(const srk_host_api_v1 *host,
+ *                                                const srk_game_api_v1 *game);
  */
 
 #ifdef __cplusplus

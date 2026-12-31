@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use srk_abi::*;
 
-use super::ffi::{HostState, host_api};
+use super::ffi::{HostState, game_api, host_api};
 use super::manifest::Audit;
 use super::{SrkContext, SrkModule, SrkPermission};
 
@@ -34,6 +34,8 @@ pub struct DllModule {
     /// The table the DLL was created with; it points at `state`, so it must
     /// outlive the instance.
     _host: Box<SrkHostApiV1>,
+    /// The game table the DLL was created with (same `ctx` as `_host`).
+    _game: Box<SrkGameApiV1>,
 }
 
 // SAFETY: the raw pointers only lead to the loaded DLL and to `state`, and
@@ -154,12 +156,26 @@ impl DllModule {
         }
         let state = Box::new(HostState::new());
         let host = Box::new(host_api(&state));
-        let create_ptr = unsafe {
-            GetProcAddress(hmodule, PCSTR::from_raw(c"srk_module_create".as_ptr().cast()))
-        }
-        .ok_or_else(|| format!("the DLL does not export {CREATE_SYMBOL}"))?;
-        let create: SrkCreateFn = unsafe { std::mem::transmute(create_ptr) };
-        let api = create(&*host as *const SrkHostApiV1);
+        let game = Box::new(game_api(&state));
+        // A module that exports the second create symbol gets the game table
+        // as well; one that does not is created the old way.
+        let create2 = unsafe {
+            GetProcAddress(hmodule, PCSTR::from_raw(c"srk_module_create2".as_ptr().cast()))
+        };
+        let api = match create2 {
+            Some(ptr) => {
+                let create: SrkCreate2Fn = unsafe { std::mem::transmute(ptr) };
+                create(&*host as *const SrkHostApiV1, &*game as *const SrkGameApiV1)
+            }
+            None => {
+                let create_ptr = unsafe {
+                    GetProcAddress(hmodule, PCSTR::from_raw(c"srk_module_create".as_ptr().cast()))
+                }
+                .ok_or_else(|| format!("the DLL does not export {CREATE_SYMBOL}"))?;
+                let create: SrkCreateFn = unsafe { std::mem::transmute(create_ptr) };
+                create(&*host as *const SrkHostApiV1)
+            }
+        };
         if api.is_null() {
             return Err(format!("{CREATE_SYMBOL} returned no instance"));
         }
@@ -187,6 +203,7 @@ impl DllModule {
             api,
             state,
             _host: host,
+            _game: game,
         })
     }
 

@@ -136,6 +136,10 @@ struct Shared {
     open_urls: Vec<String>,
     /// Per-extension health: consecutive failures, degraded flag.
     health: std::collections::HashMap<String, ExtHealth>,
+    /// The game operations of the tick in progress (`None` outside a tick,
+    /// or when the host has no game access): set around `tick` /
+    /// `phone_tick` so `__shrike_srk_call` can hand them to a module.
+    game: Option<*mut (dyn crate::api::GameOps + 'static)>,
     /// True when the phone app's draw failed this tick (the last good frame
     /// is put back on the glass instead of a half-drawn one).
     draw_failed: bool,
@@ -386,6 +390,15 @@ impl ExtRuntime {
         let mut s = self.shared.borrow_mut();
         s.deadline = None;
         s.started = None;
+        s.game = None;
+    }
+
+    /// Publish the game operations for the entry into JS that is about to
+    /// start (`end` clears them).
+    fn set_game(&self, game: Option<&mut dyn crate::api::GameOps>) {
+        // SAFETY: the lifetime is erased only; the pointer is dereferenced
+        // within the tick / phone tick that set it (cleared by `end`).
+        self.shared.borrow_mut().game = game.map(|g| unsafe { std::mem::transmute::<&mut dyn crate::api::GameOps, *mut (dyn crate::api::GameOps + 'static)>(g) });
     }
 
     /// Evaluate an extension bundle. Errors are returned, not thrown.
@@ -432,6 +445,17 @@ impl ExtRuntime {
     /// (span `ext:<name>`) and `shrike.profile` spans nested inside it are
     /// recorded as well.
     pub fn tick(&self, dt: f64) -> TickOutcome {
+        self.tick_with(dt, None)
+    }
+
+    /// [`Self::tick`] with the host's game operations (handed to modules that
+    /// declare the `game` permission).
+    pub fn tick_with(
+        &self,
+        dt: f64,
+        game: Option<&mut dyn crate::api::GameOps>,
+    ) -> TickOutcome {
+        self.set_game(game);
         self.begin();
         let result = self.ctx.with(|ctx| -> rquickjs::Result<()> {
             refresh_stack_top(&ctx);
@@ -482,6 +506,12 @@ impl ExtRuntime {
     /// ui ops of the extensions go to the phone display's frame. Returns true
     /// when the call went through.
     pub fn phone_tick(&self) -> bool {
+        self.phone_tick_with(None)
+    }
+
+    /// [`Self::phone_tick`] with the host's game operations.
+    pub fn phone_tick_with(&self, game: Option<&mut dyn crate::api::GameOps>) -> bool {
+        self.set_game(game);
         self.begin();
         self.shared.borrow_mut().draw_failed = false;
         // While the draw callbacks run the ui ops go to the phone's glass.

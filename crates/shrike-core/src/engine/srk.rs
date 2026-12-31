@@ -140,6 +140,7 @@ impl<H: Host> Engine<H> {
     pub(super) fn srk_tick(&mut self, dt: f64) {
         let active = self.phone.active();
         let mut logs = Vec::new();
+        let mut game = crate::api::HostGame(&mut self.host);
         {
             let mut reg = self.srk.lock().unwrap_or_else(|e| e.into_inner());
             reg.tick(
@@ -149,6 +150,7 @@ impl<H: Host> Engine<H> {
                 &self.phone,
                 &self.ui,
                 self.now,
+                Some(&mut game),
                 &mut logs,
             );
         }

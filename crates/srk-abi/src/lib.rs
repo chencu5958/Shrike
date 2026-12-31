@@ -23,11 +23,17 @@
 use std::ffi::c_void;
 
 pub const SRK_ABI_MAJOR: u32 = 1;
-pub const SRK_ABI_MINOR: u32 = 0;
+/// 1.1: the game table ([`SrkGameApiV1`]) is the game's native surface only
+/// (`native` / `native_hash`), behind the `native` permission.
+pub const SRK_ABI_MINOR: u32 = 1;
 
 /// The exported symbols a module DLL must provide.
 pub const QUERY_SYMBOL: &str = "srk_module_query";
 pub const CREATE_SYMBOL: &str = "srk_module_create";
+/// The optional second create symbol: a module that wants the game's natives
+/// exports `srk_module_create2(host, game)`, and Core calls it instead of
+/// [`CREATE_SYMBOL`] when it does. `game` may be null (no game access).
+pub const CREATE2_SYMBOL: &str = "srk_module_create2";
 
 /// Permission bits: what a module may ask Core for. A permission the module
 /// did not declare is refused by Core (the host function returns 0 / the
@@ -37,8 +43,32 @@ pub const SRK_PERM_INPUT: u32 = 1 << 1;
 pub const SRK_PERM_TICK: u32 = 1 << 2;
 pub const SRK_PERM_LOG: u32 = 1 << 3;
 pub const SRK_PERM_SOUND: u32 = 1 << 4;
+/// The game's native surface through [`SrkGameApiV1::native`] and
+/// [`SrkGameApiV1::native_hash`]: any native the loaded build's map has.
+pub const SRK_PERM_NATIVE: u32 = 1 << 5;
 /// Every permission there is (what a manifest may grant).
-pub const SRK_PERM_ALL: u32 = SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND;
+pub const SRK_PERM_ALL: u32 =
+    SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND | SRK_PERM_NATIVE;
+
+/// The most argument slots one native call takes.
+pub const SRK_NATIVE_MAX_ARGS: u32 = 32;
+/// How many return slots [`SrkGameApiV1::native`] writes.
+pub const SRK_NATIVE_MAX_RETURNS: u32 = 4;
+
+/// [`SrkGameApiV1::native`] results.
+pub const SRK_NATIVE_OK: i32 = 0;
+/// Bad call: hash 0, more than [`SRK_NATIVE_MAX_ARGS`] slots, or a null
+/// `args` with a non-zero count.
+pub const SRK_NATIVE_INVALID: i32 = 1;
+/// The module did not declare the `native` permission (logged once).
+pub const SRK_NATIVE_REFUSED: i32 = 2;
+/// The host has no game access, no native bridge, or the call is not on the
+/// game's script thread.
+pub const SRK_NATIVE_UNAVAILABLE: i32 = 3;
+/// The loaded build has no native with this hash.
+pub const SRK_NATIVE_NOT_FOUND: i32 = 4;
+/// The game's call failed.
+pub const SRK_NATIVE_FAILED: i32 = 5;
 
 /// `host.sound_control` ops.
 pub const SRK_SOUND_PAUSE: u32 = 0;
@@ -169,6 +199,182 @@ pub struct SrkHostApiV1 {
     >,
 }
 
+/// The game's native surface: the only thing Core gives a module that
+/// declares the `native` permission (`srk_module_create2`). Core knows
+/// nothing about what a module does with the game — the module calls the
+/// game's own natives itself, by hash. `ctx` is the same call context as the
+/// host table's.
+///
+/// The table is size-tagged and only ever grows by appending.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SrkGameApiV1 {
+    /// `size_of::<SrkGameApiV1>()`.
+    pub size: u32,
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    /// Opaque: pass it back to every function below.
+    pub ctx: *mut c_void,
+    /// Call the game native `hash` on the game's script thread (needs
+    /// `native`). `args` are `argc` 64-bit slots; `returns` is room for
+    /// [`SRK_NATIVE_MAX_RETURNS`] slots (zeroed first, may be null).
+    /// Slot encoding: `u64` / `i64` / `u32` / `i32` / `bool` / `f32` (the
+    /// bits in the low 32) take one slot, a 16-byte entity handle (`lo`,
+    /// then `hi`) and a `Vec3` (`bits(x) | bits(y) << 32`, then `bits(z)`)
+    /// two, a pointer to memory the module owns for the duration of the
+    /// call one. Returns [`SRK_NATIVE_OK`] or a `SRK_NATIVE_*` error.
+    pub native: Option<
+        extern "C" fn(
+            ctx: *mut c_void,
+            hash: u64,
+            args: *const u64,
+            argc: u32,
+            returns: *mut u64,
+        ) -> i32,
+    >,
+    /// The hash of the native called `name` in the loaded build's native map
+    /// (`"PLAYER::GET_PLAYER_PED"`, exact spelling); 0 when the build has no
+    /// such native (needs `native`).
+    pub native_hash:
+        Option<extern "C" fn(ctx: *mut c_void, name: *const u8, name_len: usize) -> u64>,
+}
+
+/// The argument slots of one [`SrkGameApiV1::native`] call, packed the way
+/// the game's script stack holds them. A push past [`SRK_NATIVE_MAX_ARGS`]
+/// is dropped.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeArgs {
+    slots: [u64; SRK_NATIVE_MAX_ARGS as usize],
+    len: usize,
+}
+
+impl Default for NativeArgs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeArgs {
+    pub const fn new() -> Self {
+        Self {
+            slots: [0; SRK_NATIVE_MAX_ARGS as usize],
+            len: 0,
+        }
+    }
+
+    fn push(mut self, slot: u64) -> Self {
+        if self.len < self.slots.len() {
+            self.slots[self.len] = slot;
+            self.len += 1;
+        }
+        self
+    }
+
+    pub fn u64(self, v: u64) -> Self {
+        self.push(v)
+    }
+
+    pub fn u32(self, v: u32) -> Self {
+        self.push(u64::from(v))
+    }
+
+    pub fn i32(self, v: i32) -> Self {
+        self.push(v as u32 as u64)
+    }
+
+    pub fn bool(self, v: bool) -> Self {
+        self.push(u64::from(v))
+    }
+
+    /// One slot: the IEEE-754 bits in the low 32.
+    pub fn f32(self, v: f32) -> Self {
+        self.push(u64::from(v.to_bits()))
+    }
+
+    /// Two slots: `bits(x) | bits(y) << 32`, then `bits(z)`.
+    pub fn vec3(self, x: f32, y: f32, z: f32) -> Self {
+        let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        self.push(xy).push(u64::from(z.to_bits()))
+    }
+
+    /// One slot: a pointer to memory the module owns for the whole call.
+    pub fn ptr(self, p: *const u8) -> Self {
+        self.push(p as usize as u64)
+    }
+
+    /// Two slots: a 16-byte entity handle, `lo` then `hi`.
+    pub fn handle(self, lo: u64, hi: u64) -> Self {
+        self.push(lo).push(hi)
+    }
+
+    pub fn slots(&self) -> &[u64] {
+        &self.slots[..self.len]
+    }
+}
+
+/// What a native returned: the [`SRK_NATIVE_MAX_RETURNS`] slots
+/// [`SrkGameApiV1::native`] filled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeResult {
+    slots: [u64; SRK_NATIVE_MAX_RETURNS as usize],
+}
+
+impl NativeResult {
+    /// The result of a call that wrote `slots` (missing slots read as 0).
+    pub fn from_slots(slots: &[u64]) -> Self {
+        let mut out = Self::default();
+        for (to, from) in out.slots.iter_mut().zip(slots) {
+            *to = *from;
+        }
+        out
+    }
+
+    pub fn i32(&self) -> i32 {
+        self.slots[0] as u32 as i32
+    }
+
+    pub fn u32(&self) -> u32 {
+        self.slots[0] as u32
+    }
+
+    pub fn u64(&self) -> u64 {
+        self.slots[0]
+    }
+
+    pub fn bool(&self) -> bool {
+        self.slots[0] as u32 != 0
+    }
+
+    pub fn f32(&self) -> f32 {
+        f32::from_bits(self.slots[0] as u32)
+    }
+
+    /// The two slots of a `Vec3` return.
+    pub fn vec3(&self) -> (f32, f32, f32) {
+        let xy = self.slots[0];
+        (
+            f32::from_bits(xy as u32),
+            f32::from_bits((xy >> 32) as u32),
+            f32::from_bits(self.slots[1] as u32),
+        )
+    }
+
+    /// The two slots of a 16-byte entity handle return.
+    pub fn handle(&self) -> (u64, u64) {
+        self.handle_at(0)
+    }
+
+    /// The handle starting at slot `at` (`lo`, then `hi`): a native that
+    /// returns a value before its handle (`VISE::_CREATE_RESULT`). `(0, 0)`
+    /// when the handle would run past the last slot.
+    pub fn handle_at(&self, at: usize) -> (u64, u64) {
+        if at + 1 >= self.slots.len() {
+            return (0, 0);
+        }
+        (self.slots[at], self.slots[at + 1])
+    }
+}
+
 /// What Core gets from `srk_module_create`. Owned by the module (static or
 /// heap, freed by `destroy`); the strings in it stay valid while the module
 /// is loaded.
@@ -204,3 +410,92 @@ pub type SrkQueryFn = extern "C" fn(out: *mut SrkModuleInfo) -> i32;
 /// `srk_module_v1* srk_module_create(const srk_host_api_v1* host)`: create the
 /// instance and return its vtable, or null when it cannot start.
 pub type SrkCreateFn = extern "C" fn(host: *const SrkHostApiV1) -> *mut SrkModuleV1;
+
+/// `srk_module_v1* srk_module_create2(const srk_host_api_v1* host, const srk_game_api_v1* game)`:
+/// the same, plus the game table (`game` may be null: no game access).
+pub type SrkCreate2Fn =
+    extern "C" fn(host: *const SrkHostApiV1, game: *const SrkGameApiV1) -> *mut SrkModuleV1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_args_pack_the_slot_encoding() {
+        let p = [0u8; 4];
+        let args = NativeArgs::new()
+            .u32(0xDEAD_BEEF)
+            .i32(-2)
+            .bool(true)
+            .f32(1.5)
+            .vec3(1.0, -2.0, 3.5)
+            .ptr(p.as_ptr())
+            .handle(0x11, 0x22)
+            .u64(u64::MAX);
+        assert_eq!(
+            args.slots(),
+            &[
+                0xDEAD_BEEF,
+                (-2i32) as u32 as u64,
+                1,
+                u64::from(1.5f32.to_bits()),
+                u64::from(1.0f32.to_bits()) | (u64::from((-2.0f32).to_bits()) << 32),
+                u64::from(3.5f32.to_bits()),
+                p.as_ptr() as usize as u64,
+                0x11,
+                0x22,
+                u64::MAX,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_push_past_the_capacity_is_dropped() {
+        let mut args = NativeArgs::new();
+        for i in 0..(SRK_NATIVE_MAX_ARGS + 5) {
+            args = args.u64(u64::from(i));
+        }
+        assert_eq!(args.slots().len(), SRK_NATIVE_MAX_ARGS as usize);
+        assert_eq!(args.slots()[SRK_NATIVE_MAX_ARGS as usize - 1], u64::from(SRK_NATIVE_MAX_ARGS - 1));
+    }
+
+    #[test]
+    fn native_result_decodes_each_slot_type() {
+        let r = NativeResult::from_slots(&[u32::from(0.25f32.to_bits()).into(), 0, 9, 9]);
+        assert_eq!(r.f32(), 0.25);
+        let r = NativeResult::from_slots(&[(-5i32) as u32 as u64]);
+        assert_eq!(r.i32(), -5);
+        let r = NativeResult::from_slots(&[0xFFFF_FFFF]);
+        assert!(r.bool());
+        assert_eq!(r.u32(), 0xFFFF_FFFF);
+        let xy = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
+        let r = NativeResult::from_slots(&[xy, u64::from(3.0f32.to_bits())]);
+        assert_eq!(r.vec3(), (1.0, 2.0, 3.0));
+        let r = NativeResult::from_slots(&[7, 8]);
+        assert_eq!(r.handle(), (7, 8));
+        let r = NativeResult::from_slots(&[2, 7, 8, 0]);
+        assert_eq!(r.i32(), 2);
+        assert_eq!(r.handle_at(1), (7, 8));
+        assert_eq!(r.handle_at(3), (0, 0));
+        // Missing slots read as 0.
+        assert_eq!(NativeResult::from_slots(&[1]).handle(), (1, 0));
+    }
+
+    #[test]
+    fn the_permission_bits_are_distinct_and_all_in_the_mask() {
+        let bits = [
+            SRK_PERM_SCREEN,
+            SRK_PERM_INPUT,
+            SRK_PERM_TICK,
+            SRK_PERM_LOG,
+            SRK_PERM_SOUND,
+            SRK_PERM_NATIVE,
+        ];
+        for (i, a) in bits.iter().enumerate() {
+            assert!(SRK_PERM_ALL & a == *a);
+            for b in &bits[i + 1..] {
+                assert_eq!(a & b, 0);
+            }
+        }
+    }
+}

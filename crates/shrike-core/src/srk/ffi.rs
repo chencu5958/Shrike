@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use srk_abi::{
     SRK_ABI_MAJOR, SRK_ABI_MINOR, SRK_SOUND_CLOSE, SRK_SOUND_PAUSE, SRK_SOUND_RESUME,
-    SRK_SOUND_STOP, SRK_SOUND_TOGGLE, SrkHostApiV1,
+    SRK_SOUND_STOP, SRK_SOUND_TOGGLE, SRK_NATIVE_INVALID, SRK_NATIVE_MAX_ARGS,
+    SRK_NATIVE_MAX_RETURNS, SRK_NATIVE_UNAVAILABLE, SrkGameApiV1, SrkHostApiV1,
 };
 
 use super::{SoundOp, SrkContext};
@@ -210,4 +211,52 @@ extern "C" fn host_sound_state(
             *duration = dur;
         }
     }
+}
+
+/// The game table for a module whose state is `state`: the same `ctx` as the
+/// host table, so every function reads the context of the call in progress.
+/// The table is the game's native surface only (`native` / `native_hash`),
+/// each call gated by the module's `native` permission.
+pub fn game_api(state: &HostState) -> SrkGameApiV1 {
+    SrkGameApiV1 {
+        size: std::mem::size_of::<SrkGameApiV1>() as u32,
+        abi_major: SRK_ABI_MAJOR,
+        abi_minor: SRK_ABI_MINOR,
+        ctx: state as *const HostState as *mut c_void,
+        native: Some(game_native),
+        native_hash: Some(game_native_hash),
+    }
+}
+
+extern "C" fn game_native(
+    host: *mut c_void,
+    hash: u64,
+    args: *const u64,
+    argc: u32,
+    returns: *mut u64,
+) -> i32 {
+    if argc > SRK_NATIVE_MAX_ARGS || (argc > 0 && args.is_null()) {
+        return SRK_NATIVE_INVALID;
+    }
+    let args: &[u64] = if argc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(args, argc as usize) }
+    };
+    let mut out = [0u64; SRK_NATIVE_MAX_RETURNS as usize];
+    let status = with(host, |ctx| ctx.game_native(hash, args, &mut out))
+        .unwrap_or(SRK_NATIVE_UNAVAILABLE);
+    if !returns.is_null() {
+        for (i, slot) in out.iter().enumerate() {
+            unsafe { returns.add(i).write(*slot) };
+        }
+    }
+    status
+}
+
+extern "C" fn game_native_hash(host: *mut c_void, name: *const u8, name_len: usize) -> u64 {
+    let Some(name) = (unsafe { view(name, name_len) }) else {
+        return 0;
+    };
+    with(host, |ctx| ctx.game_native_hash(name).unwrap_or(0)).unwrap_or(0)
 }

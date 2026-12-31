@@ -19,7 +19,10 @@
 //! the module is, `srk_module_create` builds the instance Core calls.
 
 pub mod core;
+mod link;
 mod module;
+mod natives;
+mod world;
 
 pub use core::{CallState, Dispatch, Status, Unit};
 pub use module::{APP, DispatchModule, FUNCTIONS, ID, PERMISSIONS};
@@ -98,6 +101,20 @@ pub extern "C" fn srk_module_query(out: *mut SrkModuleInfo) -> i32 {
 /// instance, or null when the host is not something this module understands.
 #[unsafe(no_mangle)]
 pub extern "C" fn srk_module_create(host: *const SrkHostApiV1) -> *mut SrkModuleV1 {
+    create(host, std::ptr::null())
+}
+
+/// `srk_module_v1* srk_module_create2(const srk_host_api_v1* host, const srk_game_api_v1* game)`:
+/// the same, plus the host's game table (`game` may be null: no game access).
+#[unsafe(no_mangle)]
+pub extern "C" fn srk_module_create2(
+    host: *const SrkHostApiV1,
+    game: *const SrkGameApiV1,
+) -> *mut SrkModuleV1 {
+    create(host, game)
+}
+
+fn create(host: *const SrkHostApiV1, game: *const SrkGameApiV1) -> *mut SrkModuleV1 {
     if host.is_null() {
         return std::ptr::null_mut();
     }
@@ -105,7 +122,7 @@ pub extern "C" fn srk_module_create(host: *const SrkHostApiV1) -> *mut SrkModule
     if host.size < std::mem::size_of::<SrkHostApiV1>() as u32 || host.abi_major != SRK_ABI_MAJOR {
         return std::ptr::null_mut();
     }
-    let instance = Box::into_raw(Box::new(DispatchModule::new(host)));
+    let instance = Box::into_raw(Box::new(DispatchModule::new(host, game)));
     let api = SrkModuleV1 {
         size: std::mem::size_of::<SrkModuleV1>() as u32,
         abi_major: SRK_ABI_MAJOR,

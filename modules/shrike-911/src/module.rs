@@ -25,6 +25,7 @@
 use srk_abi::*;
 
 use crate::core::{Dispatch, Incident};
+use crate::link::Bridge;
 use shrike_common::json::{self, Json};
 
 /// The id: the JS namespace is `shrike.srk["shrike-911"]`.
@@ -36,9 +37,11 @@ pub const FUNCTIONS: [&str; 9] = [
     "state", "dial", "choose", "hangup", "dispatch", "set", "reset", "advance", "report",
 ];
 /// The permissions the module declares (`srk_abi::SRK_PERM_*`); `srk.json`
-/// must say the same or Core refuses to load it. The core only writes log
-/// lines: the app draws the screen and drives the clock.
-pub const PERMISSIONS: u32 = SRK_PERM_LOG;
+/// must say the same or Core refuses to load it. The core writes log lines
+/// and, when the host has a native bridge, drives the game itself through
+/// the game's natives (`native`); the app draws the screen and drives the
+/// clock.
+pub const PERMISSIONS: u32 = SRK_PERM_LOG | SRK_PERM_NATIVE;
 
 /// The 911 dispatch module.
 pub struct DispatchModule {
@@ -59,10 +62,16 @@ fn parse_array(args: &str) -> Vec<Json> {
 }
 
 impl DispatchModule {
-    pub fn new(host: SrkHostApiV1) -> Self {
+    /// `game` is the host's game table (`srk_game_api_v1`), or null when
+    /// there is none: the core then runs as a pure model (ETA timers).
+    pub fn new(host: SrkHostApiV1, game: *const SrkGameApiV1) -> Self {
+        let mut core = Dispatch::new();
+        if let Some(bridge) = Bridge::new(game, &host) {
+            core.set_host(Some(Box::new(bridge)));
+        }
         Self {
             host,
-            core: Dispatch::new(),
+            core,
             reply: Vec::new(),
         }
     }
@@ -163,7 +172,7 @@ mod tests {
         host.size = std::mem::size_of::<SrkHostApiV1>() as u32;
         host.abi_major = SRK_ABI_MAJOR;
         host.abi_minor = SRK_ABI_MINOR;
-        DispatchModule::new(host)
+        DispatchModule::new(host, std::ptr::null())
     }
 
     fn reply(m: &mut DispatchModule, func: &str, args: &str) -> String {
@@ -275,5 +284,85 @@ mod tests {
         let a = reply(&mut m, "state", "[]");
         let b = reply(&mut m, "state", "[]");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn the_game_table_is_used_for_spawns() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn native(
+            _ctx: *mut std::ffi::c_void,
+            _hash: u64,
+            _args: *const u64,
+            _argc: u32,
+            _returns: *mut u64,
+        ) -> i32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            SRK_NATIVE_UNAVAILABLE
+        }
+        let mut host: SrkHostApiV1 = unsafe { std::mem::zeroed() };
+        host.size = std::mem::size_of::<SrkHostApiV1>() as u32;
+        host.abi_major = SRK_ABI_MAJOR;
+        host.abi_minor = SRK_ABI_MINOR;
+        let game = SrkGameApiV1 {
+            size: std::mem::size_of::<SrkGameApiV1>() as u32,
+            abi_major: SRK_ABI_MAJOR,
+            abi_minor: SRK_ABI_MINOR,
+            ctx: std::ptr::null_mut(),
+            native: Some(native),
+            native_hash: None,
+        };
+        let mut m = DispatchModule::new(host, &game as *const SrkGameApiV1);
+        let v = json::parse(&reply(&mut m, "dispatch", "[\"wp\"]")).unwrap();
+        // The core asked the game, through the table, where the waypoint is.
+        assert!(CALLS.load(Ordering::Relaxed) >= 1, "the game table was used");
+        let scenes = match v.get("scenes") {
+            Some(Json::Array(items)) => items,
+            _ => panic!("scenes"),
+        };
+        let units = match scenes[1].get("units") {
+            Some(Json::Array(items)) => items,
+            _ => panic!("units"),
+        };
+        assert!(units.iter().any(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 13")));
+
+        // The exported create2 hands the same table to the module.
+        let api = crate::srk_module_create2(&host, &game as *const SrkGameApiV1);
+        assert!(!api.is_null());
+        let api_ref = unsafe { &*api };
+        assert_eq!(api_ref.size, std::mem::size_of::<SrkModuleV1>() as u32);
+        if let Some(destroy) = api_ref.destroy {
+            destroy(api_ref.instance);
+        }
+    }
+
+    #[test]
+    fn a_game_table_that_ends_before_native_hash_still_serves_the_module() {
+        // A host built against the ABI before `native_hash` was appended
+        // reports the shorter size.
+        let zeroed: SrkGameApiV1 = unsafe { std::mem::zeroed() };
+        let base = (std::mem::offset_of!(SrkGameApiV1, native_hash)
+            + std::mem::size_of_val(&zeroed.native_hash)) as u32
+            - std::mem::size_of_val(&zeroed.native_hash) as u32;
+        let table = SrkGameApiV1 {
+            size: base,
+            abi_major: SRK_ABI_MAJOR,
+            abi_minor: 0,
+            ctx: std::ptr::null_mut(),
+            native: None,
+            native_hash: None,
+        };
+        let mut host: SrkHostApiV1 = unsafe { std::mem::zeroed() };
+        host.size = std::mem::size_of::<SrkHostApiV1>() as u32;
+        host.abi_major = SRK_ABI_MAJOR;
+        host.abi_minor = SRK_ABI_MINOR;
+        assert!(crate::link::Bridge::new(&table as *const SrkGameApiV1, &host).is_some());
+
+        // A table shorter than that, or of another ABI, is refused.
+        let short = SrkGameApiV1 { size: 24, ..table };
+        assert!(crate::link::Bridge::new(&short as *const SrkGameApiV1, &host).is_none());
+        let other = SrkGameApiV1 { abi_major: 2, ..table };
+        assert!(crate::link::Bridge::new(&other as *const SrkGameApiV1, &host).is_none());
+        assert!(crate::link::Bridge::new(std::ptr::null(), &host).is_none());
     }
 }

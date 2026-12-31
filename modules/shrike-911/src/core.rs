@@ -76,6 +76,50 @@ pub const MAX_FIRE: u8 = 3;
 /// Highest wanted level.
 pub const MAX_WANTED: u8 = 5;
 
+/// A unit counts as on scene once it is this close to its target (metres).
+pub const ARRIVE_M: f32 = 22.0;
+
+/// What a unit is sent to do, as the `flags` a spawn carries (the module's
+/// own bits: the game side reads them when the unit reaches the scene).
+pub const FLAG_ASSAULT: u32 = 1 << 0;
+pub const FLAG_KNEEL: u32 = 1 << 1;
+pub const FLAG_HOSE: u32 = 1 << 2;
+pub const FLAG_CANNON: u32 = 1 << 3;
+pub const FLAG_TOW_FIXED: u32 = 1 << 4;
+pub const FLAG_COAST_GUARD: u32 = 1 << 5;
+
+/// The game operations the dispatch core can use when the host has them (the
+/// SRK game table, or a fake in tests). Without one the core is a pure model:
+/// units arrive on their ETA timers.
+pub trait GameHost {
+    /// Where a scene is: `0` = the player, `1` = the map waypoint.
+    fn target(&mut self, scene: u32) -> Option<[f32; 3]>;
+    /// The player's position and wanted level.
+    fn player(&mut self) -> Option<([f32; 3], u8)>;
+    /// Set the player's wanted level (0..=5). True when it applied.
+    fn set_wanted(&mut self, stars: u8) -> bool;
+    /// Spawn a unit: `kind` = index into [`ROLES`], `scene` = 0 / 1,
+    /// `flags` = the `FLAG_*` bits. The entity id, or `None`.
+    fn spawn(&mut self, kind: u32, scene: u32, flags: u32) -> Option<u64>;
+    /// Remove a unit created by [`Self::spawn`].
+    fn despawn(&mut self, entity: u64);
+    /// A unit's current position.
+    fn unit_position(&mut self, entity: u64) -> Option<[f32; 3]>;
+    /// A unit's state: `0` on the way, `1` on scene, `2` gone.
+    fn unit_state(&mut self, entity: u64) -> Option<u8>;
+    /// Let the game side run for `dt` seconds: resolve the spawn requests in
+    /// flight and watch the units on the road. A host with no game of its
+    /// own (the tests' fake) does nothing.
+    fn tick(&mut self, _dt: f64) {}
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// What happened at a scene. The app reports it and the core turns it into a
 /// dispatch: the settings decide whether a unit is sent and the tier decides
 /// how far the response escalates.
@@ -160,6 +204,9 @@ pub struct Unit {
     pub total: f64,
     /// Metres to the scene (the app's "240 m").
     pub dist: f64,
+    /// The host's entity for this unit (`None` without game access, or when
+    /// the spawn failed: the unit then lives in the model only).
+    pub entity: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,7 +270,6 @@ pub struct Call {
 }
 
 /// The dispatch core.
-#[derive(Clone, Debug)]
 pub struct Dispatch {
     scenes: Vec<Scene>,
     call: Call,
@@ -244,6 +290,8 @@ pub struct Dispatch {
     acc: f64,
     /// Seconds simulated so far.
     clock: f64,
+    /// The host's game operations (`None`: pure model, ETA timers).
+    host: Option<Box<dyn GameHost>>,
 }
 
 fn unit(id: u32, role: &'static str, name: &str, status: Status, eta: f64, total: f64, dist: f64) -> Unit {
@@ -255,6 +303,7 @@ fn unit(id: u32, role: &'static str, name: &str, status: Status, eta: f64, total
         eta,
         total,
         dist,
+        entity: None,
     }
 }
 
@@ -329,6 +378,7 @@ impl Dispatch {
             wanted: 0,
             acc: 0.0,
             clock: 0.0,
+            host: None,
         }
     }
 
@@ -352,6 +402,49 @@ impl Dispatch {
     /// The player's wanted level.
     pub fn wanted(&self) -> u8 {
         self.wanted
+    }
+
+    /// Give the core a host to spawn units on and read the world from.
+    /// `None` puts it back to the pure model.
+    pub fn set_host(&mut self, host: Option<Box<dyn GameHost>>) {
+        self.host = host;
+    }
+
+    /// Whether the core has a host (game access).
+    pub fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The behaviour bits a spawn carries.
+    fn flags(&self) -> u32 {
+        let mut flags = 0;
+        if self.setting("assault") {
+            flags |= FLAG_ASSAULT;
+        }
+        if self.setting("kneel") {
+            flags |= FLAG_KNEEL;
+        }
+        if self.setting("hose") {
+            flags |= FLAG_HOSE;
+        }
+        if self.setting("cannon") {
+            flags |= FLAG_CANNON;
+        }
+        if self.setting("tow_fixed") {
+            flags |= FLAG_TOW_FIXED;
+        }
+        if self.setting("coast_guard") {
+            flags |= FLAG_COAST_GUARD;
+        }
+        flags
+    }
+
+    /// Write the wanted level to the host (when there is one).
+    fn sync_wanted(&mut self) {
+        let stars = self.wanted;
+        if let Some(host) = self.host.as_deref_mut() {
+            host.set_wanted(stars);
+        }
     }
 
     /// The scene with this id.
@@ -473,8 +566,22 @@ impl Dispatch {
         };
         let id = self.next_id;
         self.next_id += 1;
-        let scene = &mut self.scenes[index];
-        scene.units.push(unit(id, role, &name, Status::Enroute, eta, total, 240.0));
+        let sid = if self.scenes[index].waypoint { 1 } else { 0 };
+        let flags = self.flags();
+        self.scenes[index].units.push(unit(id, role, &name, Status::Enroute, eta, total, 240.0));
+        // The host spawns the real unit, when it has game access. A failed
+        // spawn leaves the unit in the model (ETA timer).
+        if let Some(kind) = ROLES.iter().position(|r| *r == role) {
+            let entity = self
+                .host
+                .as_deref_mut()
+                .and_then(|host| host.spawn(kind as u32, sid, flags));
+            if let Some(entity) = entity {
+                if let Some(u) = self.scenes[index].units.iter_mut().find(|u| u.id == id) {
+                    u.entity = Some(entity);
+                }
+            }
+        }
         (id, name)
     }
 
@@ -586,6 +693,7 @@ impl Dispatch {
                 if self.setting("wanted") && self.wanted < MAX_WANTED {
                     self.wanted += 1;
                     changed = true;
+                    self.sync_wanted();
                 }
             }
             Incident::Crash => {
@@ -748,6 +856,11 @@ impl Dispatch {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
+        // The game side first: the units' spawn requests and the road are
+        // watched on the same heartbeat as the model.
+        if let Some(host) = self.host.as_deref_mut() {
+            host.tick(dt);
+        }
         self.acc += dt.min(MAX_STEP);
         let mut changed = false;
         while self.acc + 1.0e-9 >= 1.0 {
@@ -761,6 +874,73 @@ impl Dispatch {
         changed
     }
 
+    /// One second of the host's view: the wanted level it reports and where
+    /// the units it spawned really are. Returns true when the model changed.
+    fn host_step(&mut self) -> bool {
+        let assault = self.setting("assault");
+        let Some(host) = self.host.as_deref_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some((_, stars)) = host.player() {
+            let stars = stars.min(MAX_WANTED);
+            if stars != self.wanted {
+                self.wanted = stars;
+                changed = true;
+            }
+        }
+        for scene in &mut self.scenes {
+            let sid = if scene.waypoint { 1 } else { 0 };
+            let target = host.target(sid);
+            let mut gone: Vec<u32> = Vec::new();
+            let mut arrived: Vec<u32> = Vec::new();
+            for unit in &scene.units {
+                let Some(entity) = unit.entity else {
+                    continue;
+                };
+                if let Some(state) = host.unit_state(entity) {
+                    if state == 2 {
+                        gone.push(unit.id);
+                        continue;
+                    }
+                    if state == 1 && unit.status == Status::Enroute {
+                        arrived.push(unit.id);
+                        continue;
+                    }
+                }
+                if unit.status == Status::Enroute {
+                    if let (Some(pos), Some(t)) = (host.unit_position(entity), target) {
+                        if distance(pos, t) <= ARRIVE_M {
+                            arrived.push(unit.id);
+                        }
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                scene.units.retain(|u| !gone.contains(&u.id));
+                changed = true;
+            }
+            let mut arrived_here = false;
+            for unit in &mut scene.units {
+                if arrived.contains(&unit.id) && unit.status == Status::Enroute {
+                    unit.eta = 0.0;
+                    unit.status = Status::OnScene;
+                    arrived_here = true;
+                }
+            }
+            if arrived_here {
+                changed = true;
+                if scene.waypoint && assault {
+                    scene.assault = true;
+                    if scene.shooters > 0 {
+                        scene.shooters -= 1;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// One whole second of the simulation.
     fn step(&mut self) -> bool {
         let assault = self.setting("assault");
@@ -768,12 +948,13 @@ impl Dispatch {
         let hose = self.setting("hose");
         let cannon = self.setting("cannon");
         let tow_fixed = self.setting("tow_fixed");
-        let mut changed = false;
+        let mut changed = self.host_step();
         let mut resolved_self = false;
+        let mut despawn: Vec<u64> = Vec::new();
         for scene in &mut self.scenes {
-            // Arrivals.
+            // Arrivals (model timers: only for units the host did not spawn).
             for unit in &mut scene.units {
-                if unit.status != Status::Enroute {
+                if unit.status != Status::Enroute || unit.entity.is_some() {
                     continue;
                 }
                 unit.eta -= 1.0;
@@ -947,6 +1128,11 @@ impl Dispatch {
                 changed = true;
                 if scene.quiet >= RESOLVE_SECONDS {
                     scene.quiet = 0.0;
+                    for unit in &scene.units {
+                        if let Some(entity) = unit.entity {
+                            despawn.push(entity);
+                        }
+                    }
                     scene.units.clear();
                     scene.assault = false;
                     scene.water = false;
@@ -960,9 +1146,17 @@ impl Dispatch {
                 changed = true;
             }
         }
+        if !despawn.is_empty() {
+            if let Some(host) = self.host.as_deref_mut() {
+                for entity in despawn {
+                    host.despawn(entity);
+                }
+            }
+        }
         if resolved_self && self.wanted > 0 {
             self.wanted = 0;
             changed = true;
+            self.sync_wanted();
         }
         changed |= self.refresh_tiers();
         for index in 0..self.scenes.len() {
@@ -1497,5 +1691,156 @@ mod tests {
         assert_eq!(d.scene("self").unwrap().tier, 0);
         // Nothing to clear: no change.
         assert!(!d.report(Incident::Cleared, "self"));
+    }
+
+    /// A fake host: records what the core asks and reports what it is told.
+    #[derive(Default)]
+    struct Fake {
+        spawns: Vec<(u32, u32, u32)>,
+        despawns: Vec<u64>,
+        wanted: Vec<u8>,
+        positions: std::collections::HashMap<u64, [f32; 3]>,
+        states: std::collections::HashMap<u64, u8>,
+        player_pos: [f32; 3],
+        player_stars: u8,
+        next: u64,
+        fail_spawn: bool,
+    }
+
+    struct FakeHost(std::rc::Rc<std::cell::RefCell<Fake>>);
+
+    impl GameHost for FakeHost {
+        fn target(&mut self, scene: u32) -> Option<[f32; 3]> {
+            let f = self.0.borrow();
+            Some(if scene == 1 { [1000.0, 0.0, 0.0] } else { f.player_pos })
+        }
+
+        fn player(&mut self) -> Option<([f32; 3], u8)> {
+            let f = self.0.borrow();
+            Some((f.player_pos, f.player_stars))
+        }
+
+        fn set_wanted(&mut self, stars: u8) -> bool {
+            self.0.borrow_mut().wanted.push(stars);
+            true
+        }
+
+        fn spawn(&mut self, kind: u32, scene: u32, flags: u32) -> Option<u64> {
+            let mut f = self.0.borrow_mut();
+            if f.fail_spawn {
+                return None;
+            }
+            f.spawns.push((kind, scene, flags));
+            f.next += 1;
+            let id = 1000 + f.next;
+            // Spawned far from every target: it has to drive in.
+            f.positions.insert(id, [500.0, 0.0, 0.0]);
+            Some(id)
+        }
+
+        fn despawn(&mut self, entity: u64) {
+            self.0.borrow_mut().despawns.push(entity);
+        }
+
+        fn unit_position(&mut self, entity: u64) -> Option<[f32; 3]> {
+            self.0.borrow().positions.get(&entity).copied()
+        }
+
+        fn unit_state(&mut self, entity: u64) -> Option<u8> {
+            self.0.borrow().states.get(&entity).copied()
+        }
+    }
+
+    fn hosted() -> (Dispatch, std::rc::Rc<std::cell::RefCell<Fake>>) {
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(Fake::default()));
+        let mut d = Dispatch::new();
+        d.set_host(Some(Box::new(FakeHost(fake.clone()))));
+        (d, fake)
+    }
+
+    #[test]
+    fn a_host_spawns_units_and_its_positions_decide_arrival() {
+        let (mut d, fake) = hosted();
+        // The waypoint scene: a patrol on the way (Patrol 7, a model unit).
+        let name = d.dispatch("wp").unwrap();
+        assert_eq!(name, "Patrol 13");
+        let (kind, scene, flags) = fake.borrow().spawns[0];
+        assert_eq!((kind, scene), (0, 1), "patrol, waypoint scene");
+        assert!(flags & FLAG_HOSE != 0, "hose is on by default");
+        assert!(flags & FLAG_CANNON == 0, "cannon is off by default");
+        let entity = *fake.borrow().positions.keys().next().unwrap();
+
+        // The host has it 500 m out: still on the way, and its ETA timer is
+        // not used (the host position is).
+        d.advance(1.0);
+        let u = unit_named(&d, "wp", "Patrol 13").unwrap();
+        assert_eq!(u.status, Status::Enroute);
+        assert_eq!(u.eta, 16.0);
+
+        // The host reports it at the waypoint: on scene.
+        fake.borrow_mut().positions.insert(entity, [1000.0, 0.0, 0.0]);
+        d.advance(1.0);
+        assert_eq!(unit_named(&d, "wp", "Patrol 13").unwrap().status, Status::OnScene);
+
+        // Ten quiet seconds: the scene resolves and the host unit is despawned.
+        for _ in 0..10 {
+            d.advance(1.0);
+        }
+        assert!(d.scene("wp").unwrap().units.is_empty());
+        assert_eq!(fake.borrow().despawns, vec![entity]);
+    }
+
+    #[test]
+    fn a_unit_the_host_lost_is_removed() {
+        let (mut d, fake) = hosted();
+        d.dispatch("wp").unwrap();
+        let entity = *fake.borrow().positions.keys().next().unwrap();
+        fake.borrow_mut().states.insert(entity, 2);
+        d.advance(1.0);
+        assert!(unit_named(&d, "wp", "Patrol 13").is_none());
+        // The model unit (no host entity) stays.
+        assert!(unit_named(&d, "wp", "Patrol 7").is_some());
+    }
+
+    #[test]
+    fn a_failed_spawn_leaves_the_unit_on_its_eta() {
+        let (mut d, fake) = hosted();
+        fake.borrow_mut().fail_spawn = true;
+        d.dispatch("wp").unwrap();
+        assert!(fake.borrow().spawns.is_empty());
+        for _ in 0..16 {
+            d.advance(1.0);
+        }
+        assert_eq!(unit_named(&d, "wp", "Patrol 13").unwrap().status, Status::OnScene);
+    }
+
+    #[test]
+    fn spawn_flags_follow_the_switches() {
+        let (mut d, fake) = hosted();
+        d.set("assault", true);
+        d.set("cannon", true);
+        d.set("tow_fixed", true);
+        d.set("coast_guard", true);
+        d.dispatch("wp").unwrap();
+        let flags = fake.borrow().spawns[0].2;
+        assert!(flags & FLAG_ASSAULT != 0);
+        assert!(flags & FLAG_KNEEL != 0);
+        assert!(flags & FLAG_HOSE != 0);
+        assert!(flags & FLAG_CANNON != 0);
+        assert!(flags & FLAG_TOW_FIXED != 0);
+        assert!(flags & FLAG_COAST_GUARD != 0);
+    }
+
+    #[test]
+    fn the_wanted_level_is_written_to_the_host_and_read_back() {
+        let (mut d, fake) = hosted();
+        assert!(d.report(Incident::Assault, "self"));
+        assert_eq!(d.wanted(), 1);
+        assert_eq!(fake.borrow().wanted, vec![1]);
+        // The host's word is the truth: it reports three stars.
+        fake.borrow_mut().player_stars = 3;
+        d.advance(1.0);
+        assert_eq!(d.wanted(), 3);
+        assert_eq!(d.scene("self").unwrap().tier, 3);
     }
 }

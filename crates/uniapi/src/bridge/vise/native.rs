@@ -11,6 +11,7 @@
 
 use super::abi::{
     VISE_ERR_NOT_SUPPORTED, VISE_NATIVE_MAX_ARGS, VISE_NATIVE_MAX_RETURNS, VISE_OK, ViseNativeCtxV1,
+    ViseStrView,
 };
 use super::host::ViseHost;
 use shrike_core::Host;
@@ -61,6 +62,10 @@ impl NativeCall {
         self.push(v)
     }
 
+    pub fn u32(self, v: u32) -> Self {
+        self.push(u64::from(v))
+    }
+
     pub fn i32(self, v: i32) -> Self {
         self.push(v as u32 as u64)
     }
@@ -71,6 +76,20 @@ impl NativeCall {
 
     pub fn f32(self, v: f32) -> Self {
         self.push(v.to_bits() as u64)
+    }
+
+    /// Two slots: a packed `Vec3` (`x` in the low 32 bits of the first slot,
+    /// `y` in its high 32 bits, `z` in the second).
+    pub fn vec3(self, x: f32, y: f32, z: f32) -> Self {
+        let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        self.push(xy).push(u64::from(z.to_bits()))
+    }
+
+    /// One slot: a pointer to memory the native reads or writes during the
+    /// call (the `buf` argument of the script ABI). The caller keeps that
+    /// memory alive and aligned for the whole call.
+    pub fn ptr(self, p: *const u8) -> Self {
+        self.push(p as usize as u64)
     }
 
     /// Two slots: `lo`, then `hi`.
@@ -106,10 +125,30 @@ impl NativeResult {
         f32::from_bits(self.returns[0] as u32)
     }
 
+    /// The packed `Vec3` in `returns[0..2]`.
+    pub fn vec3(&self) -> (f32, f32, f32) {
+        let xy = self.returns[0];
+        let z = self.returns[1];
+        (
+            f32::from_bits(xy as u32),
+            f32::from_bits((xy >> 32) as u32),
+            f32::from_bits(z as u32),
+        )
+    }
+
     pub fn handle(&self) -> Handle {
+        self.handle_at(0)
+    }
+
+    /// The handle that starts at `returns[at]` (`lo`, then `hi`): a native
+    /// that returns a value before its handle (`VISE::_CREATE_RESULT`).
+    pub fn handle_at(&self, at: usize) -> Handle {
+        if at + 1 >= self.returns.len() {
+            return Handle::default();
+        }
         Handle {
-            lo: self.returns[0],
-            hi: self.returns[1],
+            lo: self.returns[at],
+            hi: self.returns[at + 1],
         }
     }
 }
@@ -145,6 +184,59 @@ pub fn call_result(host: &ViseHost, hash: u64, call: NativeCall) -> Result<Nativ
     Ok(NativeResult {
         returns: ctx.returns,
     })
+}
+
+/// Call the native `hash` with raw slots: `args` are the argument slots (only
+/// the first [`VISE_NATIVE_MAX_ARGS`] are sent), `returns` receives the
+/// native's return slots (at most [`VISE_NATIVE_MAX_RETURNS`]). The slot
+/// encoding is the same one [`NativeCall`] builds. Keeps why a call failed:
+/// `Err(VISE_ERR_NOT_SUPPORTED)` when the host has no native bridge,
+/// otherwise the host's status code (`VISE_ERR_NOT_FOUND` for a hash the
+/// loaded build lacks, `VISE_ERR_UNAVAILABLE` outside the script thread, ...).
+pub fn call_slots(
+    host: &ViseHost,
+    hash: u64,
+    args: &[u64],
+    returns: &mut [u64],
+) -> Result<(), i32> {
+    if !host.capabilities().native_invoke {
+        return Err(VISE_ERR_NOT_SUPPORTED);
+    }
+    let h = unsafe { &*host.raw() };
+    let invoke = h.invoke_native.ok_or(VISE_ERR_NOT_SUPPORTED)?;
+    let mut ctx = ViseNativeCtxV1 {
+        size: std::mem::size_of::<ViseNativeCtxV1>() as u32,
+        arg_count: args.len().min(VISE_NATIVE_MAX_ARGS as usize) as u32,
+        return_count: 0,
+        flags: 0,
+        args: [0; VISE_NATIVE_MAX_ARGS as usize],
+        returns: [0; VISE_NATIVE_MAX_RETURNS as usize],
+    };
+    let argc = ctx.arg_count as usize;
+    ctx.args[..argc].copy_from_slice(&args[..argc]);
+    let status = unsafe { invoke(h.ctx, hash, &mut ctx) };
+    if status != VISE_OK {
+        return Err(status);
+    }
+    for (to, from) in returns
+        .iter_mut()
+        .take(VISE_NATIVE_MAX_RETURNS as usize)
+        .zip(ctx.returns)
+    {
+        *to = from;
+    }
+    Ok(())
+}
+
+/// The hash of the native called `name` in the loaded build's native map
+/// (`resolve_native_name`, exact spelling such as `"PLAYER::GET_PLAYER_PED"`);
+/// `None` when the host has no map or no such native.
+pub fn resolve(host: &ViseHost, name: &str) -> Option<u64> {
+    let h = unsafe { &*host.raw() };
+    let resolve = h.resolve_native_name?;
+    let mut hash = 0u64;
+    let status = unsafe { resolve(h.ctx, ViseStrView::new(name), &mut hash) };
+    (status == VISE_OK && hash != 0).then_some(hash)
 }
 
 // Native hashes, 1.0.2.1 (`VISE-main/sdk/include/vise_natives.hpp`).
@@ -435,5 +527,49 @@ mod tests {
             call_result(&vh, PLAYER_PED_ID, NativeCall::new()).unwrap_err(),
             VISE_ERR_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn a_vec3_takes_two_slots_and_a_result_vec3_is_unpacked() {
+        let h = host();
+        let vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        SEEN.lock().unwrap().clear();
+        // Only the language native answers here; the call itself is what the
+        // slot packing is about.
+        let _ = call(
+            &vh,
+            GET_CURRENT_LANGUAGE,
+            NativeCall::new()
+                .vec3(1.5, -2.25, 300.0)
+                .i32(7)
+                .ptr(std::ptr::null()),
+        );
+        let seen = SEEN.lock().unwrap();
+        let args = &seen[0].1;
+        assert_eq!(args.len(), 4, "{args:x?}");
+        let (x, y, z) = NativeResult {
+            returns: [args[0], args[1], 0, 0],
+        }
+        .vec3();
+        assert_eq!((x, y, z), (1.5, -2.25, 300.0));
+        assert_eq!(args[2], 7);
+        assert_eq!(args[3], 0);
+    }
+
+    #[test]
+    fn a_handle_after_a_state_value_starts_at_its_offset() {
+        let r = NativeResult {
+            returns: [2, 0x11, 0x22, 0],
+        };
+        assert_eq!(r.i32(), 2);
+        assert_eq!(
+            r.handle_at(1),
+            Handle {
+                lo: 0x11,
+                hi: 0x22
+            }
+        );
+        // Past the end: an empty handle, never a panic.
+        assert!(r.handle_at(3).is_null());
     }
 }

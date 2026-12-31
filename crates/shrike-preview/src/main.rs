@@ -17,10 +17,7 @@
 //! arrows/Enter = the app's own D-pad keys, every other key is held down for
 //! the app's SRK module (`keys()` for the edges).
 
-use shrike_core::api::{
-    Capabilities, EntityId, GameLanguage, GameTime, Host, HostError, PhoneState, PlayerState,
-    PoliceRole,
-};
+use shrike_core::api::{Capabilities, GameLanguage, GameTime, Host, PhoneState};
 use shrike_core::engine::Engine;
 use shrike_core::phone::{GLASS_H, GLASS_W};
 use shrike_core::raster;
@@ -73,32 +70,6 @@ impl Host for PreviewHost {
             storage: true,
             ..Default::default()
         }
-    }
-
-    fn player(&self) -> PlayerState {
-        PlayerState::default()
-    }
-
-    fn set_wanted(&mut self, _level: u32) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    fn spawn_police(
-        &mut self,
-        _role: PoliceRole,
-        _target: shrike_core::api::Vec3,
-    ) -> Result<EntityId, HostError> {
-        Ok(EntityId(0))
-    }
-
-    fn despawn(&mut self, _id: EntityId) {}
-
-    fn unit_position(&self, _id: EntityId) -> Option<shrike_core::api::Vec3> {
-        None
-    }
-
-    fn officer_has_los(&self, _id: EntityId, _at: shrike_core::api::Vec3) -> bool {
-        false
     }
 
     fn phone_state(&self) -> PhoneState {

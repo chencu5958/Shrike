@@ -10,10 +10,8 @@
 pub use super::abi::*;
 
 use super::gameui::GameUi;
-use shrike_core::{
-    Capabilities, EntityId, GameLanguage, GameTime, Host, HostError, PhoneState, PlayerState,
-    PoliceRole, Vec3,
-};
+use super::native;
+use shrike_core::{Capabilities, GameLanguage, GameTime, Host, HostError, PhoneState};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -277,29 +275,24 @@ impl Host for ViseHost {
         self.capabilities
     }
 
-    // The native-backed methods are filled in by the next step (the VISE
-    // adapter has `invoke_native`; wiring the wanted level, spawning and line
-    // of sight is host work, not Core work). Until then they fail cleanly.
-    fn player(&self) -> PlayerState {
-        PlayerState::default()
+    // The game's whole native surface: raw slot calls through VISE's
+    // `invoke_native` (script thread only) and name lookups in the loaded
+    // build's native map (`resolve_native_name`).
+    fn invoke_native(
+        &mut self,
+        hash: u64,
+        args: &[u64],
+        returns: &mut [u64],
+    ) -> Result<(), HostError> {
+        native::call_slots(self, hash, args, returns).map_err(|status| match status {
+            VISE_ERR_NOT_FOUND => HostError::NotFound(format!("native 0x{hash:016X}")),
+            VISE_ERR_NOT_SUPPORTED | VISE_ERR_UNAVAILABLE => HostError::Unsupported("native calls"),
+            other => HostError::Failed(format!("native 0x{hash:016X} (vise status {other})")),
+        })
     }
 
-    fn set_wanted(&mut self, _level: u32) -> Result<(), HostError> {
-        Err(HostError::Unsupported("set_wanted"))
-    }
-
-    fn spawn_police(&mut self, _role: PoliceRole, _target: Vec3) -> Result<EntityId, HostError> {
-        Err(HostError::Unsupported("spawn_police"))
-    }
-
-    fn despawn(&mut self, _id: EntityId) {}
-
-    fn unit_position(&self, _id: EntityId) -> Option<Vec3> {
-        None
-    }
-
-    fn officer_has_los(&self, _id: EntityId, _at: Vec3) -> bool {
-        false
+    fn native_hash(&self, name: &str) -> Option<u64> {
+        native::resolve(self, name)
     }
 
     fn phone_state(&self) -> PhoneState {
@@ -870,5 +863,115 @@ mod tests {
         let h = clock_host(false);
         let vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
         assert!(Host::game_time(&vh).is_none());
+    }
+
+    static NATIVE_CALLS: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+
+    /// Answers a native call with the sum of its argument slots and `0xAB`;
+    /// `0xDEAD` is unknown, `0x0BAD` failed, `0x0FF` unavailable.
+    unsafe extern "C" fn fake_invoke_echo(
+        _ctx: *mut c_void,
+        hash: u64,
+        ctx: *mut ViseNativeCtxV1,
+    ) -> i32 {
+        let c = unsafe { &mut *ctx };
+        let args = c.args[..c.arg_count as usize].to_vec();
+        NATIVE_CALLS.lock().unwrap().push((hash, args.clone()));
+        match hash {
+            0xDEAD => VISE_ERR_NOT_FOUND,
+            0x0BAD => VISE_ERR_INTERNAL,
+            0x0FF => VISE_ERR_UNAVAILABLE,
+            _ => {
+                c.returns[0] = args.iter().sum::<u64>();
+                c.returns[1] = 0xAB;
+                c.return_count = 2;
+                VISE_OK
+            }
+        }
+    }
+
+    unsafe extern "C" fn fake_resolve_name(
+        _ctx: *mut c_void,
+        name: ViseStrView,
+        out: *mut u64,
+    ) -> i32 {
+        let n = unsafe { std::slice::from_raw_parts(name.data as *const u8, name.len) };
+        if n == b"PLAYER::GET_PLAYER_PED" {
+            unsafe { *out = 0x2DFE_46C8_D8A0_DAA1 };
+            VISE_OK
+        } else {
+            VISE_ERR_NOT_FOUND
+        }
+    }
+
+    fn native_host(natives: bool) -> ViseHostApiV1 {
+        ViseHostApiV1 {
+            size: std::mem::size_of::<ViseHostApiV1>() as u32,
+            abi_major: BRIDGE_ABI_MAJOR,
+            abi_minor: BRIDGE_ABI_MINOR,
+            query_capability: Some(fake_query_natives),
+            invoke_native: Some(fake_invoke_echo),
+            resolve_native_name: Some(fake_resolve_name),
+            ..Default::default()
+        }
+        .with_natives(natives)
+    }
+
+    #[test]
+    fn native_calls_pass_the_slots_through_and_come_back() {
+        NATIVE_CALLS.lock().unwrap().clear();
+        let h = native_host(true);
+        let mut vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        let mut returns = [9u64; 4];
+        assert_eq!(
+            Host::invoke_native(&mut vh, 0x1234, &[1, 2, 3], &mut returns),
+            Ok(())
+        );
+        assert_eq!(returns, [6, 0xAB, 0, 0]);
+        // Only the first 32 argument slots are sent.
+        let many = [7u64; 40];
+        assert_eq!(
+            Host::invoke_native(&mut vh, 0x1234, &many, &mut returns),
+            Ok(())
+        );
+        assert_eq!(returns[0], 7 * 32);
+        assert_eq!(
+            *NATIVE_CALLS.lock().unwrap(),
+            vec![(0x1234, vec![1, 2, 3]), (0x1234, vec![7; 32])]
+        );
+        // The host's answers keep their meaning.
+        assert!(matches!(
+            Host::invoke_native(&mut vh, 0xDEAD, &[], &mut returns),
+            Err(HostError::NotFound(_))
+        ));
+        assert!(matches!(
+            Host::invoke_native(&mut vh, 0x0BAD, &[], &mut returns),
+            Err(HostError::Failed(_))
+        ));
+        assert!(matches!(
+            Host::invoke_native(&mut vh, 0x0FF, &[], &mut returns),
+            Err(HostError::Unsupported(_))
+        ));
+        assert_eq!(
+            Host::native_hash(&vh, "PLAYER::GET_PLAYER_PED"),
+            Some(0x2DFE_46C8_D8A0_DAA1)
+        );
+        assert_eq!(Host::native_hash(&vh, "NOPE::NOPE"), None);
+    }
+
+    #[test]
+    fn a_host_without_the_native_bridge_says_so_but_still_resolves_names() {
+        let h = native_host(false);
+        let mut vh = unsafe { ViseHost::from_raw(&h) }.expect("valid host");
+        let mut returns = [9u64; 4];
+        assert!(matches!(
+            Host::invoke_native(&mut vh, 0x1234, &[], &mut returns),
+            Err(HostError::Unsupported(_))
+        ));
+        // Name lookup is metadata: it does not need the "natives" capability.
+        assert_eq!(
+            Host::native_hash(&vh, "PLAYER::GET_PLAYER_PED"),
+            Some(0x2DFE_46C8_D8A0_DAA1)
+        );
     }
 }

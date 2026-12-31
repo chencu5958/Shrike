@@ -16,6 +16,8 @@
 //! - [`gameui`] - the `vise_gameui_api_v1` table (`vise_core_get_gameui_api`).
 //! - [`phone`] - the built-in phone tile (Core's own app).
 //! - [`native`] - `invoke_native`: calling game natives by hash (ABI 1.1).
+//! - [`game`] - the game side of the SRK game table: the player, the wanted
+//!   level, the waypoint and the dispatched units (vehicles, crew, driving).
 //! - [`bus_abi`] - the `shrike_bus_*` C exports: the external bridge surface
 //!   of the app bus for VISE plugins / Luau (whitelisted reads, `vise.*`
 //!   writes, cursor-polled events, generation-checked lifetime).

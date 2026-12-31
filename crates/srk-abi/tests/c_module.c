@@ -35,6 +35,10 @@ static int layout_ok(void) {
         && offsetof(srk_host_api_v1, sound_open) == 104
         && offsetof(srk_host_api_v1, sound_control) == 112
         && offsetof(srk_host_api_v1, sound_state) == 120
+        && sizeof(srk_game_api_v1) == 40
+        && offsetof(srk_game_api_v1, ctx) == 16
+        && offsetof(srk_game_api_v1, native) == 24
+        && offsetof(srk_game_api_v1, native_hash) == 32
         && sizeof(srk_module_v1) == 48
         && offsetof(srk_module_v1, instance) == 16
         && offsetof(srk_module_v1, call) == 24
@@ -44,6 +48,7 @@ static int layout_ok(void) {
 
 typedef struct cmod {
     const srk_host_api_v1 *host;
+    const srk_game_api_v1 *game;
     uint32_t ticks;
     char reply[160];
 } cmod;
@@ -54,6 +59,7 @@ static const srk_str CM_FUNCTIONS[] = {
     {"present", 7},
     {"log", 3},
     {"keys", 4},
+    {"native", 6},
 };
 
 static void cm_log(cmod *m, const char *text) {
@@ -106,6 +112,24 @@ static const uint8_t *cm_call(void *instance, const uint8_t *func, size_t func_l
         m->reply[len] = 0;
         return (const uint8_t *)m->reply;
     }
+    if (is(func, func_len, "native")) {
+        const srk_game_api_v1 *g = m->game;
+        if (!g || !g->native || !g->native_hash) {
+            return (const uint8_t *)"{\"error\":\"no game table\"}";
+        }
+        static const uint8_t name[] = "PLAYER::GET_PLAYER_PED";
+        uint64_t hash = g->native_hash(g->ctx, name, sizeof(name) - 1);
+        uint64_t args[3] = {0x1111, 0x2222, 0x3333};
+        uint64_t ret[SRK_NATIVE_MAX_RETURNS] = {9, 9, 9, 9};
+        int32_t status = g->native(g->ctx, hash, args, 3, ret);
+        snprintf(m->reply, sizeof(m->reply),
+                 "{\"status\":%d,\"hash\":\"0x%016llX\",\"ret0\":%llu,\"ret1\":%llu,"
+                 "\"ret2\":%llu,\"ret3\":%llu}",
+                 (int)status, (unsigned long long)hash, (unsigned long long)ret[0],
+                 (unsigned long long)ret[1], (unsigned long long)ret[2],
+                 (unsigned long long)ret[3]);
+        return (const uint8_t *)m->reply;
+    }
     return (const uint8_t *)"";
 }
 
@@ -132,14 +156,15 @@ int32_t srk_module_query(srk_module_info *out) {
     out->abi_minor = SRK_ABI_MINOR;
     out->id = id;
     out->app = app;
-    out->permissions = SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_LOG | SRK_PERM_TICK;
+    out->permissions = SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_LOG | SRK_PERM_TICK |
+                       SRK_PERM_NATIVE;
     out->functions = CM_FUNCTIONS;
     out->function_count = (uint32_t)(sizeof(CM_FUNCTIONS) / sizeof(CM_FUNCTIONS[0]));
     out->_pad = 0;
     return 0;
 }
 
-srk_module_v1 *srk_module_create(const srk_host_api_v1 *host) {
+static srk_module_v1 *cm_create(const srk_host_api_v1 *host, const srk_game_api_v1 *game) {
     static srk_module_v1 api;
     cmod *m;
     if (!host || !layout_ok()) {
@@ -148,11 +173,15 @@ srk_module_v1 *srk_module_create(const srk_host_api_v1 *host) {
     if (host->size < sizeof(srk_host_api_v1) || host->abi_major != SRK_ABI_MAJOR) {
         return NULL;
     }
+    if (game && (game->size < sizeof(srk_game_api_v1) || game->abi_major != SRK_ABI_MAJOR)) {
+        return NULL;
+    }
     m = (cmod *)calloc(1, sizeof(cmod));
     if (!m) {
         return NULL;
     }
     m->host = host;
+    m->game = game;
     api.size = (uint32_t)sizeof(srk_module_v1);
     api.abi_major = SRK_ABI_MAJOR;
     api.abi_minor = SRK_ABI_MINOR;
@@ -161,4 +190,12 @@ srk_module_v1 *srk_module_create(const srk_host_api_v1 *host) {
     api.tick = cm_tick;
     api.destroy = cm_destroy;
     return &api;
+}
+
+srk_module_v1 *srk_module_create(const srk_host_api_v1 *host) {
+    return cm_create(host, NULL);
+}
+
+srk_module_v1 *srk_module_create2(const srk_host_api_v1 *host, const srk_game_api_v1 *game) {
+    return cm_create(host, game);
 }

@@ -1,7 +1,9 @@
-//! Shrike Core: incidents, units, a minimal response director and the wanted/evade loop.
+//! Shrike Core: the runtime behind the phone — extension bundles, phone apps,
+//! the UI raster and the SRK modules — and the host boundary it runs on.
 //!
 //! All game interaction goes through the [`Host`] trait (`api`); this crate has
-//! no loader-specific code.
+//! no loader-specific code. Core itself has no 911 logic: dispatch is the
+//! `shrike-911` SRK module's job, over the game table Core hands it.
 
 pub mod anim;
 pub mod api;
@@ -20,7 +22,7 @@ pub mod storage;
 pub mod ui;
 
 pub use api::*;
-pub use engine::{Engine, Incident, Unit, UnitState};
+pub use engine::Engine;
 pub use loader::extpkg;
 pub use media::{audio, video};
 pub use shrike_layout::layout;
@@ -36,11 +38,6 @@ pub const ABI_VERSION: u32 = 1;
 /// or not a font (the ASCII face keeps working).
 pub fn load_cjk_font(path: &std::path::Path) -> bool {
     shrike_layout::font::load_fallback(path)
-}
-
-/// Convenience accessor for the player snapshot.
-pub fn player_of<H: Host>(engine: &Engine<H>) -> PlayerState {
-    engine.host().player()
 }
 
 /// Distance helper used by host adapters.

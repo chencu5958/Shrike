@@ -46,6 +46,9 @@ pub enum SrkPermission {
     Log,
     /// Take over the phone's audio: open a sound, control it, read its state.
     Sound,
+    /// The game's native surface: call any native the loaded build has (the
+    /// game table's `native` / `native_hash`).
+    Native,
 }
 
 impl SrkPermission {
@@ -56,6 +59,7 @@ impl SrkPermission {
             Self::Tick => "tick",
             Self::Log => "log",
             Self::Sound => "sound",
+            Self::Native => "native",
         }
     }
 
@@ -67,6 +71,7 @@ impl SrkPermission {
             "tick" => Some(Self::Tick),
             "log" => Some(Self::Log),
             "sound" => Some(Self::Sound),
+            "native" => Some(Self::Native),
             _ => None,
         }
     }
@@ -79,6 +84,7 @@ impl SrkPermission {
             Self::Tick => srk_abi::SRK_PERM_TICK,
             Self::Log => srk_abi::SRK_PERM_LOG,
             Self::Sound => srk_abi::SRK_PERM_SOUND,
+            Self::Native => srk_abi::SRK_PERM_NATIVE,
         }
     }
 
@@ -91,6 +97,7 @@ impl SrkPermission {
             Self::Tick,
             Self::Log,
             Self::Sound,
+            Self::Native,
         ]
         .into_iter()
         .find(|p| p.bit() == bit)
@@ -248,6 +255,7 @@ impl SrkRegistry {
         assets: Option<(PathBuf, String)>,
         now: f64,
         paused: bool,
+        game: Option<&mut dyn crate::api::GameOps>,
         logs: &mut Vec<String>,
     ) -> String {
         let Some(entry) = self.entries.iter_mut().find(|e| e.module.id() == id) else {
@@ -276,6 +284,7 @@ impl SrkRegistry {
             assets,
             now,
             paused,
+            game: game_ptr(game),
             reply: Vec::new(),
         };
         module.call(func, args, &mut ctx)
@@ -291,6 +300,7 @@ impl SrkRegistry {
         phone: &Arc<PhoneShared>,
         ui: &SharedUi,
         now: f64,
+        mut game: Option<&mut dyn crate::api::GameOps>,
         logs: &mut Vec<String>,
     ) {
         for entry in self.entries.iter_mut() {
@@ -303,6 +313,11 @@ impl SrkRegistry {
             }
             let id = entry.module.id().to_string();
             let SrkEntry { module, frame, .. } = entry;
+            // Reborrow the game reference for this module's context.
+            let game = match game.as_mut() {
+                Some(g) => Some(&mut **g),
+                None => None,
+            };
             let mut ctx = SrkContext {
                 phone,
                 ui,
@@ -314,11 +329,27 @@ impl SrkRegistry {
                 assets: None,
                 now,
                 paused,
+                game: game_ptr(game),
                 reply: Vec::new(),
             };
             module.tick(dt, &mut ctx);
         }
     }
+}
+
+/// The game operations as a raw pointer for the context: only dereferenced
+/// while the call that set it runs (the borrow outlives the context).
+fn game_ptr<'a, 'b>(
+    game: Option<&'a mut (dyn crate::api::GameOps + 'b)>,
+) -> Option<*mut (dyn crate::api::GameOps + 'static)> {
+    // SAFETY: the lifetimes are erased only; the pointer is used within the
+    // call that holds the original `&mut`.
+    game.map(|g| unsafe {
+        std::mem::transmute::<
+            &'a mut (dyn crate::api::GameOps + 'b),
+            *mut (dyn crate::api::GameOps + 'static),
+        >(g)
+    })
 }
 
 /// The services Core gives a module, each gated by a permission. A module
@@ -337,6 +368,11 @@ pub struct SrkContext<'a> {
     pub(crate) assets: Option<(PathBuf, String)>,
     pub(crate) now: f64,
     pub(crate) paused: bool,
+    /// The game's native surface of the call in progress (`None` when the
+    /// host has none); every use is gated by [`SrkPermission::Native`]. A
+    /// raw pointer because it is only dereferenced while the call that set
+    /// it runs.
+    pub(crate) game: Option<*mut (dyn crate::api::GameOps + 'static)>,
     /// The last string handed to a module (NUL-terminated): `resolve_asset`'s
     /// path or `active_app`'s id. Valid until the next one.
     reply: Vec<u8>,
@@ -364,6 +400,7 @@ impl<'a> SrkContext<'a> {
             assets: None,
             now: 0.0,
             paused: false,
+            game: None,
             reply: Vec::new(),
         }
     }
@@ -473,6 +510,40 @@ impl<'a> SrkContext<'a> {
             return None;
         }
         Some(self.phone.audio_for(&self.sound_owner()).state())
+    }
+
+    /// The game's native surface of this call (needs [`SrkPermission::Native`]):
+    /// the game handle, or the `srk_abi::SRK_NATIVE_*` code to hand back.
+    fn native_game(&mut self) -> Result<&mut dyn crate::api::GameOps, i32> {
+        if !self.allowed(SrkPermission::Native) {
+            self.refuse(SrkPermission::Native);
+            return Err(srk_abi::SRK_NATIVE_REFUSED);
+        }
+        match self.game {
+            Some(p) => Ok(unsafe { &mut *p }),
+            None => Err(srk_abi::SRK_NATIVE_UNAVAILABLE),
+        }
+    }
+
+    /// Call a game native by hash (needs [`SrkPermission::Native`]): `args`
+    /// are the 64-bit argument slots (the game's script stack cells),
+    /// `returns` receives the return slots. Returns a `srk_abi::SRK_NATIVE_*`
+    /// code.
+    pub fn game_native(&mut self, hash: u64, args: &[u64], returns: &mut [u64]) -> i32 {
+        let game = match self.native_game() {
+            Ok(game) => game,
+            Err(code) => return code,
+        };
+        if hash == 0 || args.len() > srk_abi::SRK_NATIVE_MAX_ARGS as usize {
+            return srk_abi::SRK_NATIVE_INVALID;
+        }
+        game.native(hash, args, returns)
+    }
+
+    /// The hash of the game native called `name` in the loaded build's native
+    /// map (needs [`SrkPermission::Native`]).
+    pub fn game_native_hash(&mut self, name: &str) -> Option<u64> {
+        self.native_game().ok()?.native_hash(name)
     }
 
     /// The module's id.
@@ -599,4 +670,191 @@ pub fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::GameOps;
+    use std::ffi::c_void;
+
+    /// A game that answers native calls: the sum of the arguments + 1 in the
+    /// first return slot and `0xBEEF` in the second; `0xDEAD` is unknown.
+    #[derive(Default)]
+    struct FakeGame {
+        calls: Vec<(u64, Vec<u64>)>,
+        names: Vec<String>,
+    }
+
+    impl GameOps for FakeGame {
+        fn native(&mut self, hash: u64, args: &[u64], returns: &mut [u64]) -> i32 {
+            self.calls.push((hash, args.to_vec()));
+            if hash == 0xDEAD {
+                return srk_abi::SRK_NATIVE_NOT_FOUND;
+            }
+            returns[0] = args.iter().sum::<u64>() + 1;
+            returns[1] = 0xBEEF;
+            srk_abi::SRK_NATIVE_OK
+        }
+        fn native_hash(&mut self, name: &str) -> Option<u64> {
+            self.names.push(name.to_string());
+            (name == "PLAYER::GET_PLAYER_PED").then_some(0x2DFE_46C8_D8A0_DAA1)
+        }
+    }
+
+    fn context<'a>(
+        phone: &'a Arc<PhoneShared>,
+        ui: &'a SharedUi,
+        frame: &'a mut SrkFrame,
+        allowed: &'a [SrkPermission],
+        logs: &'a mut Vec<String>,
+        game: Option<&'a mut FakeGame>,
+    ) -> SrkContext<'a> {
+        let mut ctx = SrkContext::for_test(phone, ui, frame, "m", allowed, logs);
+        ctx.game = game_ptr(game.map(|g| g as &mut dyn GameOps));
+        ctx
+    }
+
+    #[test]
+    fn a_native_call_reaches_the_game_and_comes_back_with_the_slots() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let mut game = FakeGame::default();
+        let allowed = [SrkPermission::Native];
+        let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, Some(&mut game));
+        let mut returns = [9u64; 4];
+        assert_eq!(
+            ctx.game_native(0x1234, &[1, 2, 3], &mut returns),
+            srk_abi::SRK_NATIVE_OK
+        );
+        assert_eq!(returns, [7, 0xBEEF, 9, 9]);
+        assert_eq!(
+            ctx.game_native_hash("PLAYER::GET_PLAYER_PED"),
+            Some(0x2DFE_46C8_D8A0_DAA1)
+        );
+        assert_eq!(ctx.game_native_hash("NOPE::NOPE"), None);
+        drop(ctx);
+        assert_eq!(game.calls, vec![(0x1234, vec![1, 2, 3])]);
+        assert_eq!(game.names, ["PLAYER::GET_PLAYER_PED", "NOPE::NOPE"]);
+        assert!(logs.is_empty(), "{logs:?}");
+    }
+
+    #[test]
+    fn a_native_call_without_the_permission_is_refused_once_and_never_reaches_the_game() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let mut game = FakeGame::default();
+        // Any other permission leaves the native surface closed.
+        let allowed = [SrkPermission::Log];
+        let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, Some(&mut game));
+        let mut returns = [0u64; 4];
+        assert_eq!(
+            ctx.game_native(0x1234, &[], &mut returns),
+            srk_abi::SRK_NATIVE_REFUSED
+        );
+        assert_eq!(ctx.game_native_hash("PLAYER::GET_PLAYER_PED"), None);
+        assert_eq!(
+            ctx.game_native(0x1234, &[], &mut returns),
+            srk_abi::SRK_NATIVE_REFUSED
+        );
+        drop(ctx);
+        assert!(game.calls.is_empty() && game.names.is_empty());
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("native permission refused"), "{logs:?}");
+    }
+
+    #[test]
+    fn a_native_call_without_a_game_is_unavailable_and_a_zero_hash_is_invalid() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let allowed = [SrkPermission::Native];
+        let mut returns = [0u64; 4];
+        {
+            let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, None);
+            assert_eq!(
+                ctx.game_native(0x1234, &[], &mut returns),
+                srk_abi::SRK_NATIVE_UNAVAILABLE
+            );
+            assert_eq!(ctx.game_native_hash("PLAYER::GET_PLAYER_PED"), None);
+        }
+        let mut game = FakeGame::default();
+        let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, Some(&mut game));
+        assert_eq!(
+            ctx.game_native(0, &[], &mut returns),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        let too_many = [0u64; srk_abi::SRK_NATIVE_MAX_ARGS as usize + 1];
+        assert_eq!(
+            ctx.game_native(0x1234, &too_many, &mut returns),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        drop(ctx);
+        assert!(game.calls.is_empty());
+    }
+
+    #[test]
+    fn the_game_table_hands_native_calls_through_the_call_context() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut frame = SrkFrame::default();
+        let mut logs = Vec::new();
+        let mut game = FakeGame::default();
+        let allowed = [SrkPermission::Native];
+        let mut ctx = context(&phone, &ui, &mut frame, &allowed, &mut logs, Some(&mut game));
+        let state = ffi::HostState::new();
+        state.set(&mut ctx);
+        let api = ffi::game_api(&state);
+        let native = api.native.unwrap();
+        let native_hash = api.native_hash.unwrap();
+        let host = &state as *const ffi::HostState as *mut c_void;
+
+        let name = "PLAYER::GET_PLAYER_PED";
+        assert_eq!(
+            native_hash(host, name.as_ptr(), name.len()),
+            0x2DFE_46C8_D8A0_DAA1
+        );
+        let args = [5u64, 6];
+        let mut returns = [9u64; 4];
+        assert_eq!(
+            native(host, 0x1234, args.as_ptr(), 2, returns.as_mut_ptr()),
+            srk_abi::SRK_NATIVE_OK
+        );
+        assert_eq!(returns, [12, 0xBEEF, 0, 0]);
+        // A null returns buffer is fine; the call still happens.
+        assert_eq!(
+            native(host, 0x1234, args.as_ptr(), 2, std::ptr::null_mut()),
+            srk_abi::SRK_NATIVE_OK
+        );
+        // The game's own answer comes back and the slots are zeroed.
+        assert_eq!(
+            native(host, 0xDEAD, args.as_ptr(), 2, returns.as_mut_ptr()),
+            srk_abi::SRK_NATIVE_NOT_FOUND
+        );
+        assert_eq!(returns, [0, 0, 0, 0]);
+        // Bad arguments never reach the game.
+        assert_eq!(
+            native(host, 0x1234, std::ptr::null(), 1, returns.as_mut_ptr()),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        assert_eq!(
+            native(host, 0x1234, args.as_ptr(), 33, returns.as_mut_ptr()),
+            srk_abi::SRK_NATIVE_INVALID
+        );
+        state.clear();
+        drop(ctx);
+
+        // No call in progress: unavailable, not a crash.
+        assert_eq!(
+            native(host, 0x1234, args.as_ptr(), 2, returns.as_mut_ptr()),
+            srk_abi::SRK_NATIVE_UNAVAILABLE
+        );
+        assert_eq!(native_hash(host, name.as_ptr(), name.len()), 0);
+        assert_eq!(native_hash(host, std::ptr::null(), 5), 0);
+    }
 }

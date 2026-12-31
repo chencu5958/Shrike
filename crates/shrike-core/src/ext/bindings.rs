@@ -716,14 +716,17 @@ pub(super) fn install(
                 move |id: String, func: String, args: String| -> String {
                     // The caller's asset scope (the extension whose code is
                     // running) and the game clock the module sees.
-                    let (assets, now) = {
+                    let (assets, now, game) = {
                         let s = shared.borrow();
                         let assets = s
                             .ext_dir
                             .clone()
                             .map(|root| (root, s.cur_ext.clone()));
-                        (assets, s.clock_us() as f64 / 1_000_000.0)
+                        (assets, s.clock_us() as f64 / 1_000_000.0, s.game)
                     };
+                    // The game operations of the tick in progress (valid for
+                    // as long as the tick runs; `None` outside one).
+                    let game = game.map(|p| unsafe { &mut *p });
                     let mut logs = Vec::new();
                     let out = srk
                         .lock()
@@ -737,6 +740,7 @@ pub(super) fn install(
                             assets,
                             now,
                             apps.paused(),
+                            game,
                             &mut logs,
                         );
                     if !logs.is_empty() {

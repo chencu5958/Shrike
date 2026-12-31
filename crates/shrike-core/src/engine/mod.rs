@@ -3,7 +3,6 @@
 //! The struct and `tick` live here; the rest of the methods are spread over
 //! sibling modules as `impl<H: Host> Engine<H>` blocks:
 //!
-//! - [`dispatch`] - incidents, 911 calls and the wanted/evade loop.
 //! - `pause` - the game's pause menu (ESC) and the `background` capability.
 //! - `bus_sync` - Core's own `shrike.menu` / `shrike.phone.focus` topics.
 //! - `phone` - phone apps, keys, text focus and the glass frame.
@@ -20,7 +19,6 @@ use crate::phone;
 use crate::storage;
 use crate::ui;
 
-use dispatch::{ARRIVE_M, EVADE_M, EVADE_S, WAVE_GAP_S, desired_units, reinforcement_role};
 use extensions::{ExtDirState, ExtWatch};
 
 /// Time a call into the host (the game): `host_time!(acc, expr)` runs `expr`,
@@ -36,7 +34,6 @@ macro_rules! host_time {
 
 mod bus_sync;
 mod debug_dev;
-pub mod dispatch;
 mod extensions;
 mod pause;
 mod phone_apps;
@@ -44,7 +41,6 @@ mod srk;
 #[cfg(test)]
 mod tests;
 
-pub use dispatch::{Incident, Unit, UnitState};
 
 /// How long the host has to report a new language in a row before Core takes
 /// it: the game answers `en` for a moment on some transitions (seen when its
@@ -66,8 +62,6 @@ struct Toast {
 pub struct Engine<H: Host> {
     host: H,
     now: f64,
-    incidents: Vec<Incident>,
-    next_incident_id: u64,
     events: Vec<String>,
     ext: Option<ext::ExtRuntime>,
     ext_events: Vec<(String, String)>,
@@ -136,8 +130,6 @@ impl<H: Host> Engine<H> {
         Self {
             host,
             now: 0.0,
-            incidents: Vec::new(),
-            next_incident_id: 1,
             events: Vec::new(),
             ext: None,
             ext_events: Vec::new(),
@@ -263,10 +255,6 @@ impl<H: Host> Engine<H> {
 
     pub fn events(&self) -> &[String] {
         &self.events
-    }
-
-    pub fn incidents(&self) -> &[Incident] {
-        &self.incidents
     }
 
     fn log(&mut self, message: String) {
@@ -404,7 +392,6 @@ impl<H: Host> Engine<H> {
 
         let ui_us = elapsed_us(&tick_start);
 
-        let player = host_time!(host_us, self.host.player());
         let game_time = host_time!(host_us, self.host.game_time());
         if let Some(t) = game_time {
             self.game_time = Some(t);
@@ -412,112 +399,6 @@ impl<H: Host> Engine<H> {
                 runtime.set_game_time(Some(t));
             }
         }
-        if player.wanted_level > 0 && self.player_live_units() == 0 {
-            host_time!(host_us, self.auto_dispatch());
-        }
-
-        let mut new_events: Vec<String> = Vec::new();
-        let mut to_despawn: Vec<EntityId> = Vec::new();
-        let mut finished: Vec<u64> = Vec::new();
-        let mut clear_wanted = false;
-
-        for incident in &mut self.incidents {
-            // 1) Arrival checks.
-            for unit in &mut incident.units {
-                if unit.state == UnitState::Driving {
-                    if let Some(pos) = host_time!(host_us, self.host.unit_position(unit.entity)) {
-                        if pos.distance(player.pos) <= ARRIVE_M {
-                            unit.state = UnitState::OnScene;
-                            new_events.push(format!(
-                                "[t={:.1}] {:?} unit on scene",
-                                self.now, unit.role
-                            ));
-                        }
-                    }
-                }
-            }
-
-            // 2) Minimal director: scale ground units with wanted level, paced by WAVE_GAP_S.
-            let desired = desired_units(player.wanted_level);
-            let live = incident.live_units();
-            if live < desired && self.now - incident.last_wave_at >= WAVE_GAP_S {
-                let role = reinforcement_role(player.wanted_level, live);
-                match host_time!(host_us, self.host.spawn_police(role, player.pos)) {
-                    Ok(entity) => {
-                        incident.units.push(Unit {
-                            entity,
-                            role,
-                            state: UnitState::Driving,
-                        });
-                        incident.last_wave_at = self.now;
-                        new_events.push(format!(
-                            "[t={:.1}] heavy wave dispatched ({role:?}, wanted {})",
-                            self.now, player.wanted_level
-                        ));
-                    }
-                    Err(err) => new_events.push(format!(
-                        "[t={:.1}] reinforcement dispatch failed: {err}",
-                        self.now
-                    )),
-                }
-            }
-
-            // 3) Break-contact evade loop.
-            if player.wanted_level > 0 && !incident.units.is_empty() {
-                let mut any_close = false;
-                let mut any_los = false;
-                for unit in &incident.units {
-                    if let Some(pos) = host_time!(host_us, self.host.unit_position(unit.entity)) {
-                        if pos.distance(player.pos) <= EVADE_M {
-                            any_close = true;
-                        }
-                        if host_time!(host_us, self.host.officer_has_los(unit.entity, player.pos)) {
-                            any_los = true;
-                        }
-                    }
-                }
-
-                if !any_close && !any_los {
-                    if incident.evading_since.is_none() {
-                        incident.evading_since = Some(self.now);
-                        new_events.push(format!(
-                            "[t={:.1}] out of the cordon - {:.0} s to lose them",
-                            self.now, EVADE_S
-                        ));
-                    } else if self.now - incident.evading_since.unwrap_or(self.now) >= EVADE_S {
-                        clear_wanted = true;
-                        for unit in &incident.units {
-                            to_despawn.push(unit.entity);
-                        }
-                        new_events.push(format!(
-                            "[t={:.1}] the suspect got away - wanted cleared, {} unit(s) withdrawn",
-                            self.now,
-                            incident.units.len()
-                        ));
-                        finished.push(incident.id);
-                    }
-                } else if incident.evading_since.take().is_some() {
-                    new_events.push(format!(
-                        "[t={:.1}] contact re-established - evade cancelled",
-                        self.now
-                    ));
-                }
-            } else {
-                incident.evading_since = None;
-            }
-        }
-
-        for entity in to_despawn {
-            host_time!(host_us, self.host.despawn(entity));
-        }
-        if clear_wanted {
-            if let Err(err) = host_time!(host_us, self.host.set_wanted(0)) {
-                new_events.push(format!("wanted clear failed: {err}"));
-            }
-        }
-        self.incidents.retain(|i| !finished.contains(&i.id));
-        self.events.extend(new_events);
-
         let logic_us = elapsed_us(&tick_start).saturating_sub(ui_us);
 
         // Phone apps: register missing tiles and collect their launches before
@@ -559,7 +440,7 @@ impl<H: Host> Engine<H> {
         let phone_start_us = elapsed_us(&tick_start);
         let (logs, emitted, toasts, metrics, notes) = match self.ext.as_ref() {
             Some(runtime) => {
-                let outcome = runtime.tick(dt);
+                let outcome = runtime.tick_with(dt, Some(&mut crate::api::HostGame(&mut self.host)));
                 ext_spans = outcome.spans;
                 interrupted = outcome.interrupted;
                 // The apps' screens: their draw callbacks fill the phone
@@ -567,7 +448,7 @@ impl<H: Host> Engine<H> {
                 self.phone
                     .drawing
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                runtime.phone_tick();
+                runtime.phone_tick_with(Some(&mut crate::api::HostGame(&mut self.host)));
                 phone_spans = runtime.take_phone_spans();
                 self.phone
                     .drawing
