@@ -14,6 +14,13 @@
  *
  * A module is loaded by Core from <package>/modules/<id>/ together with its
  * srk.json manifest; see modules/README.md.
+ *
+ * A module runs on Core's tick thread, inside the game's process. Every
+ * exported function must catch its own panics: an unwind across this ABI
+ * aborts the whole game. Core guards its side of every entry (catch_unwind,
+ * a per-call time limit, a watchdog for calls that never return) and
+ * disables a module that panics or overruns, but a hard fault inside a
+ * module (bad pointer, wrong native argument) still takes the process down.
  */
 #ifndef SRK_ABI_H
 #define SRK_ABI_H

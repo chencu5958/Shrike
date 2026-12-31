@@ -1,0 +1,19 @@
+{
+  "schema": "shrike.ext.v1",
+  "id": "shrike-music",
+  "name": "Shrike Music",
+  "version": "0.2.0",
+  "entry": "shrike-music.js",
+  "author": "chencu5958",
+  "description": "Official Shrike music player on the phone display: charts, search, cover art, lyrics and spectrum. No source is built in: add a Shrike Music Source v1 endpoint under 音源 and grant its host in shrike.ini",
+  "api": 1,
+  "background": [
+    "audio"
+  ],
+  "bus": {
+    "namespace": "music",
+    "publish": [
+      "music.nowPlaying"
+    ]
+  }
+}
