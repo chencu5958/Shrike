@@ -150,6 +150,9 @@ pub struct UiFrame {
     pub images: Vec<ImageUpload>,
     /// Bumped on every image change so the host only re-reads the list then.
     pub images_generation: u64,
+    /// Retained UI nodes (see DESIGN-retained-ui-tree.md); ids stay valid while
+    /// the node lives.
+    pub tree: tree::Tree,
 }
 
 impl UiFrame {
@@ -405,6 +408,7 @@ pub type SharedUi = Arc<Mutex<UiFrame>>;
 pub fn shared() -> SharedUi {
     Arc::new(Mutex::new(UiFrame::default()))
 }
+pub mod tree;
 mod toast;
 pub use toast::*;
 

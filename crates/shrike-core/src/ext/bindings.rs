@@ -511,6 +511,23 @@ pub(super) fn install(
             })?,
         )?;
     }
+    // The retained node tree: `shrike.ui.patch(nums, texts)`. Returns the
+    // ids of the nodes the batch created (see `ui::tree::apply`).
+    {
+        let ui = ui.clone();
+        let phone = phone.clone();
+        globals.set(
+            "__shrike_ui_patch",
+            Function::new(
+                ctx.clone(),
+                move |nums: Vec<f64>, texts: Vec<String>| -> Vec<f64> {
+                    let ui = target(&ui, &phone);
+                    let mut frame = ui.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::ui::tree::apply(&mut frame.tree, &nums, &texts)
+                },
+            )?,
+        )?;
+    }
     {
         globals.set(
             "__shrike_ui_measure",

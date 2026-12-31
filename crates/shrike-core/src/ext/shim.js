@@ -243,6 +243,9 @@ var shrike = (function () {
           (a === undefined || a === null) ? 1 : a, Number(maxSide) || 0]);
       },
       layout: function (json) { return __shrike_ui_layout(String(json)); },
+      // The retained node tree: one batch of patches (see ui::tree::apply);
+      // returns the ids of the nodes the batch created.
+      patch: function (nums, texts) { return __shrike_ui_patch(nums, texts || []); },
       // The kit's layout path: a flat number list in, a flat number list
       // out (no JSON on either side); `{ok, n, t}` or `{ok: false, error}`.
       layoutFlat: function (nums, texts) {
