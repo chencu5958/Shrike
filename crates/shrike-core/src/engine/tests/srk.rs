@@ -418,7 +418,7 @@ fn the_shipped_doom_module_is_audited_loaded_from_modules_and_runs() {
     // The packed manifest carries its metadata too.
     assert_eq!(m.version.as_deref(), Some("0.1.0"));
     assert_eq!(m.author.as_deref(), Some("chencu5958"));
-    assert_eq!(m.repo.as_deref(), Some("https://github.com/chencu5958/HelpMe"));
+    assert_eq!(m.repo.as_deref(), Some("https://github.com/chencu5958/Shrike"));
     assert!(m.description.is_some());
     assert_eq!(m.byline(), ", v0.1.0, by chencu5958");
 

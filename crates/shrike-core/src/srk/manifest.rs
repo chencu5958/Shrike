@@ -327,12 +327,12 @@ mod tests {
     fn manifest_meta_is_optional_and_checked() {
         let with_meta = GOOD.replace(
             "\"dll\": \"srk_doom.dll\"",
-            "\"dll\": \"srk_doom.dll\", \"version\": \"0.1.0\", \"author\": \"chencu5958\", \"repo\": \"https://github.com/chencu5958/HelpMe\", \"description\": \"Doom on the phone\"",
+            "\"dll\": \"srk_doom.dll\", \"version\": \"0.1.0\", \"author\": \"chencu5958\", \"repo\": \"https://github.com/chencu5958/Shrike\", \"description\": \"Doom on the phone\"",
         );
         let m = parse_manifest(&with_meta, "doom").unwrap();
         assert_eq!(m.version.as_deref(), Some("0.1.0"));
         assert_eq!(m.author.as_deref(), Some("chencu5958"));
-        assert_eq!(m.repo.as_deref(), Some("https://github.com/chencu5958/HelpMe"));
+        assert_eq!(m.repo.as_deref(), Some("https://github.com/chencu5958/Shrike"));
         assert_eq!(m.byline(), ", v0.1.0, by chencu5958");
 
         // No sha256 at all: the package's pin is the only hash check.
