@@ -66,8 +66,22 @@ impl GameHost for Bridge {
     }
 
     fn spawn(&mut self, kind: u32, scene: u32, flags: u32) -> Option<u64> {
-        let target = world::target(&self.table, scene)?;
-        world::spawn(&self.table, kind, target, flags)
+        let Some(target) = world::target(&self.table, scene) else {
+            self.table.log(
+                world::LOG_WARN,
+                "911: no spawn target: the map waypoint is not set (or the player is not there)",
+            );
+            return None;
+        };
+        world::spawn_at(&self.table, kind, target, flags, scene == 1)
+    }
+
+    fn officer_down(&mut self) -> bool {
+        world::take_officer_down()
+    }
+
+    fn pressure(&mut self, _scene: u32) -> u32 {
+        world::pressure()
     }
 
     fn despawn(&mut self, entity: u64) {
@@ -86,5 +100,9 @@ impl GameHost for Bridge {
     /// watch the units on the road.
     fn tick(&mut self, dt: f64) {
         world::tick(&self.table, dt as f32);
+    }
+
+    fn log(&mut self, msg: &str) {
+        self.table.log(world::LOG_WARN, msg);
     }
 }

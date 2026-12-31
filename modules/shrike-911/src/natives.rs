@@ -70,6 +70,96 @@ pub const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
 /// `TASK::_TASK_HELI_GO_TO_COORD(h heli, v3 target, f32 speed)`.
 pub const TASK_HELI_GO_TO_COORD: u64 = 0x7A6D_F518_FE8F_00DA;
 
+/// `ITEMSETS::CREATE_ITEMSET(b)` -> i32 set handle (0 = none).
+pub const CREATE_ITEMSET: u64 = 0xCCDF_F9A5_5E50_E9F7;
+/// `ENTITY::_GET_ENTITIES_NEAR_POINT(v3 pos, f32 radius, i32 set, i32 kind)`
+/// -> i32: fills the set with the entities of that kind around the point.
+pub const GET_ENTITIES_NEAR_POINT: u64 = 0xF9AC_E1E1_A64A_83B4;
+/// `ITEMSETS::GET_ITEMSET_SIZE(i32 set)` -> i32.
+pub const GET_ITEMSET_SIZE: u64 = 0x539F_E756_AA0D_1C8A;
+/// `ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET(i32 index, i32 set)` -> i32 item.
+pub const GET_INDEXED_ITEM_IN_ITEMSET: u64 = 0xF054_89ED_D8A5_D1D3;
+/// `MISC::_GET_PED_FROM_INDEXED_ITEM(i32 item)` -> `h`.
+pub const GET_PED_FROM_INDEXED_ITEM: u64 = 0xBF98_232B_C004_EAAC;
+/// `ITEMSETS::DESTROY_ITEMSET(i32 set)`.
+pub const DESTROY_ITEMSET: u64 = 0xEFAB_646D_8ED4_3960;
+/// `PED::_IS_PED_A_COP(h ped)` -> bool.
+pub const IS_PED_A_COP: u64 = 0xCC53_2654_BF7A_E433;
+/// `PED::IS_PED_IN_COMBAT(h ped, h target)` -> bool.
+pub const IS_PED_IN_COMBAT: u64 = 0x9959_D871_B7A6_0E03;
+/// `PED::IS_PED_SHOOTING(h ped)` -> bool.
+pub const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
+/// `ENTITY::IS_ENTITY_DEAD(h entity)` -> bool.
+pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+/// `PED::IS_PED_DEAD_OR_DYING(h ped, b)` -> bool (down, not yet dead).
+pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
+/// `ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(h, h, b, b)` -> bool.
+pub const HAS_ENTITY_CLEAR_LOS_TO_ENTITY: u64 = 0xD2DC_5E53_0320_0848;
+/// `TASK::CLEAR_PED_TASKS(h ped, b)`.
+pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+/// `WEAPON::SET_CURRENT_PED_WEAPON(h ped, u32 weapon, b, i32, b, b, i32)`.
+pub const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
+/// `WEAPON::GET_BEST_PED_WEAPON(h ped, b)` -> u32.
+pub const GET_BEST_PED_WEAPON: u64 = 0x7477_751D_7B7C_1671;
+/// `WEAPON::HAS_PED_GOT_WEAPON(h ped, u32 weapon, b)` -> bool.
+pub const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
+/// `AUDIO::STOP_PED_SPEAKING(h ped, b)`.
+pub const STOP_PED_SPEAKING: u64 = 0xAADF_1C2C_629B_28BF;
+/// `ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED(h entity)`: hand the entity back
+/// to the game (it is cleaned up on its own).
+pub const SET_ENTITY_AS_NO_LONGER_NEEDED: u64 = 0xE9D4_698B_B68E_2D07;
+/// `PED::_BLOCK_PED_CLEANUP_FOR_TIME(h ped, i32 time)`: 0 releases a cleanup
+/// block set earlier.
+pub const BLOCK_PED_CLEANUP_FOR_TIME: u64 = 0xF9F9_2877_E2DC_2C08;
+
+/// `TASK::TASK_GO_TO_COORD_ANY_MEANS(h ped, v3 coords, f32 speed, h vehicle,
+/// b use_long_range, u32 flags, f32)`.
+pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x8705_C177_A43B_B734;
+
+/// `PED::GET_PED_RELATIONSHIP_GROUP_HASH(h ped)` -> u32.
+pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26_A0FB_8242_2FB7;
+/// `PED::ADD_RELATIONSHIP_GROUP(u32 group, u32* out)` -> bool.
+pub const ADD_RELATIONSHIP_GROUP: u64 = 0xD6A6_DBC9_C781_CF9A;
+/// `PED::SET_RELATIONSHIP_BETWEEN_GROUPS(i32 relation, u32 a, u32 b)`.
+pub const SET_RELATIONSHIP_BETWEEN_GROUPS: u64 = 0xC8A5_C852_40DA_1476;
+/// `PED::SET_PED_RELATIONSHIP_GROUP_HASH(h ped, u32 group)`.
+pub const SET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x7D62_226D_37F5_8B53;
+
+/// The game's 32-bit joaat hash (relationship groups, weapon groups): the
+/// name folded to lower case.
+pub fn joaat(name: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in name.bytes() {
+        h = h.wrapping_add(b.to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// `TASK::TASK_VEHICLE_SHOOT_AT_COORD(h vehicle, v3 coords)`: the fire
+/// truck's water cannon.
+pub const TASK_VEHICLE_SHOOT_AT_COORD: u64 = 0x2C63_6492_AE6F_8691;
+
+/// `INTERIOR::GET_INTERIOR_AT_COORDS(v3)` -> i32 interior id (0 = outside).
+pub const GET_INTERIOR_AT_COORDS: u64 = 0xA3B9_6F8F_322C_9361;
+/// `INTERIOR::IS_COLLISION_MARKED_OUTSIDE(v3)` -> bool.
+pub const IS_COLLISION_MARKED_OUTSIDE: u64 = 0xAE81_DA4D_0D6E_C694;
+/// `INTERIOR::IS_INTERIOR_READY(i32 interior)` -> bool.
+pub const IS_INTERIOR_READY: u64 = 0x2BA2_4037_6BEA_9F2D;
+
+/// `WATER::GET_WATER_HEIGHT(v3 pos, f32* out)` -> bool: the water surface
+/// height at a point inside water.
+pub const GET_WATER_HEIGHT: u64 = 0xD77E_C096_0357_4DC0;
+
+/// `PED::SET_PED_ARMOUR(h ped, i32 armour)`.
+pub const SET_PED_ARMOUR: u64 = 0x3447_39AA_F8F2_9535;
+
+/// `MISC::_GET_VEHICLE_FROM_INDEXED_ITEM(i32 item)` -> `h`.
+pub const GET_VEHICLE_FROM_INDEXED_ITEM: u64 = 0xE8C8_E64C_1A87_3751;
+
 /// The game's 64-bit model hash: MurmurHash3 (x64_128, seed 0, low 64 bits)
 /// of the model name, folded to lower case with a backslash read as a slash
 /// (the game's own model-name table does the same). This is what
@@ -148,6 +238,13 @@ pub fn mm3_64(name: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joaat_is_the_games_32_bit_hash() {
+        // The game's police relationship group, and a model name.
+        assert_eq!(joaat("COP"), 0xA49E_591C);
+        assert_eq!(joaat("adder"), 0xB779_A091);
+    }
 
     #[test]
     fn the_model_hash_is_the_games_64_bit_murmur3() {

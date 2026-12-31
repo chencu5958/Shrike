@@ -642,8 +642,9 @@ var shrike = (function () {
         // Failed its draw too many times in a row: the app is out of service
         // until its extension is reloaded; the screen goes back to home.
         if (__shrike_ext_degraded(a.ext || "")) {
-          __shrike_phone_done(a.id);
-          lastActive = "";
+          // Out of service until its extension is reloaded: the app is not
+          // called again, and the screen stays up with an empty frame so Core
+          // draws the failure card in its place.
           return;
         }
         var taps = __shrike_phone_taps(a.id);

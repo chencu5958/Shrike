@@ -152,9 +152,9 @@ function tierName(i: number): string {
 function services(): Service[] {
 	const d = dict();
 	return [
-		{ key: "police", label: d.svcPolice, color: "#2f6fed", glyph: d.svcPoliceGlyph, desc: d.svcPoliceDesc, unit: "Patrol 12", eta: 18, role: "patrol" },
-		{ key: "fire", label: d.svcFire, color: "#e8662a", glyph: d.svcFireGlyph, desc: d.svcFireDesc, unit: "Fire 2", eta: 24, role: "fire" },
-		{ key: "ems", label: d.svcEms, color: "#1f9d63", glyph: d.svcEmsGlyph, desc: d.svcEmsDesc, unit: "EMS 5", eta: 21, role: "ems" },
+		{ key: "police", label: d.svcPolice, color: "#2f6fed", glyph: d.svcPoliceGlyph, desc: d.svcPoliceDesc, unit: "Patrol 1", eta: 18, role: "patrol" },
+		{ key: "fire", label: d.svcFire, color: "#e8662a", glyph: d.svcFireGlyph, desc: d.svcFireDesc, unit: "Fire 1", eta: 24, role: "fire" },
+		{ key: "ems", label: d.svcEms, color: "#1f9d63", glyph: d.svcEmsGlyph, desc: d.svcEmsDesc, unit: "EMS 1", eta: 21, role: "ems" },
 	];
 }
 
@@ -171,7 +171,7 @@ const SETTINGS: { title: GroupTitle; beta?: boolean; rows: { key: string; def: b
 		title: "groupDispatch",
 		rows: [
 			{ key: "wanted", def: true },
-			{ key: "assault", def: false },
+			{ key: "assault", def: true },
 			{ key: "exempt", def: true },
 			{ key: "bystander", def: true },
 		],
@@ -181,10 +181,10 @@ const SETTINGS: { title: GroupTitle; beta?: boolean; rows: { key: string; def: b
 		rows: [
 			{ key: "kneel", def: true },
 			{ key: "hose", def: true },
-			{ key: "cannon", def: false },
+			{ key: "cannon", def: true },
 			{ key: "k9", def: true },
 			{ key: "tow", def: true },
-			{ key: "tow_fixed", def: false },
+			{ key: "tow_fixed", def: true },
 		],
 	},
 	{
@@ -198,7 +198,7 @@ const SETTINGS: { title: GroupTitle; beta?: boolean; rows: { key: string; def: b
 		title: "groupExperimental",
 		beta: true,
 		rows: [
-			{ key: "coast_guard", def: false },
+			{ key: "coast_guard", def: true },
 			{ key: "tank", def: false },
 			{ key: "john_wick", def: false },
 		],
@@ -299,26 +299,7 @@ function mockCore(initial: Record<string, boolean>): CoreApi {
 		{
 			id: "self",
 			waypoint: false,
-			tier: 3,
-			shooters: 1,
-			evading: 0,
-			quiet: 0,
-			water: false,
-			fire: 0,
-			injured: 0,
-			blocked: 0,
-			assault: false,
-			units: [
-				{ id: "u1", role: "patrol", name: "Patrol 12", status: "enroute", eta: 14, total: 24, dist: 240 },
-				{ id: "u2", role: "swat", name: "SWAT 2", status: "onscene", eta: 0, total: 0, dist: 0 },
-				{ id: "u3", role: "air", name: "Air 1", status: "searching", eta: 0, total: 0, dist: 0 },
-				{ id: "u4", role: "ems", name: "EMS 3", status: "onscene", eta: 0, total: 0, dist: 0 },
-			],
-		},
-		{
-			id: "wp",
-			waypoint: true,
-			tier: 1,
+			tier: 0,
 			shooters: 0,
 			evading: 0,
 			quiet: 0,
@@ -327,16 +308,30 @@ function mockCore(initial: Record<string, boolean>): CoreApi {
 			injured: 0,
 			blocked: 0,
 			assault: false,
-			units: [{ id: "u5", role: "patrol", name: "Patrol 7", status: "enroute", eta: 22, total: 26, dist: 240 }],
+			units: [],
+		},
+		{
+			id: "wp",
+			waypoint: true,
+			tier: 0,
+			shooters: 0,
+			evading: 0,
+			quiet: 0,
+			water: false,
+			fire: 0,
+			injured: 0,
+			blocked: 0,
+			assault: false,
+			units: [],
 		},
 	];
 	const call: Call = { state: "idle" };
-	let nextId = 10;
-	let patrolN = 13;
-	let swatN = 3;
-	let airN = 2;
-	let fireN = 3;
-	let emsN = 6;
+	let nextId = 1;
+	let patrolN = 1;
+	let swatN = 1;
+	let airN = 1;
+	let fireN = 1;
+	let emsN = 1;
 	let k9N = 1;
 	let towN = 1;
 	let boatN = 1;

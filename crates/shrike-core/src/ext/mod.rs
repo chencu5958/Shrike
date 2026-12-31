@@ -678,6 +678,11 @@ impl ExtRuntime {
             .unwrap_or(0)
     }
 
+    /// The extension that registered the phone app `app` (`shrike.phone.app`).
+    pub fn app_owner(&self, app: &str) -> Option<String> {
+        self.shared.borrow().app_ext.get(app).cloned()
+    }
+
     /// Names of the extensions that were degraded (their tick and draw
     /// callbacks are skipped until they are loaded again).
     pub fn degraded_extensions(&self) -> Vec<String> {

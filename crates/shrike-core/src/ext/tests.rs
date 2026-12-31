@@ -782,13 +782,14 @@ fn a_throwing_app_draw_keeps_the_last_good_frame_and_degrades_the_app() {
         "the degraded extension is toasted"
     );
 
-    // The next tick does not call the degraded app any more: the screen goes
-    // back to the phone home, and the other app still draws.
+    // The next tick does not call the degraded app any more: its screen stays
+    // up with an empty frame (Core draws the failure card there), and the
+    // other app still draws.
     assert!(tick(&ext, &phone));
     let logs = ext.take_logs();
     assert!(!logs.iter().any(|l| l.contains("flaky")), "{logs:?}");
-    assert_eq!(phone.active(), None, "the degraded app's screen closed");
-    assert_eq!(glass_len(&phone), 0);
+    assert_eq!(phone.active().as_deref(), Some("flaky"), "the degraded app's screen stays up");
+    assert_eq!(glass_len(&phone), 0, "and draws nothing itself");
     phone.set_active("calm");
     assert!(tick(&ext, &phone));
     assert_eq!(glass_len(&phone), 1, "the other app still draws");

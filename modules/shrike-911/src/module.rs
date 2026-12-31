@@ -235,6 +235,7 @@ mod tests {
     #[test]
     fn advance_returns_the_counted_down_state() {
         let mut m = module();
+        let _ = reply(&mut m, "dispatch", "[\"self\"]");
         let v = json::parse(&reply(&mut m, "advance", "[1]")).unwrap();
         let scenes = match v.get("scenes") {
             Some(Json::Array(items)) => items,
@@ -246,9 +247,9 @@ mod tests {
         };
         let patrol = units
             .iter()
-            .find(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 12"))
+            .find(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 1"))
             .unwrap();
-        assert_eq!(patrol.get("eta").and_then(Json::as_f64), Some(13.0));
+        assert_eq!(patrol.get("eta").and_then(Json::as_f64), Some(15.0));
         // Garbage arguments are not a crash: the state comes back unchanged.
         let before = m.core().clock();
         let v = json::parse(&reply(&mut m, "advance", "[\"soon\"]")).unwrap();
@@ -278,7 +279,7 @@ mod tests {
             Some(Json::Array(items)) => items,
             _ => panic!("units"),
         };
-        assert!(units.iter().any(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 13")));
+        assert!(units.iter().any(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 1")));
         // The reply buffer is reused: a second call overwrites it in place
         // and stays valid until the next one.
         let a = reply(&mut m, "state", "[]");
@@ -324,7 +325,9 @@ mod tests {
             Some(Json::Array(items)) => items,
             _ => panic!("units"),
         };
-        assert!(units.iter().any(|u| u.get("name").and_then(Json::as_str) == Some("Patrol 13")));
+        // The fake game answered UNAVAILABLE to everything, so the waypoint
+        // lookup failed and no unit was sent: nothing fake is shown.
+        assert!(units.is_empty(), "{units:?}");
 
         // The exported create2 hands the same table to the module.
         let api = crate::srk_module_create2(&host, &game as *const SrkGameApiV1);

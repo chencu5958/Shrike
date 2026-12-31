@@ -20,12 +20,30 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use srk_abi::{
-    NativeArgs, NativeResult, SRK_NATIVE_MAX_RETURNS, SRK_NATIVE_OK, SRK_NATIVE_UNAVAILABLE,
-    SrkGameApiV1, SrkHostApiV1,
+    NativeArgs, NativeResult, SRK_NATIVE_MAX_RETURNS, SRK_NATIVE_OK, SrkGameApiV1, SrkHostApiV1,
 };
 
-use crate::core::{FLAG_ASSAULT, FLAG_KNEEL};
+use crate::core::{FLAG_ASSAULT, FLAG_CANNON, FLAG_COAST_GUARD, FLAG_KNEEL};
 use crate::natives;
+
+mod doors;
+mod drive;
+mod life;
+
+mod engage;
+mod gear;
+mod math;
+mod roles;
+mod spawn;
+mod water;
+
+pub use life::*;
+use drive::*;
+use spawn::*;
+
+pub use math::{Handle, Vec3};
+use math::ResultHandle;
+use roles::*;
 
 /// The host's tables as this module got them: the game's native surface
 /// (`native` / `native_hash`) and the host table (the log). Copies, valid for
@@ -62,7 +80,7 @@ impl Table {
     }
 
     /// Write a line to Core's log through the host table.
-    fn log(&self, _level: u8, msg: &str) {
+    pub fn log(&self, _level: u8, msg: &str) {
         if let Some(log) = self.host.log {
             log(self.host.ctx, msg.as_ptr(), msg.len());
         }
@@ -72,79 +90,13 @@ impl Table {
 /// The host table's log levels as this file passes them (the table's `log`
 /// has no level; the number only picks the wording).
 const LOG_INFO: u8 = 0;
-const LOG_WARN: u8 = 1;
-
-/// A 16-byte RAGE entity handle: two consecutive slots.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Handle {
-    pub lo: u64,
-    pub hi: u64,
-}
-
-impl Handle {
-    pub fn is_null(&self) -> bool {
-        self.lo == 0 && self.hi == 0
-    }
-}
-
-/// A position in game world space (metres).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Vec3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
-
-impl Vec3 {
-    pub fn distance(self, other: Self) -> f32 {
-        let dx = self.x - other.x;
-        let dy = self.y - other.y;
-        let dz = self.z - other.z;
-        (dx * dx + dy * dy + dz * dz).sqrt()
-    }
-}
-
-/// The unit kinds, in the order of [`ROLES`].
-pub const KIND_PATROL: u32 = 0;
-pub const KIND_SWAT: u32 = 1;
-pub const KIND_AIR: u32 = 2;
-pub const KIND_EMS: u32 = 3;
-pub const KIND_FIRE: u32 = 4;
-pub const KIND_K9: u32 = 5;
-pub const KIND_TOW: u32 = 6;
-pub const KIND_BOAT: u32 = 7;
-pub const KIND_TANK: u32 = 8;
-
-/// What the host knows about a unit: on the way, on scene or gone (the
-/// values the dispatch core reads from its host).
-pub const UNIT_ENROUTE: u8 = 0;
-pub const UNIT_ON_SCENE: u8 = 1;
-pub const UNIT_LOST: u8 = 2;
-
-/// A [`NativeResult`] handle: the two slots starting at `at`.
-fn handle_at(r: &NativeResult, at: usize) -> Handle {
-    let (lo, hi) = r.handle_at(at);
-    Handle { lo, hi }
-}
-
-/// The handle helpers on the native results.
-trait ResultHandle {
-    fn h(&self) -> Handle;
-    fn h_at(&self, at: usize) -> Handle;
-}
-
-impl ResultHandle for NativeResult {
-    fn h(&self) -> Handle {
-        handle_at(self, 0)
-    }
-    fn h_at(&self, at: usize) -> Handle {
-        handle_at(self, at)
-    }
-}
+pub const LOG_WARN: u8 = 1;
 
 /// How far from the scene a unit is spawned (metres), before the closest
 /// road node is looked up.
 const SPAWN_DIST_M: f32 = 110.0;
+/// Where a unit comes from: city block, town, countryside (m).
+const SPAWN_RINGS: [f32; 3] = [80.0, 110.0, 140.0];
 /// Seconds a tracked spawn may take before the unit is given up.
 const SPAWN_TIMEOUT_S: f32 = 12.0;
 /// Seconds a failed unit stays in the table: long enough for Core to read
@@ -160,170 +112,52 @@ const DRIVE_SPEED_MPS: f32 = 20.0;
 const DRIVE_FLAGS: i32 = 0x0010_4083;
 const STOP_RANGE_M: f32 = 5.0;
 const STRAIGHT_DIST_M: f32 = 8.0;
-/// `WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED`'s reason: `LoadOut`.
-const REASON_LOADOUT: u32 = 0x0665_32DD;
-/// `lo_police_officer`: the police officer loadout (pistol).
-const LOADOUT_POLICE: u32 = 0xADBC_0C67;
-/// The assault rifle item (`_GIVE_ITEM_TO_PED`).
-const ITEM_RIFLE: u32 = 0xA13B_CF8E;
 /// `kneel_inspect` (vise-menu's scenario catalog): a medic kneeling down.
 const SCENARIO_KNEEL: u32 = 0x1A93_38C9;
 /// Seconds a unit may drive before it counts as on scene anyway (a car
 /// stuck in traffic, a helicopter that never got its task).
 const DRIVE_TIMEOUT_S: f32 = 90.0;
-
-/// One crew member a role brings.
-struct Crew {
-    /// Ped model (a verified 1.0.2.1 model).
-    model: &'static str,
-    /// `WEAPON::_GIVE_WEAPON_COLLECTION_TO_PED` loadout, `0` for none.
-    loadout: u32,
-    /// One weapon item to give (`_GIVE_ITEM_TO_PED`), `0` for none.
-    item: u32,
-}
-
-/// What a role is made of.
-struct Role {
-    /// Vehicle models to try, in order: a model the game refuses falls
-    /// through to the next.
-    vehicles: &'static [&'static str],
-    crew: &'static [Crew],
-}
-
-const POLICE: &str = "s_m_x_vc_policedispatch_00";
-const SWAT: &str = "s_m_x_aa_armoredswat_00";
-const EMT: &str = "s_m_x_aa_emt_00";
-const FIRE: &str = "s_m_x_vd_firefighteruniform_00";
-const USCG: &str = "s_m_x_aa_coastguardtacticalheavy_00";
-const PILOT: &str = "s_m_x_aa_navypilot_00";
-const CIVILIAN: &str = "a_m_y_skater_01";
-/// A police dog (Belgian Malinois): the k9 unit's dog.
-const DOG: &str = "crm_dog_malinoisbelgian_m_00";
-
-/// The role table, in the order of the `KIND_*` constants.
-static ROLES: [Role; 9] = [
-    // patrol: a patrol car with one officer.
-    Role {
-        vehicles: &["stanierg2", "stanier"],
-        crew: &[Crew {
-            model: POLICE,
-            loadout: LOADOUT_POLICE,
-            item: 0,
-        }],
-    },
-    // swat: the riot van, two armoured officers with rifles.
-    Role {
-        vehicles: &["riot"],
-        crew: &[
-            Crew {
-                model: SWAT,
-                loadout: 0,
-                item: ITEM_RIFLE,
-            },
-            Crew {
-                model: SWAT,
-                loadout: 0,
-                item: ITEM_RIFLE,
-            },
-        ],
-    },
-    // air: the police helicopter with its pilot.
-    Role {
-        vehicles: &["polmav"],
-        crew: &[Crew {
-            model: PILOT,
-            loadout: 0,
-            item: 0,
-        }],
-    },
-    // ems: the ambulance, two paramedics.
-    Role {
-        vehicles: &["ambulance", "ambulance2"],
-        crew: &[
-            Crew {
-                model: EMT,
-                loadout: 0,
-                item: 0,
-            },
-            Crew {
-                model: EMT,
-                loadout: 0,
-                item: 0,
-            },
-        ],
-    },
-    // fire: the pumper, two firefighters.
-    Role {
-        vehicles: &["firetruk2"],
-        crew: &[
-            Crew {
-                model: FIRE,
-                loadout: 0,
-                item: 0,
-            },
-            Crew {
-                model: FIRE,
-                loadout: 0,
-                item: 0,
-            },
-        ],
-    },
-    // k9: a patrol car with an officer and the dog.
-    Role {
-        vehicles: &["stanierg2", "stanier"],
-        crew: &[
-            Crew {
-                model: POLICE,
-                loadout: LOADOUT_POLICE,
-                item: 0,
-            },
-            Crew {
-                model: DOG,
-                loadout: 0,
-                item: 0,
-            },
-        ],
-    },
-    // tow: the tow truck with its driver.
-    Role {
-        vehicles: &["towtruck"],
-        crew: &[Crew {
-            model: CIVILIAN,
-            loadout: 0,
-            item: 0,
-        }],
-    },
-    // boat: the coast guard boat with a tactical officer.
-    Role {
-        vehicles: &["coastguard"],
-        crew: &[Crew {
-            model: USCG,
-            loadout: 0,
-            item: 0,
-        }],
-    },
-    // tank: the tank with its crew.
-    Role {
-        vehicles: &["rhino"],
-        crew: &[Crew {
-            model: POLICE,
-            loadout: 0,
-            item: 0,
-        }],
-    },
-];
+/// Seconds a vehicle may make less than `STUCK_M` of progress before the
+/// drive task is sent again (s).
+const STUCK_S: f32 = 6.0;
+/// Progress under this counts as stuck (m).
+const STUCK_M: f32 = 3.0;
+/// A blocked crew gets out and walks the rest when the scene is this close (m).
+const WALK_M: f32 = 280.0;
+/// How often the drive task is sent again before the crew walks.
+const DRIVE_TRIES: u8 = 3;
+/// Walking speed (m/s).
+const WALK_SPEED: f32 = 2.0;
+/// A unit whose scene has moved this far away from it leaves (m).
+const AWAY_M: f32 = 140.0;
+/// How high the helicopter hovers over the scene (m).
+const HOVER_M: f32 = 25.0;
+/// Seconds a unit stays on a quiet scene before it leaves (s).
+const STAY_S: f32 = 75.0;
+/// Seconds a leaving unit stays in the table before it is gone (s).
+const LEAVE_S: f32 = 1.0;
+/// How far around the tow truck a vehicle to tow is looked for (m).
+const TOW_FIND_M: f32 = 40.0;
+/// Seconds the tow truck takes to hook a vehicle up (s).
+const HOOK_S: f32 = 5.0;
 
 /// Where a unit is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    /// Waiting for the game to finish creating the vehicle and the crew.
-    Spawning,
-    /// On the road: the driver has the driving task.
-    Driving,
+    /// The vehicle was asked for.
+    Load,
+    /// The vehicle exists; the crew is asked for.
+    Car,
+    /// The driver has the drive task.
+    Drive,
     /// The vehicle reached the scene.
-    Arrived,
-    /// The spawn failed: Core sees the unit as gone.
-    Failed,
+    Stage,
+    /// The crew is out of the vehicle, working the scene.
+    Out,
+    /// The unit is leaving the scene.
+    Leave,
+    /// The unit is gone (failed or left).
+    Gone,
 }
 
 struct Unit {
@@ -343,6 +177,22 @@ struct Unit {
     seq: u32,
     /// True once the driver has the driving task.
     driving: bool,
+    /// Where the vehicle was when progress was last checked.
+    last_at: Option<Vec3>,
+    /// Seconds since the vehicle last made `STUCK_M` of progress.
+    moved_at: f32,
+    /// How often the drive task was sent again because the unit was stuck.
+    drive_tries: u8,
+    /// Seconds spent in the current stage.
+    phase_t: f32,
+    /// True once an officer of the unit going down was reported.
+    down_reported: bool,
+    /// The vehicle a tow unit is hooking up, and for how long (s).
+    tow_target: Option<Handle>,
+    tow_t: f32,
+    /// True when the unit was sent to the map waypoint (a distraction call:
+    /// everyone around the marker is a target).
+    waypoint: bool,
 }
 
 /// Which part of a unit a tracked spawn request is for.
@@ -379,6 +229,14 @@ impl Game {
 }
 
 static GAME: OnceLock<Mutex<Game>> = OnceLock::new();
+
+/// Set when an officer goes down on a scene (Core asks for it and sends EMS).
+static DOWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once after an officer went down (Core takes the flag).
+pub fn take_officer_down() -> bool {
+    DOWNED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
 
 fn game() -> MutexGuard<'static, Game> {
     GAME.get_or_init(|| Mutex::new(Game::new()))
@@ -443,669 +301,42 @@ pub fn target(host: &Table, scene: u32) -> Option<Vec3> {
     }
 }
 
-/// Spawn a unit near `target` and hand back the id Core tracks it by. `None`
-/// when the game refused the spawn outright (no native bridge, all vehicle
-/// models refused, queue full): the unit then lives in the model only.
-pub fn spawn(host: &Table, kind: u32, target: Vec3, flags: u32) -> Option<u64> {
-    if !host.available() {
-        return None;
-    }
-    let role = &ROLES[kind as usize];
-    if role.vehicles.is_empty() {
-        return None;
-    }
-    let mut g = game();
-    let seq = g.seq;
-    g.seq = g.seq.wrapping_add(1);
-    let (at, heading) = spawn_point(host, kind, target, seq);
-    let mut request = 0;
-    let mut tried = 0;
-    for (i, model) in role.vehicles.iter().enumerate() {
-        request = ask_vehicle(host, model, at, heading);
-        tried = i + 1;
-        if request != 0 {
-            break;
-        }
-    }
-    if request == 0 {
-        host.log(
-            LOG_WARN,
-            &format!(
-                "911: the game refused to create a {} unit",
-                kind_name(kind)
-            ),
-        );
-        return None;
-    }
-    let id = g.next_id;
-    g.next_id += 1;
-    g.units.insert(
-        id,
-        Unit {
-            kind,
-            flags,
-            target,
-            vehicle: None,
-            crew: vec![None; role.crew.len()],
-            stage: Stage::Spawning,
-            age: 0.0,
-            vehicle_try: tried - 1,
-            seq,
-            driving: false,
-        },
-    );
-    g.pending.push(Pending {
-        request,
-        id,
-        part: Part::Vehicle,
-        age: 0.0,
-    });
-    Some(id)
-}
 
-/// Remove a unit: its vehicle, its crew and any spawn still in flight.
-pub fn despawn(host: &Table, id: u64) {
-    let mut g = game();
-    let Some(unit) = g.units.remove(&id) else {
-        return;
-    };
-    g.pending.retain(|p| {
-        if p.id == id {
-            release(host, p.request);
-            false
-        } else {
-            true
-        }
-    });
-    if let Some(vehicle) = unit.vehicle {
-        delete(host, vehicle);
-    }
-    for ped in unit.crew.into_iter().flatten() {
-        delete(host, ped);
-    }
-}
 
-/// Where a unit's vehicle is, while it exists.
-pub fn position(host: &Table, id: u64) -> Option<Vec3> {
-    let vehicle = {
-        let g = game();
-        g.units.get(&id)?.vehicle?
-    };
-    coords(host, vehicle)
-}
 
-/// What the host knows about a unit: on the way, on scene or gone.
-pub fn state(id: u64) -> Option<u8> {
-    let g = game();
-    let unit = g.units.get(&id)?;
-    Some(match unit.stage {
-        Stage::Failed => UNIT_LOST,
-        Stage::Spawning | Stage::Driving => UNIT_ENROUTE,
-        Stage::Arrived => UNIT_ON_SCENE,
-    })
-}
 
-/// One script tick: resolve the tracked spawn requests in flight and watch
-/// the units on the road.
-pub fn tick(host: &Table, dt: f32) {
-    if !host.available() {
-        return;
-    }
-    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
-    let mut g = game();
 
-    // 1. The spawn requests: the game's async create task has an answer.
-    let mut pending = std::mem::take(&mut g.pending);
-    let mut keep: Vec<Pending> = Vec::new();
-    for mut p in pending.drain(..) {
-        p.age += dt;
-        let (answer, handle) = match host.call(
-            natives::CREATE_RESULT,
-            NativeArgs::new().u32(p.request),
-        ) {
-            Some(r) => (r.i32(), r.h_at(1)),
-            // The call itself failed: the request is gone.
-            None => (3, Handle::default()),
-        };
-        match answer {
-            1 => {
-                if p.age > SPAWN_TIMEOUT_S {
-                    release(host, p.request);
-                    failed(host, &mut g, &mut keep, p.id, p.part, "timed out");
-                } else {
-                    keep.push(p);
-                }
-            }
-            2 if !handle.is_null() => {
-                release(host, p.request);
-                ready(host, &mut g, &mut keep, p.id, p.part, handle);
-            }
-            other => {
-                release(host, p.request);
-                let why = if other == 3 {
-                    "the game failed it"
-                } else {
-                    "unknown request"
-                };
-                failed(host, &mut g, &mut keep, p.id, p.part, why);
-            }
-        }
-    }
-    g.pending = keep;
 
-    // 2. The units on the road: arrival and lost vehicles.
-    for unit in g.units.values_mut() {
-        unit.age += dt;
-        if unit.stage == Stage::Failed {
-            continue;
-        }
-        let Some(vehicle) = unit.vehicle else {
-            continue;
-        };
-        if !exists(host, vehicle) {
-            unit.stage = Stage::Failed;
-            unit.age = 0.0;
-            continue;
-        }
-        if unit.stage == Stage::Driving {
-            let arrived = coords(host, vehicle)
-                .map(|at| at.distance(unit.target) <= ARRIVE_M)
-                .unwrap_or(false);
-            if arrived {
-                unit.stage = Stage::Arrived;
-                on_scene(host, unit);
-            } else if unit.age > DRIVE_TIMEOUT_S {
-                // Stuck on the way (traffic, no route): count it on scene so
-                // the scene can still resolve.
-                unit.stage = Stage::Arrived;
-                host.log(
-                    LOG_WARN,
-                    &format!(
-                        "911: the {} unit did not reach the scene in time; counted on scene",
-                        kind_name(unit.kind)
-                    ),
-                );
-                on_scene(host, unit);
-            }
-        }
-    }
 
-    // 3. Failed units are forgotten once Core has had time to read "gone".
-    g.units.retain(|_, unit| {
-        if unit.stage != Stage::Failed || unit.age < FORGET_FAILED_S {
-            return true;
-        }
-        if let Some(vehicle) = unit.vehicle {
-            delete(host, vehicle);
-        }
-        for ped in unit.crew.iter().flatten() {
-            delete(host, *ped);
-        }
-        false
-    });
-}
 
-/// A tracked spawn came back with the game's entity handle.
-fn ready(
-    host: &Table,
-    g: &mut Game,
-    keep: &mut Vec<Pending>,
-    id: u64,
-    part: Part,
-    handle: Handle,
-) {
-    let Some(unit) = g.units.get_mut(&id) else {
-        // The unit was despawned while its request was in flight.
-        delete(host, handle);
-        return;
-    };
-    match part {
-        Part::Vehicle => {
-            unit.vehicle = Some(handle);
-            let _ = host.call(
-                natives::SET_ENTITY_AS_MISSION_ENTITY,
-                NativeArgs::new().handle(handle.lo, handle.hi).bool(true).bool(true),
-            );
-            let _ = host.call(
-                natives::SET_VEHICLE_ENGINE_ON,
-                NativeArgs::new()
-                    .handle(handle.lo, handle.hi)
-                    .bool(true)
-                    .bool(true)
-                    .bool(false),
-            );
-            let role = &ROLES[unit.kind as usize];
-            // The crew is created one request each, at the vehicle.
-            let at = coords(host, handle).unwrap_or(unit.target);
-            let heading = heading(host, handle).unwrap_or(0.0);
-            for (i, crew) in role.crew.iter().enumerate() {
-                let request = ask_ped(host, crew.model, at, heading);
-                if request == 0 {
-                    host.log(
-                        LOG_WARN,
-                        &format!(
-                            "911: the game refused the {} crew member {}",
-                            kind_name(unit.kind),
-                            i + 1
-                        ),
-                    );
-                    continue;
-                }
-                keep.push(Pending {
-                    request,
-                    id,
-                    part: Part::Crew(i),
-                    age: 0.0,
-                });
-            }
-            if keep.iter().all(|p| p.id != id) {
-                drive(host, unit);
-            }
-        }
-        Part::Crew(index) => {
-            if let Some(slot) = unit.crew.get_mut(index) {
-                *slot = Some(handle);
-            }
-            let _ = host.call(
-                natives::SET_ENTITY_AS_MISSION_ENTITY,
-                NativeArgs::new().handle(handle.lo, handle.hi).bool(true).bool(true),
-            );
-            let _ = host.call(
-                natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
-                NativeArgs::new().handle(handle.lo, handle.hi).bool(true),
-            );
-            if let Some(crew) = ROLES[unit.kind as usize].crew.get(index) {
-                if crew.loadout != 0 {
-                    let _ = host.call(
-                        natives::GIVE_WEAPON_COLLECTION_TO_PED,
-                        NativeArgs::new()
-                            .handle(handle.lo, handle.hi)
-                            .u32(crew.loadout)
-                            .u32(REASON_LOADOUT),
-                    );
-                }
-                if crew.item != 0 {
-                    let _ = host.call(
-                        natives::GIVE_ITEM_TO_PED,
-                        NativeArgs::new().handle(handle.lo, handle.hi).u32(crew.item).i32(1),
-                    );
-                }
-            }
-            seat(host, unit);
-            // Every request of the unit has been answered: drive.
-            if keep.iter().all(|p| p.id != id) {
-                drive(host, unit);
-            }
-        }
-    }
-}
 
-/// A tracked spawn failed (or timed out).
-fn failed(
-    host: &Table,
-    g: &mut Game,
-    keep: &mut Vec<Pending>,
-    id: u64,
-    part: Part,
-    why: &str,
-) {
-    let Some(unit) = g.units.get_mut(&id) else {
-        return;
-    };
-    match part {
-        Part::Vehicle => {
-            // Another vehicle model may still be taken.
-            let role = &ROLES[unit.kind as usize];
-            unit.vehicle_try += 1;
-            if let Some(model) = role.vehicles.get(unit.vehicle_try) {
-                let (at, heading) = spawn_point(host, unit.kind, unit.target, unit.seq);
-                let request = ask_vehicle(host, model, at, heading);
-                if request != 0 {
-                    keep.push(Pending {
-                        request,
-                        id,
-                        part: Part::Vehicle,
-                        age: 0.0,
-                    });
-                    return;
-                }
-            }
-            host.log(
-                LOG_WARN,
-                &format!(
-                    "911: no {} unit: {} (the unit stays in the model only)",
-                    kind_name(unit.kind),
-                    why
-                ),
-            );
-            unit.stage = Stage::Failed;
-            unit.age = 0.0;
-        }
-        Part::Crew(index) => {
-            host.log(
-                LOG_WARN,
-                &format!(
-                    "911: the {} crew member {} could not be created: {}",
-                    kind_name(unit.kind),
-                    index + 1,
-                    why
-                ),
-            );
-            // No more requests for this unit: let it drive with what it has.
-            if keep.iter().all(|p| p.id != id) {
-                drive(host, unit);
-            }
-        }
-    }
-}
 
-/// Put the driver behind the wheel and send the vehicle to the scene.
-fn drive(host: &Table, unit: &mut Unit) {
-    if unit.driving {
-        return;
-    }
-    let Some(vehicle) = unit.vehicle else {
-        return;
-    };
-    if unit.crew.first().and_then(|c| *c).is_none() {
-        // Without a driver the vehicle stays where it was created: the unit
-        // is gone as far as Core is concerned.
-        host.log(
-            LOG_WARN,
-            &format!(
-                "911: the {} unit has no driver and cannot come",
-                kind_name(unit.kind)
-            ),
-        );
-        unit.stage = Stage::Failed;
-        unit.age = 0.0;
-        return;
-    }
-    if unit.kind == KIND_AIR {
-        let _ = host.call(
-            natives::TASK_HELI_GO_TO_COORD,
-            NativeArgs::new()
-                .handle(vehicle.lo, vehicle.hi)
-                .vec3(unit.target.x, unit.target.y, unit.target.z)
-                .f32(DRIVE_SPEED_MPS),
-        );
-        unit.driving = true;
-        unit.stage = Stage::Driving;
-        host.log(
-            LOG_INFO,
-            "911: the air unit is on its way",
-        );
-        return;
-    }
-    let _ = host.call(
-        natives::TASK_VEHICLE_DRIVE_TO_COORD_2,
-        NativeArgs::new()
-            .handle(vehicle.lo, vehicle.hi)
-            .vec3(unit.target.x, unit.target.y, unit.target.z)
-            .f32(DRIVE_SPEED_MPS)
-            .i32(0)
-            .i32(DRIVE_FLAGS)
-            .f32(STOP_RANGE_M)
-            .f32(STRAIGHT_DIST_M),
-    );
-    unit.driving = true;
-    unit.stage = Stage::Driving;
-    if matches!(unit.kind, KIND_PATROL | KIND_SWAT | KIND_K9) {
-        let _ = host.call(
-            natives::SET_VEHICLE_SIREN,
-            NativeArgs::new().handle(vehicle.lo, vehicle.hi).bool(true),
-        );
-    }
-    host.log(
-        LOG_INFO,
-        &format!("911: the {} unit is on its way", kind_name(unit.kind)),
-    );
-}
 
-/// The vehicle reached the scene: what the unit was sent to do.
-fn on_scene(host: &Table, unit: &Unit) {
-    let Some(vehicle) = unit.vehicle else {
-        return;
-    };
-    let engage = unit.flags & FLAG_ASSAULT != 0
-        && matches!(unit.kind, KIND_PATROL | KIND_SWAT | KIND_K9);
-    let kneel = unit.flags & FLAG_KNEEL != 0 && unit.kind == KIND_EMS;
-    if !engage && !kneel {
-        return;
-    }
-    let player = if engage { player_ped(host) } else { None };
-    let crew = &ROLES[unit.kind as usize].crew;
-    for (i, ped) in unit.crew.iter().enumerate() {
-        let Some(ped) = *ped else {
-            continue;
-        };
-        // The dog comes along; the people get the tasks.
-        let is_dog = crew.get(i).is_some_and(|c| c.model == DOG);
-        let _ = host.call(
-            natives::TASK_LEAVE_VEHICLE,
-            NativeArgs::new()
-                .handle(ped.lo, ped.hi)
-                .handle(vehicle.lo, vehicle.hi)
-                .i32(0)
-                .handle(0, 0)
-                .u64(0)
-                .i32(0),
-        );
-        if is_dog {
-            continue;
-        }
-        if let Some(target) = player {
-            // Out of the car and on the player.
-            let _ = host.call(
-                natives::TASK_COMBAT_PED,
-                NativeArgs::new()
-                    .handle(ped.lo, ped.hi)
-                    .handle(target.lo, target.hi)
-                    .u32(0)
-                    .i32(16)
-                    .i32(0)
-                    .i32(0),
-            );
-        } else if kneel {
-            // Down on one knee beside the injured.
-            let _ = host.call(
-                natives::TASK_START_SCENARIO_IN_PLACE_HASH,
-                NativeArgs::new()
-                    .handle(ped.lo, ped.hi)
-                    .u32(SCENARIO_KNEEL)
-                    .i32(-1)
-                    .bool(true)
-                    .u32(0)
-                    .f32(0.0)
-                    .bool(false),
-            );
-        }
-    }
-    if engage && player.is_some() {
-        host.log(
-            LOG_INFO,
-            &format!("911: the {} unit is engaging", kind_name(unit.kind)),
-        );
-    } else if kneel {
-        host.log(LOG_INFO, "911: the medics are tending the injured");
-    }
-}
 
-/// Seat the crew: the first one drives, the rest sit beside it.
-fn seat(host: &Table, unit: &Unit) {
-    let Some(vehicle) = unit.vehicle else {
-        return;
-    };
-    let mut seat = -1;
-    for ped in unit.crew.iter().flatten() {
-        let _ = host.call(
-            natives::SET_PED_INTO_VEHICLE,
-            NativeArgs::new().handle(ped.lo, ped.hi).handle(vehicle.lo, vehicle.hi).i32(seat),
-        );
-        seat = (seat + 1).max(0);
-    }
-}
 
-/// Where a unit comes from: a road node about 110 m from the scene, on a
-/// different side for each spawn (the golden angle spreads them around). A
-/// boat has no road to use: it is put on the water beside the scene.
-fn spawn_point(host: &Table, kind: u32, target: Vec3, seq: u32) -> (Vec3, f32) {
-    if kind == KIND_BOAT {
-        let (dx, dy) = (0.0, 6.0);
-        return (
-            Vec3 {
-                x: target.x + dx,
-                y: target.y + dy,
-                z: target.z,
-            },
-            (-dx).atan2(dy),
-        );
-    }
-    let angle = (seq as f32) * 2.399_963;
-    let dist = SPAWN_DIST_M + (seq % 5) as f32 * 12.0;
-    let x = target.x + angle.cos() * dist;
-    let y = target.y + angle.sin() * dist;
-    if let Some((at, heading)) = road_node(host, x, y, target.z) {
-        return (at, heading);
-    }
-    // No road found: half a metre above the scene's ground, facing it (a
-    // heading h looks along (-sin h, cos h)).
-    let dx = target.x - x;
-    let dy = target.y - y;
-    (
-        Vec3 {
-            x,
-            y,
-            z: target.z + 0.5,
-        },
-        (-dx).atan2(dy),
-    )
-}
 
-/// The closest road node to a point: its position and heading (radians).
-fn road_node(host: &Table, x: f32, y: f32, z: f32) -> Option<(Vec3, f32)> {
-    let pos = Aligned16([0; 16]);
-    let heading = [0u8; 8];
-    let found = host.call(
-        natives::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING,
-        NativeArgs::new()
-            .vec3(x, y, z)
-            .ptr(pos.0.as_ptr())
-            .ptr(heading.as_ptr())
-            .i32(1),
-    )?
-    .bool();
-    if !found {
-        return None;
-    }
-    let at = |i: usize| -> f32 {
-        let mut b = [0u8; 4];
-        b.copy_from_slice(&pos.0[i * 4..i * 4 + 4]);
-        f32::from_le_bytes(b)
-    };
-    let mut h = [0u8; 4];
-    h.copy_from_slice(&heading[..4]);
-    let heading = f32::from_le_bytes(h);
-    let at = finite(Vec3 {
-        x: at(0),
-        y: at(1),
-        z: at(2),
-    })?;
-    heading.is_finite().then_some((at, heading))
-}
 
-fn ask_vehicle(host: &Table, model: &str, at: Vec3, heading: f32) -> u32 {
-    host.call(
-        natives::CREATE_VEHICLE_TRACKED,
-        NativeArgs::new()
-            .u64(natives::mm3_64(model))
-            .vec3(at.x, at.y, at.z)
-            .f32(heading),
-    )
-    .map(|r| r.u64() as u32)
-    .unwrap_or(0)
-}
 
-fn ask_ped(host: &Table, model: &str, at: Vec3, heading: f32) -> u32 {
-    host.call(
-        natives::CREATE_PED_TRACKED,
-        NativeArgs::new()
-            .u64(natives::mm3_64(model))
-            .vec3(at.x, at.y, at.z)
-            .f32(heading),
-    )
-    .map(|r| r.u64() as u32)
-    .unwrap_or(0)
-}
 
-fn release(host: &Table, request: u32) {
-    let _ = host.call(
-        natives::CREATE_RELEASE,
-        NativeArgs::new().u32(request),
-    );
-}
 
-fn delete(host: &Table, entity: Handle) {
-    let _ = host.call(
-        natives::DELETE_ENTITY_DEFERRED,
-        NativeArgs::new().handle(entity.lo, entity.hi),
-    );
-}
 
-fn exists(host: &Table, entity: Handle) -> bool {
-    host.call(
-        natives::DOES_ENTITY_EXIST,
-        NativeArgs::new().handle(entity.lo, entity.hi),
-    )
-    .map(|r| r.bool())
-    .unwrap_or(false)
-}
 
-fn player_ped(host: &Table) -> Option<Handle> {
-    let ped = host.call(natives::GET_PLAYER_PED, NativeArgs::new().i32(0))?
-        .h();
-    (!ped.is_null()).then_some(ped)
-}
 
-fn coords(host: &Table, entity: Handle) -> Option<Vec3> {
-    let (x, y, z) = host.call(
-        natives::GET_ENTITY_COORDS,
-        NativeArgs::new().handle(entity.lo, entity.hi).bool(true),
-    )?
-    .vec3();
-    finite(Vec3 { x, y, z })
-}
 
-fn heading(host: &Table, entity: Handle) -> Option<f32> {
-    host.call(
-        natives::GET_ENTITY_HEADING,
-        NativeArgs::new().handle(entity.lo, entity.hi),
-    )
-    .map(|r| r.f32())
-}
 
-fn finite(v: Vec3) -> Option<Vec3> {
-    (v.x.is_finite() && v.y.is_finite() && v.z.is_finite()).then_some(v)
-}
 
-fn kind_name(kind: u32) -> &'static str {
-    match kind {
-        KIND_PATROL => "patrol",
-        KIND_SWAT => "swat",
-        KIND_AIR => "air",
-        KIND_EMS => "ems",
-        KIND_FIRE => "fire",
-        KIND_K9 => "k9",
-        KIND_TOW => "tow",
-        KIND_BOAT => "boat",
-        KIND_TANK => "tank",
-        _ => "unit",
-    }
-}
+
+
+
+
+
+
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use srk_abi::SRK_NATIVE_UNAVAILABLE;
     use std::ffi::c_void;
 
     const PLAYER: Handle = Handle { lo: 1, hi: 2 };
@@ -1132,6 +363,16 @@ mod tests {
         waypoint: Option<Vec3>,
         wanted: i32,
         road: bool,
+        /// Peds the near-point list answers with, and the list kind that does.
+        near: Vec<Handle>,
+        near_kind: i32,
+        /// The peds the list answered with last.
+        listed: Vec<Handle>,
+        /// Peds that are shooting / fighting.
+        shooting: Vec<Handle>,
+        fighting: Vec<Handle>,
+        /// What weapon each ped was handed (ped handle lo -> weapon).
+        owned: HashMap<u64, u32>,
     }
 
     static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
@@ -1149,6 +390,12 @@ mod tests {
             waypoint: None,
             wanted: 2,
             road: true,
+            near: Vec::new(),
+            near_kind: 1,
+            listed: Vec::new(),
+            shooting: Vec::new(),
+            fighting: Vec::new(),
+            owned: HashMap::new(),
         });
         f(fake)
     }
@@ -1169,6 +416,7 @@ mod tests {
         g.seq = 0;
         g.next_id = 1;
         drop(g);
+        super::engage::reset();
         {
             let mut g = FAKE.lock().unwrap_or_else(|e| e.into_inner());
             *g = None;
@@ -1283,7 +531,50 @@ mod tests {
                     ret(returns, &[state as u32 as u64, h.lo, h.hi]);
                 }
                 natives::CREATE_RELEASE => ret(returns, &[1]),
-                natives::GIVE_ITEM_TO_PED => ret(returns, &[1]),
+                natives::CREATE_ITEMSET => ret(returns, &[7]),
+                natives::GET_ENTITIES_NEAR_POINT => {
+                    // v3 is two slots: x/y, then z; radius, set, kind.
+                    if args[4] as i32 == f.near_kind {
+                        f.listed = f.near.clone();
+                        ret(returns, &[1]);
+                    } else {
+                        f.listed.clear();
+                        ret(returns, &[0]);
+                    }
+                }
+                natives::GET_ITEMSET_SIZE => ret(returns, &[f.listed.len() as u64]),
+                natives::GET_INDEXED_ITEM_IN_ITEMSET => ret(returns, &[args[0]]),
+                natives::GET_PED_FROM_INDEXED_ITEM => {
+                    let h = f
+                        .listed
+                        .get(args[0] as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    ret(returns, &[h.lo, h.hi]);
+                }
+                natives::DESTROY_ITEMSET => ret(returns, &[1]),
+                natives::IS_PED_SHOOTING => {
+                    let h = Handle { lo: args[0], hi: args[1] };
+                    ret(returns, &[u64::from(f.shooting.contains(&h))]);
+                }
+                natives::IS_PED_IN_COMBAT => {
+                    let h = Handle { lo: args[0], hi: args[1] };
+                    ret(returns, &[u64::from(f.fighting.contains(&h))]);
+                }
+                natives::GET_PED_RELATIONSHIP_GROUP_HASH => ret(returns, &[0x1111]),
+                natives::IS_PED_A_COP | natives::IS_ENTITY_DEAD | natives::IS_PED_DEAD_OR_DYING => {
+                    ret(returns, &[0])
+                }
+                natives::GIVE_ITEM_TO_PED => {
+                    f.owned.insert(args[0], args[2] as u32);
+                    ret(returns, &[1]);
+                }
+                natives::HAS_PED_GOT_WEAPON => {
+                    let w = args[2] as u32;
+                    let has = f.owned.get(&args[0]).copied() == Some(w);
+                    ret(returns, &[u64::from(has)]);
+                }
+                natives::GET_BEST_PED_WEAPON => ret(returns, &[0]),
                 natives::SET_PED_INTO_VEHICLE
                 | natives::TASK_VEHICLE_DRIVE_TO_COORD_2
                 | natives::SET_VEHICLE_ENGINE_ON
@@ -1295,6 +586,16 @@ mod tests {
                 | natives::TASK_COMBAT_PED
                 | natives::TASK_LEAVE_VEHICLE
                 | natives::TASK_START_SCENARIO_IN_PLACE_HASH
+                | natives::STOP_PED_SPEAKING
+                | natives::CLEAR_PED_TASKS
+                | natives::SET_CURRENT_PED_WEAPON
+                | natives::SET_ENTITY_AS_NO_LONGER_NEEDED
+                | natives::BLOCK_PED_CLEANUP_FOR_TIME
+                | natives::ADD_RELATIONSHIP_GROUP
+                | natives::SET_RELATIONSHIP_BETWEEN_GROUPS
+                | natives::SET_PED_RELATIONSHIP_GROUP_HASH
+                | natives::TASK_VEHICLE_SHOOT_AT_COORD
+                | natives::TASK_GO_TO_COORD_ANY_MEANS
                 | natives::TASK_HELI_GO_TO_COORD => ret(returns, &[1]),
                 _ => return SRK_NATIVE_UNAVAILABLE,
             }
@@ -1371,12 +672,12 @@ mod tests {
         );
         assert_eq!([x, y, z], NODE);
         assert_eq!(f32::from_bits(asked[3] as u32), NODE_HEADING);
-        // The road node was looked up 110 m from the scene.
+        // The road node was looked up on the first ring, 80 m from the scene.
         let node = last(natives::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING);
         let nx = f32::from_bits(node[0] as u32);
         let ny = f32::from_bits((node[0] >> 32) as u32);
         let (dx, dy) = (nx - SCENE.x, ny - SCENE.y);
-        assert!((dx * dx + dy * dy).sqrt() - 110.0 < 0.01);
+        assert!((dx * dx + dy * dy).sqrt() - 80.0 < 0.01);
         assert_eq!(node[4], 1, "any road");
 
         // While the game is still creating it, the request is polled.
@@ -1411,15 +712,209 @@ mod tests {
         tick(&vh, 0.5);
         assert_eq!(state(id), Some(UNIT_ON_SCENE));
 
-        // The scene is over: the vehicle and its crew go.
+        // The scene is over: the unit is handed back to the game, not deleted.
         despawn(&vh, id);
         assert_eq!(state(id), None);
+        assert!(calls_of(natives::DELETE_ENTITY_DEFERRED).is_empty());
+        let released: Vec<u64> = calls_of(natives::SET_ENTITY_AS_NO_LONGER_NEEDED)
+            .iter()
+            .map(|a| a[0])
+            .collect();
+        assert!(released.contains(&VEHICLE.lo), "{released:x?}");
+        assert!(released.contains(&PED.lo), "{released:x?}");
+        // The ped's cleanup block is lifted (0 ms).
+        assert!(calls_of(natives::BLOCK_PED_CLEANUP_FOR_TIME)
+            .iter()
+            .any(|a| a[0] == PED.lo && a[2] == 0));
+        // The last mission-entity call for the vehicle clears the flag.
+        let mission: Vec<Vec<u64>> = calls_of(natives::SET_ENTITY_AS_MISSION_ENTITY)
+            .into_iter()
+            .filter(|a| a[0] == VEHICLE.lo)
+            .collect();
+        assert_eq!(mission.last().map(|a| (a[2], a[3])), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_unit_still_on_the_way_is_deleted_not_released() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, 0).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        answer(requests("stanierg2")[0], 2, VEHICLE);
+        tick(&vh, 0.016);
+        answer(requests(POLICE)[0], 2, PED);
+        tick(&vh, 0.016);
+        assert_eq!(state(id), Some(UNIT_ENROUTE));
+        despawn(&vh, id);
         let deleted: Vec<u64> = calls_of(natives::DELETE_ENTITY_DEFERRED)
             .iter()
             .map(|a| a[0])
             .collect();
         assert!(deleted.contains(&VEHICLE.lo), "{deleted:x?}");
         assert!(deleted.contains(&PED.lo), "{deleted:x?}");
+        assert!(calls_of(natives::SET_ENTITY_AS_NO_LONGER_NEEDED).is_empty());
+    }
+
+    #[test]
+    fn a_waypoint_assault_attacks_the_area() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn_at(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT, true).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        assert_eq!(state(id), Some(UNIT_ON_SCENE));
+        // A bystander at the waypoint who is not doing anything is a target.
+        let bystander = Handle { lo: 0x92, hi: 0 };
+        with(|f| f.near = vec![bystander]);
+        tick(&vh, 1.2);
+        let fight = calls_of(natives::TASK_COMBAT_PED);
+        assert_eq!(&fight.last().unwrap()[2..4], &[bystander.lo, bystander.hi]);
+        // The bystander is moved into the script-owned hostile group, which
+        // hates the game's police group both ways.
+        let moved = last(natives::SET_PED_RELATIONSHIP_GROUP_HASH);
+        assert_eq!(&moved[..3], &[bystander.lo, bystander.hi, 0x5A1E_0A11]);
+        let rel = calls_of(natives::SET_RELATIONSHIP_BETWEEN_GROUPS);
+        assert!(rel.iter().any(|a| a[0] == 5 && a[1] == 0x5A1E_0A11 && a[2] == 0xA49E_591C), "{rel:?}");
+        // The same call to the player's position leaves a bystander alone.
+        reset();
+        let vh = table(true);
+        let id = spawn_at(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT, false).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        with(|f| f.near = vec![bystander]);
+        tick(&vh, 1.2);
+        let fight = calls_of(natives::TASK_COMBAT_PED);
+        assert_eq!(&fight.last().unwrap()[2..4], &[PLAYER.lo, PLAYER.hi]);
+    }
+
+    #[test]
+    fn an_officer_with_nobody_to_fight_searches_the_scene() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        // The player is not wanted any more and nobody is shooting.
+        with(|f| f.wanted = 0);
+        tick(&vh, 1.2);
+        let go = last(natives::TASK_GO_TO_COORD_ANY_MEANS);
+        let x = f32::from_bits(go[2] as u32);
+        let y = f32::from_bits((go[2] >> 32) as u32);
+        let d = ((x - SCENE.x).powi(2) + (y - SCENE.y).powi(2)).sqrt();
+        // The officer searches at the last place a target was seen (the
+        // player), or on a 30 m ring when there is no lead.
+        assert!(d <= 30.1, "the search point stays within 30 m: {d}");
+    }
+
+    #[test]
+    fn a_blocked_unit_has_the_task_sent_again_and_then_walks() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        answer(requests("stanierg2")[0], 2, VEHICLE);
+        tick(&vh, 0.016);
+        answer(requests(POLICE)[0], 2, PED);
+        tick(&vh, 0.016);
+        assert_eq!(state(id), Some(UNIT_ENROUTE));
+        assert_eq!(calls_of(natives::TASK_VEHICLE_DRIVE_TO_COORD_2).len(), 1);
+        // The car does not move: after six seconds the task is sent again.
+        for _ in 0..6 {
+            tick(&vh, 1.0);
+        }
+        assert_eq!(calls_of(natives::TASK_VEHICLE_DRIVE_TO_COORD_2).len(), 2);
+        assert_eq!(state(id), Some(UNIT_ENROUTE));
+        // Still blocked after the retries: the officer gets out and walks.
+        for _ in 0..30 {
+            tick(&vh, 1.0);
+        }
+        assert_eq!(state(id), Some(UNIT_ON_SCENE));
+        assert_eq!(calls_of(natives::TASK_LEAVE_VEHICLE).len(), 1);
+        let go = last(natives::TASK_GO_TO_COORD_ANY_MEANS);
+        assert_eq!(
+            &go[..4],
+            &[PED.lo, PED.hi, pack(SCENE.x, SCENE.y), u64::from(SCENE.z.to_bits())]
+        );
+    }
+
+    #[test]
+    fn officers_go_in_with_a_weapon_in_hand() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_SWAT, SCENE, FLAG_ASSAULT).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        assert_eq!(state(id), Some(UNIT_ON_SCENE));
+        // Both officers were handed a weapon and it was selected.
+        let selected = calls_of(natives::SET_CURRENT_PED_WEAPON);
+        assert_eq!(selected.len(), 2, "{selected:?}");
+        for a in &selected {
+            let w = a[2] as u32;
+            assert!(
+                gear::RIFLES.contains(&w) || gear::SMGS.contains(&w) || gear::MARKSMAN.contains(&w),
+                "0x{w:X}"
+            );
+        }
+        // A patrol draws from the patrol pools.
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        let selected = calls_of(natives::SET_CURRENT_PED_WEAPON);
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        let w = selected[0][2] as u32;
+        assert!(gear::PISTOLS.contains(&w) || gear::PATROL_HEAVY.contains(&w), "0x{w:X}");
+        // Without the assault switch nobody is armed on arrival.
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, 0).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        assert!(calls_of(natives::SET_CURRENT_PED_WEAPON).is_empty());
+    }
+
+    #[test]
+    fn a_shooter_near_the_scene_is_engaged_and_then_let_go() {
+        let _serial = serial();
+        reset();
+        let vh = table(true);
+        let id = spawn(&vh, KIND_PATROL, SCENE, FLAG_ASSAULT).expect("spawned");
+        with(|f| f.vehicle_at = FAR);
+        bring_to_scene(&vh, id, SCENE);
+        assert_eq!(state(id), Some(UNIT_ON_SCENE));
+        // Before the sweep the officer is on the wanted player.
+        let first = calls_of(natives::TASK_COMBAT_PED);
+        assert!(!first.is_empty());
+        assert_eq!(&first[0][2..4], &[PLAYER.lo, PLAYER.hi]);
+        // A man at the scene starts shooting: he is the nearer target.
+        let gunman = Handle { lo: 0x91, hi: 0 };
+        with(|f| {
+            f.shooting.push(gunman);
+            f.near = vec![gunman];
+        });
+        tick(&vh, 1.2);
+        let fight = calls_of(natives::TASK_COMBAT_PED);
+        let last = fight.last().expect("a combat task");
+        assert_eq!(&last[2..4], &[gunman.lo, gunman.hi], "the shooter is engaged");
+        // He stops shooting: the officer stays on him for the cool-down.
+        with(|f| f.shooting.clear());
+        for _ in 0..10 {
+            tick(&vh, 1.0);
+        }
+        let fight = calls_of(natives::TASK_COMBAT_PED);
+        assert_eq!(&fight.last().unwrap()[2..4], &[gunman.lo, gunman.hi]);
+        // ... and is let go after it, back on the wanted player.
+        for _ in 0..20 {
+            tick(&vh, 1.0);
+        }
+        let fight = calls_of(natives::TASK_COMBAT_PED);
+        assert_eq!(&fight.last().unwrap()[2..4], &[PLAYER.lo, PLAYER.hi]);
     }
 
     #[test]
@@ -1602,9 +1097,12 @@ mod tests {
         with(|f| f.vehicle_at = FAR);
         bring_to_scene(&vh, id, SCENE);
         assert_eq!(last(natives::CREATE_VEHICLE_TRACKED)[0], natives::mm3_64("polmav"));
-        let go = last(natives::TASK_HELI_GO_TO_COORD);
+        // First the go-to, then the hover over the scene.
+        let go = calls_of(natives::TASK_HELI_GO_TO_COORD)[0].clone();
         assert_eq!(&go[..4], &[VEHICLE.lo, VEHICLE.hi, pack(SCENE.x, SCENE.y), u64::from(SCENE.z.to_bits())]);
         assert_eq!(f32::from_bits(go[4] as u32), DRIVE_SPEED_MPS);
+        let hover = last(natives::TASK_HELI_GO_TO_COORD);
+        assert_eq!(f32::from_bits(hover[3] as u32), SCENE.z + 25.0);
         // The helicopter is not driven like a car.
         assert!(calls_of(natives::TASK_VEHICLE_DRIVE_TO_COORD_2).is_empty());
     }

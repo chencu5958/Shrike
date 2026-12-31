@@ -225,6 +225,70 @@ impl<H: Host> Engine<H> {
     }
 
     /// Extensions that failed to load on the last [`Engine::load_extensions_dir`].
+    /// An app whose extension failed to load or was degraded draws nothing.
+    /// Put a card on the phone display saying which extension failed and why.
+    /// Core draws it itself (plain rects and text), so it shows even when the
+    /// extension runtime is gone.
+    fn phone_failure_card(&mut self) {
+        let Some(app) = self.phone.active() else {
+            return;
+        };
+        let Some(runtime) = self.ext.as_ref() else {
+            return;
+        };
+        let Some(owner) = runtime.app_owner(&app) else {
+            return;
+        };
+        let degraded = runtime
+            .degraded_extensions()
+            .iter()
+            .any(|e| e == &owner);
+        let load_error = self
+            .ext_packages
+            .iter()
+            .find(|p| p.id == owner)
+            .and_then(|p| p.error.clone());
+        if !degraded && load_error.is_none() {
+            return;
+        }
+        let zh = self.language.tag.starts_with("zh");
+        let (title, hint) = if zh {
+            (
+                "扩展出错了",
+                "这个 APP 的扩展没有运行：重载扩展后再试",
+            )
+        } else {
+            (
+                "Extension error",
+                "The app's extension is not running: reload the extensions and try again",
+            )
+        };
+        let mut detail = load_error
+            .unwrap_or_else(|| format!("{owner}: degraded after repeated failures"));
+        if detail.chars().count() > 60 {
+            detail = detail.chars().take(60).collect::<String>() + "…";
+        }
+        let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
+        if !frame.cmds.is_empty() {
+            return;
+        }
+        let w = phone::GLASS_W;
+        let h = phone::GLASS_H;
+        let bg = ui::Color::rgba(0.04, 0.05, 0.07, 1.0);
+        let card = ui::Color::rgba(0.12, 0.14, 0.18, 1.0);
+        let accent = ui::Color::rgba(1.0, 0.45, 0.4, 1.0);
+        let white = ui::Color::rgba(0.92, 0.95, 1.0, 1.0);
+        let grey = ui::Color::rgba(0.6, 0.66, 0.76, 1.0);
+        frame.rect(0.0, 0.0, w, h, bg, 0.0);
+        let top = h * 0.26;
+        frame.rect(40.0, top, w - 80.0, 460.0, card, 28.0);
+        frame.rect(40.0, top, 8.0, 460.0, accent, 4.0);
+        frame.text(w / 2.0, top + 60.0, title, 52.0, accent, ui::ALIGN_CENTER, 1);
+        frame.text(w / 2.0, top + 150.0, owner.clone(), 34.0, white, ui::ALIGN_CENTER, 0);
+        frame.text(w / 2.0, top + 220.0, detail, 26.0, grey, ui::ALIGN_CENTER, 0);
+        frame.text(w / 2.0, top + 370.0, hint, 24.0, grey, ui::ALIGN_CENTER, 0);
+    }
+
     pub fn ext_failures(&self) -> usize {
         self.ext_failures
     }
@@ -491,6 +555,9 @@ impl<H: Host> Engine<H> {
             .map(|runtime| runtime.degraded_extensions())
             .unwrap_or_default();
         self.telemetry.set_degraded(&degraded);
+        // An app whose extension is unhealthy draws nothing: say why on the
+        // glass instead of leaving it transparent.
+        self.phone_failure_card();
         // Phone display: publish the frame the app drew this tick.
         {
             let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());

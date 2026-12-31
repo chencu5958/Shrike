@@ -37,24 +37,13 @@ pub const SERVICES: [(&str, &str, &str, f64); 3] = [
 ];
 
 /// The switches: key and default. The app shows the labels; the core owns
-/// the values and answers with them.
-pub const SETTINGS: [(&str, bool); 15] = [
-    ("wanted", true),
-    ("assault", false),
-    ("exempt", true),
-    ("bystander", true),
-    ("kneel", true),
-    ("hose", true),
-    ("cannon", false),
-    ("k9", true),
-    ("tow", true),
-    ("tow_fixed", false),
-    ("auto_ems", true),
-    ("auto_fire", true),
-    ("coast_guard", false),
-    ("tank", false),
-    ("john_wick", false),
-];
+/// the values and answers with them. The defaults are the old Shrike 2.x
+/// ones (`distraction_assault`, `coast_guard`, `firetruck_cannon`,
+/// `tow_fixed_fallback` are on by default there).
+mod model;
+mod settings;
+pub use model::*;
+pub use settings::SETTINGS;
 
 /// How long suspects on an armed scene flee once units are dispatched.
 pub const FLEE_SECONDS: f64 = 20.0;
@@ -75,6 +64,8 @@ pub const HOOK_SECONDS: f64 = 5.0;
 pub const MAX_FIRE: u8 = 3;
 /// Highest wanted level.
 pub const MAX_WANTED: u8 = 5;
+mod director;
+pub use director::{MAX_GROUND, PRESSURE_TIERS};
 
 /// A unit counts as on scene once it is this close to its target (metres).
 pub const ARRIVE_M: f32 = 22.0;
@@ -107,6 +98,17 @@ pub trait GameHost {
     fn unit_position(&mut self, entity: u64) -> Option<[f32; 3]>;
     /// A unit's state: `0` on the way, `1` on scene, `2` gone.
     fn unit_state(&mut self, entity: u64) -> Option<u8>;
+    /// True once after an officer went down (the scene then needs a medic).
+    fn officer_down(&mut self) -> bool {
+        false
+    }
+    /// How much fight is going on at a scene (the director's pressure): the
+    /// number of hot targets around it. 0 when the game side has no answer.
+    fn pressure(&mut self, _scene: u32) -> u32 {
+        0
+    }
+    /// A line for Core's log (what the game side has to say).
+    fn log(&mut self, _msg: &str) {}
     /// Let the game side run for `dt` seconds: resolve the spawn requests in
     /// flight and watch the units on the road. A host with no game of its
     /// own (the tests' fake) does nothing.
@@ -120,156 +122,6 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// What happened at a scene. The app reports it and the core turns it into a
-/// dispatch: the settings decide whether a unit is sent and the tier decides
-/// how far the response escalates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Incident {
-    /// Shots fired: another gunman on the scene.
-    Shots,
-    /// A fire broke out (one step more intense, up to [`MAX_FIRE`]).
-    Fire,
-    /// Someone is injured (one more person waiting for a medic).
-    Injury,
-    /// A bystander called 911.
-    Bystander,
-    /// The player attacked an officer: the wanted level rises when the
-    /// `wanted` switch is on.
-    Assault,
-    /// The player's car crashed: reported as a bystander call unless the
-    /// `exempt` switch is on.
-    Crash,
-    /// The scene is on water: the coast guard answers instead of patrol.
-    Water,
-    /// A vehicle is blocking the road: a tow truck is sent.
-    Blocked,
-    /// The suspects are down: the scene goes quiet and starts resolving.
-    Cleared,
-}
-
-impl Incident {
-    pub fn parse(kind: &str) -> Option<Self> {
-        match kind {
-            "shots" => Some(Self::Shots),
-            "fire" => Some(Self::Fire),
-            "injury" => Some(Self::Injury),
-            "bystander" => Some(Self::Bystander),
-            "assault" => Some(Self::Assault),
-            "crash" => Some(Self::Crash),
-            "water" => Some(Self::Water),
-            "blocked" => Some(Self::Blocked),
-            "cleared" => Some(Self::Cleared),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Enroute,
-    OnScene,
-    Searching,
-    Idle,
-    /// A medic kneeling beside the injured.
-    Treating,
-    /// Firefighters fighting the fire (with hoses, or the truck's cannon).
-    Fighting,
-    /// A tow unit hooking a blocking vehicle.
-    Towing,
-}
-
-impl Status {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Enroute => "enroute",
-            Self::OnScene => "onscene",
-            Self::Searching => "searching",
-            Self::Idle => "idle",
-            Self::Treating => "treating",
-            Self::Fighting => "fighting",
-            Self::Towing => "towing",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Unit {
-    pub id: u32,
-    pub role: &'static str,
-    pub name: String,
-    pub status: Status,
-    /// Seconds until it reaches the scene (`0` once it is there).
-    pub eta: f64,
-    /// The ETA it started with: the progress bar is `1 - eta / total`.
-    pub total: f64,
-    /// Metres to the scene (the app's "240 m").
-    pub dist: f64,
-    /// The host's entity for this unit (`None` without game access, or when
-    /// the spawn failed: the unit then lives in the model only).
-    pub entity: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Scene {
-    pub id: &'static str,
-    /// The scene the "map waypoint" dispatch button targets.
-    pub waypoint: bool,
-    /// Response tier 0..=4.
-    pub tier: u8,
-    /// Suspects still shooting.
-    pub shooters: u32,
-    /// Seconds the suspects keep fleeing (`> 0` while they do).
-    pub evading: f64,
-    /// Seconds the scene has been quiet: counts up while nobody shoots, nobody
-    /// flees and at least one unit is on scene; the scene resolves at
-    /// [`RESOLVE_SECONDS`].
-    pub quiet: f64,
-    /// The scene is on water: the coast guard answers instead of patrol.
-    pub water: bool,
-    /// Fire on the scene (`0` none, up to [`MAX_FIRE`]).
-    pub fire: u8,
-    /// People waiting for a medic.
-    pub injured: u32,
-    /// Vehicles blocking the road, waiting for a tow.
-    pub blocked: u32,
-    /// Waypoint assault: units sent there advance with weapons drawn.
-    pub assault: bool,
-    /// Seconds the medics have worked on the injured.
-    pub treat_t: f64,
-    /// Seconds the firefighters have worked on the fire.
-    pub fire_t: f64,
-    /// Seconds the tow unit has worked on the hook.
-    pub hook_t: f64,
-    pub units: Vec<Unit>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallState {
-    Idle,
-    Menu,
-    Sent,
-}
-
-impl CallState {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Menu => "menu",
-            Self::Sent => "sent",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Call {
-    pub state: CallState,
-    /// The service chosen in the menu.
-    pub service: Option<&'static str>,
-    /// The unit sent for the call (its [`Unit::id`]).
-    pub unit: Option<u32>,
-}
-
-/// The dispatch core.
 pub struct Dispatch {
     scenes: Vec<Scene>,
     call: Call,
@@ -323,6 +175,8 @@ fn scene(id: &'static str, waypoint: bool, tier: u8, shooters: u32, units: Vec<U
         treat_t: 0.0,
         fire_t: 0.0,
         hook_t: 0.0,
+        heat: 0.0,
+        director: 0,
         units,
     }
 }
@@ -334,43 +188,28 @@ impl Default for Dispatch {
 }
 
 impl Dispatch {
+    /// A fresh core: two empty scenes, nothing sent, nothing burning, nobody
+    /// hurt, nobody wanted. Units appear only when a call or a report sends
+    /// them.
     pub fn new() -> Self {
-        let scenes = vec![
-            scene(
-                "self",
-                false,
-                3,
-                1,
-                vec![
-                    unit(1, "patrol", "Patrol 12", Status::Enroute, 14.0, 24.0, 240.0),
-                    unit(2, "swat", "SWAT 2", Status::OnScene, 0.0, 0.0, 0.0),
-                    unit(3, "air", "Air 1", Status::Searching, 0.0, 0.0, 0.0),
-                    unit(4, "ems", "EMS 3", Status::OnScene, 0.0, 0.0, 0.0),
-                ],
-            ),
-            scene(
-                "wp",
-                true,
-                1,
-                0,
-                vec![unit(5, "patrol", "Patrol 7", Status::Enroute, 22.0, 26.0, 240.0)],
-            ),
-        ];
         let settings = SETTINGS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         Self {
-            scenes,
+            scenes: vec![
+                scene("self", false, 0, 0, Vec::new()),
+                scene("wp", true, 0, 0, Vec::new()),
+            ],
             call: Call {
                 state: CallState::Idle,
                 service: None,
                 unit: None,
             },
             settings,
-            next_id: 10,
-            patrol_n: 13,
-            swat_n: 3,
-            air_n: 2,
-            fire_n: 3,
-            ems_n: 6,
+            next_id: 1,
+            patrol_n: 1,
+            swat_n: 1,
+            air_n: 1,
+            fire_n: 1,
+            ems_n: 1,
             k9_n: 1,
             tow_n: 1,
             boat_n: 1,
@@ -380,6 +219,39 @@ impl Dispatch {
             clock: 0.0,
             host: None,
         }
+    }
+
+    /// The demo scene the model tests were written against: a standoff at
+    /// `self` with four units and a patrol on its way to `wp`.
+    #[cfg(test)]
+    fn demo() -> Self {
+        let mut d = Self::new();
+        d.scenes[0] = scene(
+            "self",
+            false,
+            3,
+            1,
+            vec![
+                unit(1, "patrol", "Patrol 12", Status::Enroute, 14.0, 24.0, 240.0),
+                unit(2, "swat", "SWAT 2", Status::OnScene, 0.0, 0.0, 0.0),
+                unit(3, "air", "Air 1", Status::Searching, 0.0, 0.0, 0.0),
+                unit(4, "ems", "EMS 3", Status::OnScene, 0.0, 0.0, 0.0),
+            ],
+        );
+        d.scenes[1] = scene(
+            "wp",
+            true,
+            1,
+            0,
+            vec![unit(5, "patrol", "Patrol 7", Status::Enroute, 22.0, 26.0, 240.0)],
+        );
+        d.next_id = 10;
+        d.patrol_n = 13;
+        d.swat_n = 3;
+        d.air_n = 2;
+        d.fire_n = 3;
+        d.ems_n = 6;
+        d
     }
 
     pub fn scenes(&self) -> &[Scene] {
@@ -568,20 +440,24 @@ impl Dispatch {
         self.next_id += 1;
         let sid = if self.scenes[index].waypoint { 1 } else { 0 };
         let flags = self.flags();
-        self.scenes[index].units.push(unit(id, role, &name, Status::Enroute, eta, total, 240.0));
-        // The host spawns the real unit, when it has game access. A failed
-        // spawn leaves the unit in the model (ETA timer).
+        let mut entity = None;
         if let Some(kind) = ROLES.iter().position(|r| *r == role) {
-            let entity = self
-                .host
-                .as_deref_mut()
-                .and_then(|host| host.spawn(kind as u32, sid, flags));
-            if let Some(entity) = entity {
-                if let Some(u) = self.scenes[index].units.iter_mut().find(|u| u.id == id) {
-                    u.entity = Some(entity);
+            if let Some(host) = self.host.as_deref_mut() {
+                // The host spawns the real unit. When the game does not take
+                // it, no unit is kept: a timer would only pretend it arrived.
+                entity = host.spawn(kind as u32, sid, flags);
+                if entity.is_none() {
+                    host.log(&format!(
+                        "911: no {} unit: the game did not take the spawn",
+                        role
+                    ));
+                    return (id, name);
                 }
             }
         }
+        let mut sent = unit(id, role, &name, Status::Enroute, eta, total, 240.0);
+        sent.entity = entity;
+        self.scenes[index].units.push(sent);
         (id, name)
     }
 
@@ -948,10 +824,61 @@ impl Dispatch {
         let hose = self.setting("hose");
         let cannon = self.setting("cannon");
         let tow_fixed = self.setting("tow_fixed");
+        let k9 = self.setting("k9");
+        let john_wick = self.setting("john_wick");
         let mut changed = self.host_step();
         let mut resolved_self = false;
         let mut despawn: Vec<u64> = Vec::new();
-        for scene in &mut self.scenes {
+        let mut extra: Vec<(usize, &'static str)> = Vec::new();
+        // An officer went down: the scene with the officers gets an injury.
+        let down = self.host.as_mut().map(|h| h.officer_down()).unwrap_or(false);
+        if down {
+            for scene in &mut self.scenes {
+                if scene
+                    .units
+                    .iter()
+                    .any(|u| matches!(u.role, "patrol" | "swat" | "k9"))
+                {
+                    scene.injured += 1;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let pressures: Vec<u32> = (0..self.scenes.len())
+            .map(|i| self.host.as_mut().map(|h| h.pressure(i as u32)).unwrap_or(0))
+            .collect();
+        for (i, scene) in self.scenes.iter_mut().enumerate() {
+            // The director: heat builds while there is a fight at the scene,
+            // and the pressure raises the call in steps.
+            let p = pressures.get(i).copied().unwrap_or(0);
+            if p > 0 {
+                scene.heat += p as f64 / 20.0;
+            } else {
+                scene.heat = (scene.heat - 0.5).max(0.0);
+            }
+            let level = director::level_of(p);
+            if level > scene.director {
+                scene.director = level;
+                changed = true;
+                if level >= 4 && !john_wick {
+                    extra.push((i, "air"));
+                }
+                if scene.units.len() < MAX_GROUND {
+                    if level >= 1 {
+                        extra.push((i, "patrol"));
+                    }
+                    if level >= 2 {
+                        extra.push((i, "patrol"));
+                    }
+                    if level >= 3 {
+                        extra.push((i, "swat"));
+                        if k9 {
+                            extra.push((i, "k9"));
+                        }
+                    }
+                }
+            }
             // Arrivals (model timers: only for units the host did not spawn).
             for unit in &mut scene.units {
                 if unit.status != Status::Enroute || unit.entity.is_some() {
@@ -1146,6 +1073,13 @@ impl Dispatch {
                 changed = true;
             }
         }
+        // The director's extra units, once the scene loop is done with `self`.
+        for (i, role) in extra {
+            let (id, _) = self.send(i, role);
+            if id != 0 {
+                changed = true;
+            }
+        }
         if !despawn.is_empty() {
             if let Some(host) = self.host.as_deref_mut() {
                 for entity in despawn {
@@ -1238,6 +1172,11 @@ impl Dispatch {
 mod tests {
     use super::*;
 
+    /// The demo scene the model tests were written against.
+    fn demo() -> Dispatch {
+        Dispatch::demo()
+    }
+
     fn unit_named<'a>(d: &'a Dispatch, scene: &str, name: &str) -> Option<&'a Unit> {
         d.scene(scene)?.units.iter().find(|u| u.name == name)
     }
@@ -1254,7 +1193,7 @@ mod tests {
 
     #[test]
     fn the_initial_state_has_two_scenes_and_an_idle_call() {
-        let d = Dispatch::new();
+        let d = demo();
         assert_eq!(d.scenes().len(), 2);
         assert_eq!(d.call().state, CallState::Idle);
         assert_eq!(d.scene("self").unwrap().units.len(), 4);
@@ -1262,13 +1201,31 @@ mod tests {
         assert!(d.scene("wp").unwrap().waypoint);
         assert_eq!(d.settings().len(), SETTINGS.len());
         assert_eq!(d.settings().get("wanted"), Some(&true));
-        assert_eq!(d.settings().get("assault"), Some(&false));
+        assert_eq!(d.settings().get("assault"), Some(&true));
+        assert_eq!(d.wanted(), 0);
+    }
+
+    #[test]
+    fn a_new_core_starts_with_nothing_on_scene() {
+        // Nothing is sent, nobody is burning or hurt, nobody is wanted: the
+        // app must not show units that do not exist in the game.
+        let d = Dispatch::new();
+        assert_eq!(d.scenes().len(), 2);
+        assert_eq!(d.call().state, CallState::Idle);
+        for scene in d.scenes() {
+            assert!(scene.units.is_empty(), "{} has units", scene.id);
+            assert_eq!(scene.shooters, 0);
+            assert_eq!(scene.fire, 0);
+            assert_eq!(scene.injured, 0);
+            assert_eq!(scene.blocked, 0);
+            assert_eq!(scene.tier, 0);
+        }
         assert_eq!(d.wanted(), 0);
     }
 
     #[test]
     fn a_call_goes_dial_menu_sent_hangup() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(!d.choose("police"), "nothing is chosen before dialling");
         assert!(d.dial());
         assert!(!d.dial(), "already dialled");
@@ -1294,7 +1251,7 @@ mod tests {
 
     #[test]
     fn dispatch_sends_a_patrol_and_starts_the_flee() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         let name = d.dispatch("self").unwrap();
         assert_eq!(name, "Patrol 13");
         let u = unit_named(&d, "self", "Patrol 13").unwrap();
@@ -1313,7 +1270,7 @@ mod tests {
 
     #[test]
     fn advance_counts_eta_down_and_puts_units_on_scene() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(!d.advance(0.0));
         assert!(!d.advance(-1.0));
         assert!(!d.advance(f64::NAN));
@@ -1327,7 +1284,7 @@ mod tests {
         assert_eq!(p.status, Status::OnScene);
         assert_eq!(p.eta, 0.0);
         // The fleeing suspects stop after 20 s in total.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.dispatch("self");
         assert!(d.advance(10.0));
         assert!(d.advance(9.0));
@@ -1335,14 +1292,14 @@ mod tests {
         assert!(d.advance(1.0));
         assert_eq!(d.scene("self").unwrap().evading, 0.0);
         // A long gap is capped: ten seconds a call at most.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.advance(3600.0);
         assert_eq!(d.clock(), MAX_STEP);
     }
 
     #[test]
     fn fractional_time_accumulates_until_a_whole_second() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(!d.advance(0.4));
         assert!(!d.advance(0.4));
         assert_eq!(d.clock(), 0.0);
@@ -1353,7 +1310,7 @@ mod tests {
 
     #[test]
     fn switches_toggle_reset_and_ignore_unknown_keys() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(d.set("k9", false));
         assert!(!d.set("k9", false), "no change");
         assert!(!d.set("nope", true), "unknown key");
@@ -1366,7 +1323,7 @@ mod tests {
 
     #[test]
     fn the_json_snapshot_carries_the_whole_state() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.dial();
         d.choose("police");
         let v = d.to_json();
@@ -1397,7 +1354,7 @@ mod tests {
 
     #[test]
     fn incidents_dispatch_by_the_switches_and_escalate_by_tier() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         // wp starts quiet with one patrol en route: tier 1.
         assert_eq!(d.scene("wp").unwrap().tier, 1);
         assert!(d.report(Incident::Bystander, "wp"));
@@ -1425,7 +1382,7 @@ mod tests {
         assert_eq!(d.scene("wp").unwrap().tier, 4);
         assert!(d.scene("wp").unwrap().units.iter().any(|u| u.role == "air"));
         // John Wick mode: foot units and SWAT waves only, no air, no K9.
-        let mut jw = Dispatch::new();
+        let mut jw = demo();
         jw.set("john_wick", true);
         jw.set("k9", false);
         jw.report(Incident::Shots, "wp");
@@ -1441,7 +1398,7 @@ mod tests {
 
     #[test]
     fn a_quiet_scene_resolves_after_ten_seconds() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         // wp: one patrol en route (22 s), no gunmen, nobody fleeing.
         for _ in 0..22 {
             d.advance(1.0);
@@ -1462,7 +1419,7 @@ mod tests {
 
     #[test]
     fn the_wanted_level_raises_the_response_and_the_tank_comes_last() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(d.set("tank", true));
         // Assault: the player attacked an officer -> one wanted star.
         assert!(d.report(Incident::Assault, "self"));
@@ -1485,7 +1442,7 @@ mod tests {
         assert!(!d.report(Incident::Assault, "self"));
         assert_eq!(d.wanted(), 5);
         // The wanted switch off: attacking an officer raises nothing.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.set("wanted", false);
         assert!(!d.report(Incident::Assault, "self"));
         assert_eq!(d.wanted(), 0);
@@ -1493,7 +1450,7 @@ mod tests {
 
     #[test]
     fn john_wick_mode_sends_no_air_and_no_tank() {
-        let mut jw = Dispatch::new();
+        let mut jw = demo();
         jw.set("john_wick", true);
         jw.set("tank", true);
         jw.set("k9", false);
@@ -1512,7 +1469,7 @@ mod tests {
 
     #[test]
     fn the_wanted_level_clears_when_the_scene_resolves() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(d.report(Incident::Assault, "self"));
         assert_eq!(d.wanted(), 1);
         assert!(d.report(Incident::Cleared, "self"));
@@ -1525,7 +1482,8 @@ mod tests {
     #[test]
     fn firefighters_put_the_fire_out_with_hoses_or_the_cannon() {
         // Hoses on, cannon off: one step per FIRE_SECONDS.
-        let mut d = Dispatch::new();
+        let mut d = demo();
+        d.set("cannon", false);
         for _ in 0..3 {
             d.report(Incident::Fire, "wp");
         }
@@ -1540,7 +1498,7 @@ mod tests {
         d.advance(1.0); // FIRE_SECONDS of fighting: one step down
         assert_eq!(d.scene("wp").unwrap().fire, 2);
         // Hoses and the water cannon together: two steps per round.
-        let mut c = Dispatch::new();
+        let mut c = demo();
         c.set("cannon", true);
         for _ in 0..3 {
             c.report(Incident::Fire, "wp");
@@ -1548,8 +1506,9 @@ mod tests {
         run(&mut c, 23);
         assert_eq!(c.scene("wp").unwrap().fire, 1);
         // Neither: the crew stands on scene and the fire stays.
-        let mut n = Dispatch::new();
+        let mut n = demo();
         n.set("hose", false);
+        n.set("cannon", false);
         n.report(Incident::Fire, "wp");
         run(&mut n, 30);
         assert_eq!(n.scene("wp").unwrap().fire, 1);
@@ -1558,7 +1517,7 @@ mod tests {
 
     #[test]
     fn medics_kneel_and_treat_the_injured() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.report(Incident::Injury, "wp");
         assert_eq!(d.scene("wp").unwrap().injured, 1);
         run(&mut d, 15); // EMS arrives 15 s later
@@ -1569,7 +1528,7 @@ mod tests {
         assert_eq!(d.scene("wp").unwrap().injured, 0);
         assert_eq!(unit_role(&d, "wp", "ems").unwrap().status, Status::OnScene);
         // Kneel off: the medic stands and nobody is treated.
-        let mut n = Dispatch::new();
+        let mut n = demo();
         n.set("kneel", false);
         n.report(Incident::Injury, "wp");
         run(&mut n, 30);
@@ -1579,7 +1538,7 @@ mod tests {
 
     #[test]
     fn a_blocking_vehicle_is_towed_off_once_the_scene_is_safe() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(d.report(Incident::Blocked, "wp"));
         assert_eq!(d.scene("wp").unwrap().blocked, 1);
         assert!(unit_role(&d, "wp", "tow").is_some(), "the tow switch sends the truck");
@@ -1590,20 +1549,23 @@ mod tests {
         d.advance(1.0); // HOOK_SECONDS: the vehicle is hooked away
         assert_eq!(d.scene("wp").unwrap().blocked, 0);
         // A hot scene: the hook fails and the truck retries.
-        let mut h = Dispatch::new();
+        let mut h = demo();
+        h.set("tow_fixed", false);
+        h.set("assault", false);
         h.report(Incident::Shots, "wp");
         h.report(Incident::Blocked, "wp");
         run(&mut h, 40);
         assert_eq!(h.scene("wp").unwrap().blocked, 1);
         // Force tow: the vehicle is dragged away anyway.
-        let mut f = Dispatch::new();
+        let mut f = demo();
         f.set("tow_fixed", true);
+        f.set("assault", false);
         f.report(Incident::Shots, "wp");
         f.report(Incident::Blocked, "wp");
         run(&mut f, 20);
         assert_eq!(f.scene("wp").unwrap().blocked, 0);
         // The tow switch off: no truck, the vehicle stays.
-        let mut o = Dispatch::new();
+        let mut o = demo();
         o.set("tow", false);
         o.report(Incident::Blocked, "wp");
         run(&mut o, 30);
@@ -1613,20 +1575,21 @@ mod tests {
 
     #[test]
     fn water_scenes_get_a_coast_guard_boat() {
-        // coast_guard is off by default: a water scene gets a patrol.
-        let mut d = Dispatch::new();
+        // coast_guard off: a water scene gets a patrol.
+        let mut d = demo();
+        d.set("coast_guard", false);
         assert!(d.report(Incident::Water, "wp"));
         assert!(d.scene("wp").unwrap().water);
         assert!(d.dispatch("wp").is_some());
         assert!(d.scene("wp").unwrap().units.iter().any(|u| u.name == "Patrol 13"));
         assert!(!d.scene("wp").unwrap().units.iter().any(|u| u.role == "boat"));
         // On: the boat answers instead.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.set("coast_guard", true);
         assert!(d.report(Incident::Water, "wp"));
         assert!(unit_role(&d, "wp", "boat").is_some());
         // A police call from a water scene sends the boat too.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.set("coast_guard", true);
         d.report(Incident::Water, "self");
         d.dial();
@@ -1635,7 +1598,7 @@ mod tests {
         let u = d.scene("self").unwrap().units.iter().find(|u| u.id == id).unwrap();
         assert_eq!(u.role, "boat");
         // A land scene still gets the patrol.
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.set("coast_guard", true);
         d.dial();
         d.choose("police");
@@ -1646,21 +1609,22 @@ mod tests {
 
     #[test]
     fn the_waypoint_assault_advances_with_weapons_drawn() {
-        // assault is off by default: units arrive and hold.
-        let mut d = Dispatch::new();
+        // assault off: units arrive and hold.
+        let mut d = demo();
+        d.set("assault", false);
         d.report(Incident::Shots, "wp");
         run(&mut d, 30);
         assert_eq!(d.scene("wp").unwrap().shooters, 1);
         assert!(!d.scene("wp").unwrap().assault);
         // On: the first unit to arrive takes down the gunman.
-        let mut a = Dispatch::new();
+        let mut a = demo();
         a.set("assault", true);
         a.report(Incident::Shots, "wp");
         run(&mut a, 12); // the SWAT unit arrives after 12 s
         assert!(a.scene("wp").unwrap().assault);
         assert_eq!(a.scene("wp").unwrap().shooters, 0);
         // The caller's scene is not a waypoint: assault does not apply there.
-        let mut s = Dispatch::new();
+        let mut s = demo();
         s.set("assault", true);
         run(&mut s, 30);
         assert_eq!(s.scene("self").unwrap().shooters, 1);
@@ -1669,13 +1633,13 @@ mod tests {
 
     #[test]
     fn a_crash_is_reported_unless_the_player_is_exempt() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(!d.report(Incident::Crash, "self"), "exempt is on by default");
         d.set("exempt", false);
         assert!(d.report(Incident::Crash, "self"));
         assert!(d.scene("self").unwrap().units.iter().any(|u| u.name == "Patrol 13"));
         // With bystander calls off, a crash is not reported either.
-        let mut n = Dispatch::new();
+        let mut n = demo();
         n.set("exempt", false);
         n.set("bystander", false);
         assert!(!n.report(Incident::Crash, "self"));
@@ -1683,7 +1647,7 @@ mod tests {
 
     #[test]
     fn clearing_the_suspects_lets_the_scene_resolve() {
-        let mut d = Dispatch::new();
+        let mut d = demo();
         assert!(d.report(Incident::Cleared, "self"));
         assert_eq!(d.scene("self").unwrap().shooters, 0);
         run(&mut d, 40);
@@ -1696,6 +1660,7 @@ mod tests {
     /// A fake host: records what the core asks and reports what it is told.
     #[derive(Default)]
     struct Fake {
+        pressure: u32,
         spawns: Vec<(u32, u32, u32)>,
         despawns: Vec<u64>,
         wanted: Vec<u8>,
@@ -1705,6 +1670,7 @@ mod tests {
         player_stars: u8,
         next: u64,
         fail_spawn: bool,
+        logs: Vec<String>,
     }
 
     struct FakeHost(std::rc::Rc<std::cell::RefCell<Fake>>);
@@ -1749,11 +1715,52 @@ mod tests {
         fn unit_state(&mut self, entity: u64) -> Option<u8> {
             self.0.borrow().states.get(&entity).copied()
         }
+
+        fn pressure(&mut self, scene: u32) -> u32 {
+            // The fake reports the fight at the player's scene only.
+            if scene == 0 {
+                self.0.borrow().pressure
+            } else {
+                0
+            }
+        }
+
+        fn log(&mut self, msg: &str) {
+            self.0.borrow_mut().logs.push(msg.to_string());
+        }
+    }
+
+    #[test]
+    fn the_director_raises_the_call_with_the_pressure() {
+        let (mut d, fake) = hosted();
+        let before = fake.borrow().spawns.len();
+        // A quiet scene: nothing extra is sent.
+        run(&mut d, 3);
+        assert_eq!(fake.borrow().spawns.len(), before);
+        // A fight (pressure 12): one more patrol; 20: a second one.
+        fake.borrow_mut().pressure = 12;
+        run(&mut d, 2);
+        let n1 = fake.borrow().spawns.len();
+        assert!(n1 > before, "{:?}", fake.borrow().spawns);
+        fake.borrow_mut().pressure = 20;
+        run(&mut d, 2);
+        let n2 = fake.borrow().spawns.len();
+        assert!(n2 > n1, "{:?}", fake.borrow().spawns);
+        // A siege (48): SWAT and the dog.
+        fake.borrow_mut().pressure = 48;
+        run(&mut d, 2);
+        let kinds: Vec<u32> = fake.borrow().spawns.iter().map(|s| s.0).collect();
+        assert!(kinds.contains(&1) && kinds.contains(&5), "{kinds:?}");
+        // A war (80): the helicopter.
+        fake.borrow_mut().pressure = 80;
+        run(&mut d, 2);
+        let kinds: Vec<u32> = fake.borrow().spawns.iter().map(|s| s.0).collect();
+        assert!(kinds.contains(&2), "{kinds:?}");
     }
 
     fn hosted() -> (Dispatch, std::rc::Rc<std::cell::RefCell<Fake>>) {
         let fake = std::rc::Rc::new(std::cell::RefCell::new(Fake::default()));
-        let mut d = Dispatch::new();
+        let mut d = demo();
         d.set_host(Some(Box::new(FakeHost(fake.clone()))));
         (d, fake)
     }
@@ -1767,7 +1774,7 @@ mod tests {
         let (kind, scene, flags) = fake.borrow().spawns[0];
         assert_eq!((kind, scene), (0, 1), "patrol, waypoint scene");
         assert!(flags & FLAG_HOSE != 0, "hose is on by default");
-        assert!(flags & FLAG_CANNON == 0, "cannon is off by default");
+        assert!(flags & FLAG_CANNON != 0, "cannon is on by default");
         let entity = *fake.borrow().positions.keys().next().unwrap();
 
         // The host has it 500 m out: still on the way, and its ETA timer is
@@ -1803,15 +1810,21 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_spawn_leaves_the_unit_on_its_eta() {
+    fn a_failed_spawn_leaves_no_unit_behind() {
         let (mut d, fake) = hosted();
         fake.borrow_mut().fail_spawn = true;
         d.dispatch("wp").unwrap();
         assert!(fake.borrow().spawns.is_empty());
-        for _ in 0..16 {
+        for _ in 0..20 {
             d.advance(1.0);
         }
-        assert_eq!(unit_named(&d, "wp", "Patrol 13").unwrap().status, Status::OnScene);
+        // Nothing was spawned, so no timer pretends a unit arrived.
+        assert!(unit_named(&d, "wp", "Patrol 13").is_none());
+        assert!(
+            fake.borrow().logs.iter().any(|l| l.contains("no patrol unit")),
+            "{:?}",
+            fake.borrow().logs
+        );
     }
 
     #[test]
