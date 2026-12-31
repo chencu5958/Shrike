@@ -79,6 +79,47 @@ fn phone_app_draws_its_screen_on_the_phone_display() {
 }
 
 #[test]
+fn a_degraded_phone_app_shows_the_failure_card_on_every_tick() {
+    let mut engine = Engine::new(TestHost::new());
+    engine
+        .host_mut()
+        .set_phone(true, [0.775, 0.445, 0.175, 0.485]);
+    engine
+        .load_extension(
+            "bad-app",
+            r#"
+            shrike.phone.app("bad_app", "Bad App (TS)", function (w, height) {
+              shrike.ui.rect(0, 0, w, height, 0.1, 0.2, 0.3, 1, 0);
+              throw new Error("boom");
+            });
+            "#,
+        )
+        .unwrap();
+    engine.tick(0.1);
+    engine.host_mut().tap_tile("shrike_bad_app");
+    // Three failing draws in a row: the extension is degraded, the screen
+    // stays up and Core draws the failure card in its place.
+    for _ in 0..3 {
+        engine.tick(0.1);
+    }
+    let glass = engine.phone_glass();
+    for tick in 0..8 {
+        engine.tick(0.1);
+        let g = glass.lock().unwrap();
+        let card = g.cmds.iter().any(|c| {
+            matches!(c, ui::DrawCmd::Rect { x, y, w, h, rounding, .. }
+                if *x == 0.0 && *y == 0.0 && *w == 690.0 && *h == 1206.0 && *rounding == 0.0)
+        });
+        let title = g.cmds.iter().any(|c| {
+            matches!(c, ui::DrawCmd::Text { text, .. }
+                if text == "扩展出错了" || text == "Extension error")
+        });
+        assert!(card && title, "tick {tick}: no failure card on the glass: {:?}", g.cmds);
+    }
+    assert!(engine.phone_glass_live(), "the card keeps the screen live");
+}
+
+#[test]
 fn a_launch_switches_the_phone_screen_and_closing_the_phone_returns_to_the_home() {
     let mut engine = Engine::new(TestHost::new());
     engine
