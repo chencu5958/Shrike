@@ -269,7 +269,12 @@ impl<H: Host> Engine<H> {
             detail = detail.chars().take(60).collect::<String>() + "…";
         }
         let mut frame = self.phone.glass.lock().unwrap_or_else(|e| e.into_inner());
-        if !frame.cmds.is_empty() {
+        // The app drew something this tick: leave its screen alone. Look at
+        // the frame being built, not the published one: the published frame
+        // is last tick's (the card), and reading it stopped this tick's card
+        // from being drawn — the card flashed every other tick and the glass
+        // dropped to the game's own home in between.
+        if !frame.cmds_mut().is_empty() {
             return;
         }
         let w = phone::GLASS_W;
@@ -282,7 +287,6 @@ impl<H: Host> Engine<H> {
         frame.rect(0.0, 0.0, w, h, bg, 0.0);
         let top = h * 0.26;
         frame.rect(40.0, top, w - 80.0, 460.0, card, 28.0);
-        frame.rect(40.0, top, 8.0, 460.0, accent, 4.0);
         frame.text(w / 2.0, top + 60.0, title, 52.0, accent, ui::ALIGN_CENTER, 1);
         frame.text(w / 2.0, top + 150.0, owner.clone(), 34.0, white, ui::ALIGN_CENTER, 0);
         frame.text(w / 2.0, top + 220.0, detail, 26.0, grey, ui::ALIGN_CENTER, 0);
