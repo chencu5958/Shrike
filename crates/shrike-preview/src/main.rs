@@ -281,6 +281,11 @@ struct Shared {
     rgba: Vec<u8>,
     scale: f32,
     input: Vec<Input>,
+    /// Frame-rate line drawn over the frame (`""`: nothing).
+    hud: String,
+    /// The HUD font, created once by the loop (an `HFONT` as a usize: the
+    /// window procedure is the only place it is used).
+    hud_font: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -504,10 +509,12 @@ mod win {
     use super::{Input, Shared, GLASS_H, GLASS_W};
     use std::sync::{Arc, Mutex};
     use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, InvalidateRect, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        COLORONCOLOR, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, CreateFontW, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
+        SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_DONTCARE, HFONT, HGDIOBJ,
+        OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
@@ -517,7 +524,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
         GetSystemMetrics, PeekMessageW,
-        PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        PostQuitMessage, RegisterClassExW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
         CW_USEDEFAULT, MSG, PM_REMOVE, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
         WM_KEYDOWN, WM_KEYUP,
         WM_DESTROY, WM_LBUTTONDOWN, WM_PAINT, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
@@ -532,9 +539,47 @@ mod win {
     pub const K_ESC: u32 = VK_ESCAPE.0 as u32;
     pub const K_RETURN: u32 = VK_RETURN.0 as u32;
 
+    // 1 ms timer resolution: the loop paces frames to a 60 fps deadline, and
+    // the default 15.6 ms tick made every Sleep overshoot it.
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        pub fn timeBeginPeriod(uperiod: u32) -> u32;
+        pub fn timeEndPeriod(uperiod: u32) -> u32;
+    }
+
     /// The rendered frame + the input queue, shared between the window
     /// procedure and the main loop.
     pub static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
+
+    /// The HUD font (the frame-rate line): small, bold, monospaced.
+    pub fn create_hud_font() -> HFONT {
+        unsafe {
+            CreateFontW(
+                -15,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                FF_DONTCARE.0 as u32,
+                w!("Consolas"),
+            )
+        }
+    }
+
+    /// The window title (the frame-rate line rides along).
+    pub fn set_title(hwnd: HWND, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd, windows::core::PCWSTR::from_raw(wide.as_ptr()));
+        }
+    }
 
     /// The window procedure. NOTE: every arm must be a real constant — a
     /// bare identifier in a match pattern silently becomes a NEW BINDING
@@ -619,6 +664,18 @@ mod win {
                             DIB_RGB_COLORS,
                             SRCCOPY,
                         );
+                    }
+                    // The frame-rate line: drawn by GDI on top of the blit so
+                    // it stays readable at any window scale.
+                    if !s.hud.is_empty() && s.hud_font != 0 {
+                        let font = HFONT(s.hud_font as *mut core::ffi::c_void);
+                        let old = SelectObject(hdc, HGDIOBJ(font.0));
+                        let _ = SetBkMode(hdc, OPAQUE);
+                        let _ = SetBkColor(hdc, COLORREF(0x0010_1010));
+                        let _ = SetTextColor(hdc, COLORREF(0x00ff_ffff));
+                        let wide: Vec<u16> = s.hud.encode_utf16().collect();
+                        let _ = TextOutW(hdc, 8, 8, &wide);
+                        let _ = SelectObject(hdc, old);
                     }
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -762,20 +819,36 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
             std::process::exit(1);
         }
     };
+    // The HUD font (the frame-rate line) and the 1 ms timer the frame pacing
+    // needs: the default 15.6 ms tick made every Sleep overshoot.
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
+    let hud_font = create_hud_font();
     let shared = Arc::new(Mutex::new(Shared {
         rgba: Vec::new(),
         scale: window.scale,
         input: Vec::new(),
+        hud: String::new(),
+        hud_font: hud_font.0 as usize,
     }));
     *SHARED.lock().unwrap() = Some(shared.clone());
 
     let mut buf = Vec::new();
     let mut last = Instant::now();
+    // One second of frames: the real loop rate and where the frame time went.
+    let mut stats_at = Instant::now();
+    let mut frames: u32 = 0;
+    let mut tick_ms = 0.0f64;
+    let mut raster_ms = 0.0f64;
+    // 60 fps: the frame deadline (the game's tick rate).
+    const FRAME_US: u64 = 16_667;
     // Keys held down right now (Win32 VK codes): an app's SRK module reads
     // them through its `input` permission (Doom's movement and run keys are
     // held, not tapped).
     let mut held: Vec<u32> = Vec::new();
     loop {
+        let frame_start = Instant::now();
         if !window.pump() {
             break;
         }
@@ -831,6 +904,7 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
         last = now;
         engine.tick(dt);
         drain_events(engine, args.quiet);
+        let tick_done = Instant::now();
         let rgba = render_frame(engine, &mut buf);
         {
             let mut s = shared.lock().unwrap();
@@ -841,12 +915,44 @@ fn windowed(engine: &mut Engine<PreviewHost>, args: &Args) {
                 px.swap(0, 2);
             }
         }
+        let raster_done = Instant::now();
+        tick_ms += (tick_done - now).as_secs_f64() * 1000.0;
+        raster_ms += (raster_done - tick_done).as_secs_f64() * 1000.0;
+        frames += 1;
         window.invalidate();
-        // ~60 fps cap.
-        let spent = last.elapsed().as_millis() as u32;
-        if spent < 15 {
-            window.wait(15 - spent);
+        // Once a second: the loop rate, the frame time and its two halves,
+        // in the window title, over the frame and (unless --quiet) on stdout.
+        let window_s = stats_at.elapsed().as_secs_f64();
+        if window_s >= 1.0 {
+            let n = frames as f64;
+            let line = format!(
+                "{:.1} fps  {:.1} ms/frame  tick {:.1}  raster {:.1}",
+                n / window_s,
+                window_s * 1000.0 / n,
+                tick_ms / n,
+                raster_ms / n
+            );
+            set_title(window.hwnd, &format!("Shrike Preview — {line}"));
+            shared.lock().unwrap().hud = line.clone();
+            if !args.quiet {
+                println!("[fps] {line}");
+            }
+            stats_at = Instant::now();
+            frames = 0;
+            tick_ms = 0.0;
+            raster_ms = 0.0;
         }
+        // Pace to the 60 fps deadline (the 1 ms timer makes the sleep land
+        // within a millisecond of it).
+        let spent = frame_start.elapsed();
+        let target = std::time::Duration::from_micros(FRAME_US);
+        if spent < target {
+            let ms = ((target - spent).as_micros() + 500) / 1000;
+            window.wait(ms as u32);
+        }
+    }
+    unsafe {
+        let _ = timeEndPeriod(1);
     }
 }
 

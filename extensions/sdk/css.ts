@@ -261,6 +261,9 @@ export interface CssOptions {
 /** Parse a stylesheet and add its rules to the registry. */
 export function registerCss(css: string, options: CssOptions = {}): void {
 	for (const rule of parseCss(css, options)) rules.push(rule);
+	styleCache.clear();
+	cacheGen++;
+	cachePrefix = cacheGen + "|";
 }
 
 /** Parse a stylesheet into rules (also used by tests). */
@@ -960,8 +963,89 @@ function inlineDecls(el: ElLike): Map<string, string> {
 	return out;
 }
 
+// ---------------------------------------------------------------------------
+// computed-style cache
+//
+// A node's rule-derived style depends only on its own shape (tag, id, classes,
+// attrs, position among its siblings) and on its parent's style. The kit
+// rebuilds the whole tree whenever its key changes (tab switch, focus move,
+// clock tick), and matching every rule for every node on each rebuild costs
+// milliseconds in QuickJS — so the rule-derived style is remembered per shape
+// chain. Inline styles are applied on top per call (they are what animations
+// mutate, so they never enter the cache).
+// ---------------------------------------------------------------------------
+
+const styleCache = new Map<string, Computed>();
+/** The cache key of each Computed this engine produced (children build on it). */
+const keyOf = new WeakMap<Computed, string>();
+let cacheGen = 0;
+let cachePrefix = "0|";
+const CACHE_LIMIT = 4096;
+
+function cacheKey(el: ElLike, parent: Computed | null): string {
+	let parentKey = cachePrefix;
+	if (parent) {
+		const k = keyOf.get(parent);
+		if (k === undefined || !k.startsWith(cachePrefix)) return "";
+		parentKey = k;
+	}
+	let idx = -1;
+	let count = 0;
+	if (el.parent) {
+		const kids = el.parent.children;
+		for (let i = 0; i < kids.length; i++) {
+			const c = kids[i];
+			if (c.kind === "text" || c.kind === "comment") continue;
+			if (c === el) idx = count;
+			count++;
+		}
+		if (idx < 0) return ""; // not in its parent's list (hand-built): no cache
+	}
+	let classes = "";
+	if (el.classes && el.classes.size > 0) {
+		let first = true;
+		for (const c of el.classes) {
+			classes += first ? c : "." + c;
+			first = false;
+		}
+	}
+	let attrs = "";
+	if (el.attrs) for (const k in el.attrs) attrs += "[" + k + "=" + el.attrs[k] + "]";
+	return parentKey + "/" + el.tag + "#" + ((el.attrs && el.attrs.id) || "") + "." + classes + attrs + "@" + idx + ":" + count;
+}
+
+function cloneComputed(cs: Computed): Computed {
+	return {
+		...cs,
+		margin: [cs.margin[0], cs.margin[1], cs.margin[2], cs.margin[3]],
+		padding: [cs.padding[0], cs.padding[1], cs.padding[2], cs.padding[3]],
+		borderWidth: [cs.borderWidth[0], cs.borderWidth[1], cs.borderWidth[2], cs.borderWidth[3]],
+	};
+}
+
+/** Apply a declaration set (font-size first: line-height and em resolve against it). */
+function applyDecls(cs: Computed, decls: Map<string, string>): void {
+	for (const [prop, value] of decls) if (prop === "font-size") apply(cs, prop, value);
+	for (const [prop, value] of decls) if (prop !== "font-size" && prop !== "line-height") apply(cs, prop, value);
+	for (const [prop, value] of decls) if (prop === "line-height") apply(cs, prop, value);
+	cs.lineHeight = cs.lineHeightPx > 0 ? cs.lineHeightPx : cs.fontSize * 1.3;
+}
+
 /** Computed style of `el`, given its parent's. */
 export function computeStyle(el: ElLike, parent: Computed | null): Computed {
+	const key = cacheKey(el, parent);
+	const inline = el.inlineStyle || el.styleObj ? inlineDecls(el) : null;
+	const hasInline = inline !== null && inline.size > 0;
+	const hit = key !== "" ? styleCache.get(key) : undefined;
+	if (hit) {
+		if (!hasInline) return hit;
+		// Inline styles differ per node instance (animated style objects):
+		// work on a copy, the cached style stays rule-only.
+		const copy = cloneComputed(hit);
+		keyOf.set(copy, key);
+		if (inline) applyDecls(copy, inline);
+		return copy;
+	}
 	const cs = initial(parent);
 	const matched: { rule: Rule; spec: [number, number, number] }[] = [];
 	for (const rule of rules) {
@@ -975,12 +1059,13 @@ export function computeStyle(el: ElLike, parent: Computed | null): Computed {
 	matched.sort((x, y) => cmpSpec(x.spec, y.spec) || x.rule.order - y.rule.order);
 	const decls = new Map<string, string>();
 	for (const m of matched) for (const d of m.rule.decls) expand(d.prop, d.value, decls);
-	for (const [prop, value] of inlineDecls(el)) decls.set(prop, value);
-	// font-size first: line-height and em lengths resolve against it.
-	for (const [prop, value] of decls) if (prop === "font-size") apply(cs, prop, value);
-	for (const [prop, value] of decls) if (prop !== "font-size" && prop !== "line-height") apply(cs, prop, value);
-	for (const [prop, value] of decls) if (prop === "line-height") apply(cs, prop, value);
-	cs.lineHeight = cs.lineHeightPx > 0 ? cs.lineHeightPx : cs.fontSize * 1.3;
+	if (hasInline && inline) for (const [prop, value] of inline) decls.set(prop, value);
+	applyDecls(cs, decls);
+	if (key !== "") {
+		if (styleCache.size >= CACHE_LIMIT) styleCache.clear();
+		styleCache.set(key, cs);
+		keyOf.set(cs, key);
+	}
 	return cs;
 }
 
@@ -993,4 +1078,7 @@ export function cssRuleCount(): number {
 export function resetCss(): void {
 	rules.length = 0;
 	nextOrder = 0;
+	styleCache.clear();
+	cacheGen++;
+	cachePrefix = cacheGen + "|";
 }

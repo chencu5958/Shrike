@@ -450,26 +450,24 @@ impl PhoneDisplay {
                     let started = Instant::now();
                     self.timing.raster_at_us = micros(started.duration_since(tick_start));
                     self.timing.raster_us = micros(took);
-                    let over =
-                        took > self.raster_budget && self.picture_key.is_some() && !self.fresh;
-                    if over && self.over_budget_run < MAX_BUDGET_SKIPS {
-                        self.budget_skips = self.budget_skips.saturating_add(1);
-                        self.over_budget_run = self.over_budget_run.saturating_add(1);
-                        self.prev_cmds.clear();
-                        self.prev_images.clear();
-                    } else {
-                        // The finished frame is the one submitted earlier,
-                        // not this tick's `cmds`: the pixels show the
-                        // pending commands, and the next dirty box must be
-                        // diffed against them.
-                        self.frame_hash = done_hash;
-                        self.prev_cmds = std::mem::take(&mut self.pending_cmds);
-                        self.prev_images = std::mem::take(&mut self.pending_images);
-                        let upload_started = Instant::now();
-                        self.upload_frame(host);
-                        self.timing.upload_at_us = micros(upload_started.duration_since(tick_start));
-                        self.timing.upload_us = micros(upload_started.elapsed());
-                    }
+                    // The frame was rasterized on the worker thread: its
+                    // duration does not hold up the game thread, so a slow
+                    // frame is uploaded as it is. (The raster budget below
+                    // only applies to the synchronous path, where a slow
+                    // raster does stall the tick. Dropping a finished worker
+                    // frame here only lost animation frames: the glass kept
+                    // the previous picture and the next tick started over.)
+                    // The finished frame is the one submitted earlier,
+                    // not this tick's `cmds`: the pixels show the
+                    // pending commands, and the next dirty box must be
+                    // diffed against them.
+                    self.frame_hash = done_hash;
+                    self.prev_cmds = std::mem::take(&mut self.pending_cmds);
+                    self.prev_images = std::mem::take(&mut self.pending_images);
+                    let upload_started = Instant::now();
+                    self.upload_frame(host);
+                    self.timing.upload_at_us = micros(upload_started.duration_since(tick_start));
+                    self.timing.upload_us = micros(upload_started.elapsed());
                 }
                 let want = self.pending_hash.is_none()
                     && !throttled

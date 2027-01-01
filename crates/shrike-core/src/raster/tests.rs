@@ -262,6 +262,78 @@ fn a_circle_outline_is_round_on_every_side() {
 }
 
 
+#[test]
+fn an_outline_never_blends_the_same_pixel_twice() {
+    // The top and bottom of a border are where the two bands meet: if the row
+    // was painted as two ranges that overlap, the pixel in the middle was
+    // blended twice and showed up as a brighter dot in the middle of the edge.
+    for t in [1.0f32, 2.0, 3.0] {
+        for r in [0.0f32, 6.0, 999.0] {
+            let cmds = vec![DrawCmd::RectOutline {
+                x: 20.0,
+                y: 20.0,
+                w: 120.0,
+                h: 60.0,
+                color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+                rounding: r,
+                thickness: t,
+            }];
+            let img = render(&cmds, &[], 160, 100);
+            let mut max = 0u32;
+            let mut lit = 0u32;
+            for y in 0..100 {
+                for x in 0..160 {
+                    let v = px(&img, 160, x, y)[0] as u32;
+                    if v > 0 {
+                        lit += 1;
+                    }
+                    max = max.max(v);
+                }
+            }
+            assert!(max <= 128, "t={t} r={r}: max {max} > 128, a pixel was blended twice");
+            assert!(lit > 200, "t={t} r={r}: the outline is still drawn ({lit} px)");
+        }
+    }
+}
+
+#[test]
+fn an_outline_partial_row_covers_the_whole_edge() {
+    // A shape edge that falls between two pixel centres: the row just outside
+    // it is partly covered along the whole flat edge. It used to be painted
+    // only at the centre columns, which showed up as a 2 px tab below the
+    // bottom border of the focused button.
+    for (y, h) in [(20.0f32, 60.4f32), (20.3, 60.0), (20.0, 60.5), (20.4, 59.3)] {
+        let cmds = vec![DrawCmd::RectOutline {
+            x: 20.0,
+            y,
+            w: 120.0,
+            h,
+            color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+            rounding: 16.0,
+            thickness: 3.0,
+        }];
+        let img = render(&cmds, &[], 160, 100);
+        let mut partial_rows = 0;
+        for py in 0..100u32 {
+            let mut n = 0u32;
+            let mut max = 0u32;
+            for col in 0..160u32 {
+                let v = px(&img, 160, col, py)[0] as u32;
+                if v > 0 {
+                    n += 1;
+                }
+                max = max.max(v);
+            }
+            if max > 0 && max < 128 {
+                partial_rows += 1;
+                assert!(n > 60, "y={y} h={h}: partial row {py} covers only {n} px");
+            }
+        }
+        assert!(partial_rows > 0, "y={y} h={h}: no partial row to check");
+    }
+}
+
+
 
 #[test]
 fn split_video_peels_video_images_out_of_the_screen_commands() {

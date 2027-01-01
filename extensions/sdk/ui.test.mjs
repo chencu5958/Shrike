@@ -21,6 +21,7 @@ import {
 	tweenColor,
 	textTop,
 } from "./ui.ts";
+import { computeStyle } from "./css.ts";
 
 // The layout engine: Core's Taffy crate as wasm (the dev page's copy), driven
 // by the dev shim's `__shrikeWasm` glue.
@@ -488,6 +489,44 @@ test("a registered stylesheet styles class elements, inline style wins and colou
 	assert.equal(texts[1][4], 16);
 	assert.ok(Math.abs(texts[1][6] - 1) < 1e-6, "colour inherited through the card");
 	assert.ok(Math.abs(texts[1][2] - textTop(42, 16, 1.3)) < 1e-6, "y = 10 + 26 + 6, got " + texts[1][2]);
+});
+
+test("the cascade cache shares computed styles per shape and keeps inline styles per node", () => {
+	resetCss();
+	registerCss(`.a { color: #ff0000; padding: 4px; } .b { color: #00ff00; }`);
+	const el = (cls, styleObj = null) => ({
+		tag: "div",
+		attrs: {},
+		classes: new Set(cls.split(" ")),
+		inlineStyle: null,
+		styleObj,
+		parent: null,
+		children: [],
+	});
+	const cs1 = computeStyle(el("a"), null);
+	const cs2 = computeStyle(el("a"), null);
+	assert.equal(cs1, cs2, "the same shape resolves to the cached computed style");
+	assert.deepEqual(cs1.color, [1, 0, 0, 1]);
+	// An inline style on the same shape does not touch the cached style.
+	const inline = computeStyle(el("a", { color: "#00ff00", padding: 12 }), null);
+	assert.deepEqual(inline.color, [0, 1, 0, 1]);
+	assert.equal(inline.padding[0], "12px");
+	assert.deepEqual(computeStyle(el("a"), null).color, [1, 0, 0, 1], "the cached style is still the class colour");
+	assert.deepEqual(computeStyle(el("b"), null).color, [0, 1, 0, 1], "a different class is a different entry");
+	// Sibling position is part of the key (:first-child / :nth-child).
+	registerCss(`.a:first-child { padding-top: 9px; }`);
+	const p = el("p");
+	const k1 = el("a");
+	const k2 = el("a");
+	k1.parent = p;
+	k2.parent = p;
+	p.children.push(k1, k2);
+	const pcs = computeStyle(p, null);
+	assert.equal(computeStyle(k1, pcs).padding[0], "9px");
+	assert.equal(computeStyle(k2, pcs).padding[0], "4px", "the second sibling keeps the class padding");
+	// A reset forgets the cache with the rules.
+	resetCss();
+	assert.deepEqual(computeStyle(el("a"), null).color, [1, 1, 1, 1]);
 });
 
 test("strict stylesheets reject kit-only property names and unsupported transforms", () => {

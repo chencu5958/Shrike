@@ -274,26 +274,41 @@ impl<'a> Raster<'a> {
             let ix1 = (x + w).floor().min(bx1 as f32) as i32;
             let iy0 = y.ceil().max(by0 as f32) as i32;
             let iy1 = (y + h).floor().min(by1 as f32) as i32;
-            if ix1 > ix0 && iy1 > iy0 && color.a >= 1.0 {
-                for py in iy0..iy1 {
-                    self.fill_span(py, ix0, ix1, color);
-                }
-            }
+            let interior_cols = ix1 > ix0;
             for py in by0..by1 {
                 let fy = py as f32;
                 let cy = ((y + h).min(fy + 1.0) - y.max(fy)).clamp(0.0, 1.0);
                 if cy <= 0.0 {
                     continue;
                 }
-                let interior_row = py >= iy0 && py < iy1 && ix1 > ix0 && color.a >= 1.0;
-                for px in bx0..bx1 {
-                    if interior_row && px >= ix0 && px < ix1 {
-                        continue;
+                // Fully covered pixels of a row: one span fill (opaque store
+                // or integer source-over), whatever the colour's alpha — a
+                // translucent full-screen scrim must not go through the
+                // per-pixel coverage math of the edge columns.
+                let interior_row = interior_cols && py >= iy0 && py < iy1;
+                if interior_row {
+                    self.fill_span(py, ix0, ix1, color);
+                    for px in bx0..ix0.min(bx1) {
+                        let fx = px as f32;
+                        let cx = ((x + w).min(fx + 1.0) - x.max(fx)).clamp(0.0, 1.0);
+                        if cx > 0.0 {
+                            self.blend(px, py, color, cx * cy);
+                        }
                     }
-                    let fx = px as f32;
-                    let cx = ((x + w).min(fx + 1.0) - x.max(fx)).clamp(0.0, 1.0);
-                    if cx > 0.0 {
-                        self.blend(px, py, color, cx * cy);
+                    for px in ix1.max(bx0)..bx1 {
+                        let fx = px as f32;
+                        let cx = ((x + w).min(fx + 1.0) - x.max(fx)).clamp(0.0, 1.0);
+                        if cx > 0.0 {
+                            self.blend(px, py, color, cx * cy);
+                        }
+                    }
+                } else {
+                    for px in bx0..bx1 {
+                        let fx = px as f32;
+                        let cx = ((x + w).min(fx + 1.0) - x.max(fx)).clamp(0.0, 1.0);
+                        if cx > 0.0 {
+                            self.blend(px, py, color, cx * cy);
+                        }
                     }
                 }
             }
@@ -332,10 +347,8 @@ impl<'a> Raster<'a> {
         let by1 = (y + h + 1.0).ceil().min(c[1] + c[3]).min(self.h as f32) as i32;
         let x_min = c[0].floor().max(0.0) as i32;
         let x_max = (c[0] + c[2]).min(self.w as f32).ceil() as i32;
-        let mut span = |lo: f32, hi: f32, py: i32| {
-            let lo = lo.floor().max(x_min as f32) as i32;
-            let hi = hi.ceil().min(x_max as f32) as i32;
-            for px in lo..hi {
+        let mut paint = |lo: i32, hi: i32, py: i32| {
+            for px in lo.max(x_min)..hi.min(x_max) {
                 let d = sdf_round_rect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
                 let cov = (0.5 - (d + t * 0.5).abs() + t * 0.5).clamp(0.0, 1.0);
                 if cov > 0.0 {
@@ -348,15 +361,37 @@ impl<'a> Raster<'a> {
             if dy >= h * 0.5 + 0.5 {
                 continue;
             }
-            let outer = half_width(w, h, r, dy);
+            // A row whose centre is just outside the top or bottom edge (the
+            // shape edge falls between two pixel centres) still gets partial
+            // coverage from the signed distance. That coverage belongs to the
+            // whole flat edge, not to the centre: half_width is 0 outside the
+            // shape, so the range there is the full width of the box.
+            let outer = if dy >= h * 0.5 {
+                w * 0.5
+            } else {
+                half_width(w, h, r, dy)
+            };
             let inner = if h1 <= 0.0 || w1 <= 0.0 {
                 0.0
             } else {
                 half_width(w1, h1, r1, dy)
             };
             // Half a pixel of anti-alias margin on both sides of each band.
-            span(cx - outer - 0.5, cx - inner + 0.5, py);
-            span(cx + inner - 0.5, cx + outer + 0.5, py);
+            // The two bands are converted to whole pixels once and never
+            // overlap: where the hole is narrower than a pixel (the top and
+            // bottom of a border, where the two bands meet) the row is one
+            // range, otherwise a pixel near the centre was blended twice and
+            // showed up as a brighter dot in the middle of the border.
+            let lo_l = (cx - outer - 0.5).floor() as i32;
+            let hi_l = (cx - inner + 0.5).ceil() as i32;
+            let lo_r = (cx + inner - 0.5).floor() as i32;
+            let hi_r = (cx + outer + 0.5).ceil() as i32;
+            if lo_r < hi_l {
+                paint(lo_l, hi_r, py);
+            } else {
+                paint(lo_l, hi_l, py);
+                paint(lo_r, hi_r, py);
+            }
         }
     }
 
@@ -588,40 +623,89 @@ impl<'a> Raster<'a> {
     /// An uploaded image (`UiFrame::upload_image`), scaled to the rectangle
     /// and tinted by `color`.
     fn image(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32, color: Color) {
-        let Some(img) = self.images.iter().find(|i| i.id == id) else {
+        let images = self.images;
+        let Some(img) = images.iter().find(|i| i.id == id) else {
             return;
         };
         if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 {
             return;
         }
         let (iw, ih) = (img.width as i32, img.height as i32);
-        let data = &img.rgba;
+        let data: &[u8] = &img.rgba;
         let c = self.clip_box();
         let bx0 = x.floor().max(c[0].floor()).max(0.0) as i32;
         let by0 = y.floor().max(c[1].floor()).max(0.0) as i32;
         let bx1 = (x + w).ceil().min(c[0] + c[2]).min(self.w as f32) as i32;
         let by1 = (y + h).ceil().min(c[1] + c[3]).min(self.h as f32) as i32;
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        // The source column of every destination column only depends on the
+        // column: compute it once per draw, not once per pixel (a full
+        // screen picture is ~800k pixels; the per-pixel float divisions were
+        // the whole cost of a background picture).
+        let cols = (bx1 - bx0) as usize;
+        let mut ux: Vec<i32> = Vec::with_capacity(cols);
+        let sx = iw as f32 / w;
+        for px in bx0..bx1 {
+            let u = ((px as f32 + 0.5 - x) * sx) as i32;
+            ux.push(if u >= 0 && u < iw { u } else { -1 });
+        }
+        let sy = ih as f32 / h;
+        let stride = self.w as i32;
+        let (cr, cg, cb, ca) = (color.r, color.g, color.b, color.a);
+        let plain_tint = cr >= 1.0 && cg >= 1.0 && cb >= 1.0 && ca >= 1.0;
+        let keep = self.transparent;
+        let src_stride = iw as usize * 4;
         for py in by0..by1 {
-            for px in bx0..bx1 {
-                let u = ((px as f32 + 0.5 - x) / w * iw as f32) as i32;
-                let v = ((py as f32 + 0.5 - y) / h * ih as f32) as i32;
-                if u < 0 || v < 0 || u >= iw || v >= ih {
+            let v = ((py as f32 + 0.5 - y) * sy) as i32;
+            if v < 0 || v >= ih {
+                continue;
+            }
+            let src_row = v as usize * src_stride;
+            let dst_row = (py * stride + bx0) as usize * 4;
+            for (k, &u) in ux.iter().enumerate() {
+                if u < 0 {
                     continue;
                 }
-                let i = ((v * iw + u) * 4) as usize;
-                let tex = Color::rgba(
-                    data[i] as f32 / 255.0,
-                    data[i + 1] as f32 / 255.0,
-                    data[i + 2] as f32 / 255.0,
-                    data[i + 3] as f32 / 255.0,
-                );
+                let si = src_row + u as usize * 4;
+                let a = data[si + 3];
+                if a == 0 {
+                    continue;
+                }
+                let di = dst_row + k * 4;
+                if a == 255 && ca >= 1.0 && !keep {
+                    // An opaque texel under an opaque tint: a plain store, no
+                    // blending math (the common case of a screen picture).
+                    if plain_tint {
+                        self.px[di..di + 4].copy_from_slice(&data[si..si + 4]);
+                    } else {
+                        self.px[di] = (data[si] as f32 * cr + 0.5) as u8;
+                        self.px[di + 1] = (data[si + 1] as f32 * cg + 0.5) as u8;
+                        self.px[di + 2] = (data[si + 2] as f32 * cb + 0.5) as u8;
+                        self.px[di + 3] = 255;
+                    }
+                    continue;
+                }
                 let tinted = Color::rgba(
-                    tex.r * color.r,
-                    tex.g * color.g,
-                    tex.b * color.b,
-                    tex.a * color.a,
+                    data[si] as f32 / 255.0 * cr,
+                    data[si + 1] as f32 / 255.0 * cg,
+                    data[si + 2] as f32 / 255.0 * cb,
+                    a as f32 / 255.0 * ca,
                 );
-                self.blend(px, py, tinted, 1.0);
+                let i = di;
+                let alpha = tinted.a.clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                if alpha >= 1.0 && !keep {
+                    self.px[i] = (tinted.r * 255.0 + 0.5) as u8;
+                    self.px[i + 1] = (tinted.g * 255.0 + 0.5) as u8;
+                    self.px[i + 2] = (tinted.b * 255.0 + 0.5) as u8;
+                    self.px[i + 3] = 255;
+                } else {
+                    over(&mut self.px[i..i + 4], tinted, alpha, keep);
+                }
             }
         }
     }

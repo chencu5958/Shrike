@@ -661,6 +661,11 @@ function styleFromComputed(cs: Computed): Style {
  * registered: an extension that never calls `registerCss` keeps the plain
  * style-object path.
  */
+// The kit style of a computed CSS style, remembered per Computed instance
+// (`computeStyle` hands the same instance back for the same element shape, so
+// a rebuild does not re-derive every node's style object).
+const baseStyleOf = new WeakMap<Computed, Style>();
+
 function applySheet(root: LNode): void {
 	const elOf = new Map<LNode, ElLike>();
 	const skeleton = (n: LNode, parent: ElLike | null) => {
@@ -701,7 +706,14 @@ function applySheet(root: LNode): void {
 			return;
 		}
 		const cs = computeStyle(el, parentCs);
-		const base = styleFromComputed(cs);
+		let cached = baseStyleOf.get(cs);
+		if (!cached) {
+			cached = styleFromComputed(cs);
+			baseStyleOf.set(cs, cached);
+		}
+		// A private copy per node: the merged style object of a node may be
+		// handed to animations (cached trees mutate it), the template must not.
+		const base: Style = Object.assign({}, cached);
 		n.base = base;
 		// The merged style stays one object for the tree's lifetime: a cached
 		// tree re-merges it with the (mutable) inline style every frame.
