@@ -82,6 +82,13 @@ pub fn render_into_partial(
     out: &mut Vec<u8>,
 ) {
     let len = (w as usize) * (h as usize) * 4;
+    if out.len() != len {
+        // The buffer does not hold a previous frame (an empty one, or not
+        // this size): there is nothing to keep outside the box, and
+        // leaving it as it is would show uninitialised memory there.
+        render_into(cmds, images, w, h, out);
+        return;
+    }
     out.clear();
     out.reserve(len);
     // SAFETY: u8 has no invalid values; every pixel inside the box is
@@ -482,7 +489,9 @@ pub fn frame_hash(cmds: &[DrawCmd]) -> u64 {
 
 
 mod engine;
+mod lerp;
 #[cfg(test)]
 mod tests;
 
 use engine::Raster;
+pub use lerp::lerp_cmds;

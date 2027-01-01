@@ -411,6 +411,27 @@ fn dirty_box_and_partial_render_match_a_full_repaint() {
 }
 
 #[test]
+fn a_partial_repaint_without_a_previous_frame_repaints_whole() {
+    let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
+    let red = Color::rgba(1.0, 0.0, 0.0, 1.0);
+    let a = vec![
+        DrawCmd::Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0, color: dark, rounding: 0.0 },
+        DrawCmd::Rect { x: 10.0, y: 10.0, w: 8.0, h: 8.0, color: dark, rounding: 0.0 },
+    ];
+    let mut b = a.clone();
+    if let DrawCmd::Rect { color, .. } = &mut b[1] {
+        *color = red;
+    }
+    let box_ = dirty_box(&b, &a, &[], &[], 40, 40).expect("a changed pixel yields a box");
+    // The buffer holds no previous frame (empty, like the raster worker's
+    // after it uploaded a frame itself): the result must be the whole frame,
+    // not uninitialised memory outside the box.
+    let mut pixels: Vec<u8> = Vec::new();
+    render_into_partial(&b, &[], 40, 40, box_, &mut pixels);
+    assert_eq!(pixels, render(&b, &[], 40, 40));
+}
+
+#[test]
 fn a_different_command_count_repaints_whole() {
     let dark = Color::rgba(0.05, 0.05, 0.1, 1.0);
     let a = vec![DrawCmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: dark, rounding: 0.0 }];

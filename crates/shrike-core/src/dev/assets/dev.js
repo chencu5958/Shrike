@@ -630,12 +630,20 @@
 	// --- state panel ---
 
 	function renderState(s) {
+		// A newer build is being served (the game restarted with another
+		// plugin, or this tab is from an older one): reload with the new
+		// script instead of keeping the old code alive.
+		if (s.js && window.SHRIKE_JS && s.js !== window.SHRIKE_JS) {
+			location.reload();
+			return;
+		}
 		st = Object.assign(st || {}, s);
 		if (st.tick !== undefined) $("tick").textContent = "tick " + st.tick;
 		if (st.mirror !== undefined) mirrorBox.checked = !!st.mirror;
 		if (st.preview !== undefined) previewBox.checked = !!st.preview;
 		if (st.audio !== undefined) takeoverBox.checked = !!st.audio;
 		if (st.apps) renderPhoneApps(st.apps, st.active || "");
+		if (st.active !== undefined && phoneAsync) phoneActive = st.active || "";
 		updatePhoneState();
 		if (st.logs) $("logs").textContent = st.logs.join("\n");
 		renderExtBadge();
@@ -659,8 +667,27 @@
 	function frame() {
 		if (view === "phone") {
 			if (fitCanvas(phoneCanvas)) {
-				renderOps(pctx, phoneOps, phoneCanvas.width, phoneCanvas.height, phoneSize[0], phoneSize[1]);
-				if (!phoneLive || !phoneOps || !phoneOps.length) drawPhonePlaceholder();
+				if (phoneAsync) {
+					// The worker's frames: exactly what the game was sent.
+					const showing = st && st.active && (st.open || st.preview);
+					const src = phoneRaw ? frameCanvas : phoneBitmap;
+					if (src && showing) {
+						pctx.setTransform(1, 0, 0, 1, 0, 0);
+						pctx.imageSmoothingEnabled = true;
+						pctx.drawImage(src, 0, 0, phoneCanvas.width, phoneCanvas.height);
+						const sx = phoneCanvas.width / phoneSize[0];
+						const sy = phoneCanvas.height / phoneSize[1];
+						for (const v of videoList) {
+							const img = videoImages.get(String(v.id));
+							if (img && img.bmp) pctx.drawImage(img.bmp, v.x * sx, v.y * sy, v.w * sx, v.h * sy);
+						}
+					} else {
+						drawPhonePlaceholder();
+					}
+				} else {
+					renderOps(pctx, phoneOps, phoneCanvas.width, phoneCanvas.height, phoneSize[0], phoneSize[1]);
+					if (!phoneLive || !phoneOps || !phoneOps.length) drawPhonePlaceholder();
+				}
 			}
 		} else if (view === "overlay") {
 			if (fitCanvas(liveCanvas)) renderOps(lctx, liveOps, liveCanvas.width, liveCanvas.height, liveSize[0], liveSize[1]);
@@ -691,7 +718,9 @@
 				? "the in-game phone is closed: previewing here"
 				: "the in-game phone is closed";
 		const active = phoneActive ? "app " + phoneActive : "no app screen";
-		el.textContent = where + " · " + active + (phoneLive ? " · live" : "");
+		const how = phoneAsync ? " · worker " + phoneFrameRate + " fps" : phoneLive ? " · live" : "";
+		const text = where + " · " + active + how;
+		if (el.textContent !== text) el.textContent = text;
 	}
 
 	async function post(url, body) {
@@ -715,11 +744,108 @@
 		phoneStream();
 	}
 
-	// --- phone stream: the game's phone display at its own tick rate ---
-	// /phone.stream is one binary stream of chunked packets (see dev/mod.rs):
-	// u32 total, u32 json_len, JSON (w, h, live, active, ops, images), then
-	// the image bytes it lists. Images travel once per serial; video frames
-	// are JPEG, everything else PNG.
+	// --- phone stream: the game's phone display ---
+	// Two sources, tried in this order (see dev/mod.rs):
+	// 1. /phone.frames: the frames the raster worker pushed to the game itself
+	//    (the async renderer's output, blended at ~60 Hz between ticks). The
+	//    page only shows them. Packets: u32 total, u32 json_len, JSON
+	//    (seq, w, h, enc, len), then the JPEG bytes. 404 while the game has
+	//    no thread-agnostic in-place entry.
+	// 2. /phone.stream: the tick's op list, re-drawn here. Packets: u32
+	//    total, u32 json_len, JSON (w, h, live, active, ops, images), then
+	//    the image bytes it lists. Images travel once per serial; video
+	//    frames are JPEG, everything else PNG.
+
+	let phoneAsync = false; // drawing the worker's frames (/phone.frames)
+	let phoneBitmap = null; // the newest worker frame
+	let phoneBitmapSeq = -1;
+	let phoneFrames = 0;
+	let phoneFramesAt = 0;
+	let phoneFrameRate = 0;
+
+	// The video layers drawn over the screen picture (the screen picture
+	// excludes them): id -> { serial, bmp }, and the list as the last packet
+	// described it.
+	const videoImages = new Map();
+	let videoList = [];
+	// The screen frame as raw RGBA (enc "raw"): painted into an offscreen
+	// canvas of the frame's size, then scaled onto the phone canvas.
+	const frameCanvas = document.createElement("canvas");
+	const fctx = frameCanvas.getContext("2d");
+	let phoneRaw = false;
+
+	function takePhoneFrame(payload) {
+		const view2 = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+		const jsonLen = view2.getUint32(4, true);
+		const data = JSON.parse(new TextDecoder().decode(payload.subarray(8, 8 + jsonLen)));
+		let at = 8 + jsonLen;
+		const bytes = payload.subarray(at, at + data.len);
+		at += data.len;
+		videoList = data.video || [];
+		for (const v of videoList) {
+			if (!v.len) continue;
+			const vbytes = payload.subarray(at, at + v.len);
+			at += v.len;
+			const cur = videoImages.get(String(v.id));
+			if (cur && cur.serial >= v.serial) continue;
+			const vtype = v.enc === "jpg" ? "image/jpeg" : "image/png";
+			createImageBitmap(new Blob([vbytes], { type: vtype }))
+				.then((bmp) => {
+					const prev = videoImages.get(String(v.id));
+					if (prev && prev.serial >= v.serial) {
+						bmp.close();
+						return;
+					}
+					if (prev && prev.bmp) prev.bmp.close();
+					videoImages.set(String(v.id), { serial: v.serial, bmp });
+				})
+				.catch(() => {});
+		}
+		if (!videoList.length) {
+			for (const img of videoImages.values()) if (img.bmp) img.bmp.close();
+			videoImages.clear();
+		}
+		// The screen picture: a packet that only carries video layers has len 0.
+		if (data.len > 0 && data.seq > phoneBitmapSeq) {
+			phoneFrames++;
+			const now = performance.now();
+			if (now - phoneFramesAt >= 1000) {
+				phoneFrameRate = Math.round((phoneFrames * 1000) / (now - phoneFramesAt));
+				phoneFrames = 0;
+				phoneFramesAt = now;
+			}
+			if (data.w > 0 && data.h > 0) {
+				phoneSize = [data.w, data.h];
+				setAspect(phoneCanvas, data.w, data.h);
+			}
+			phoneBitmapSeq = data.seq;
+			if (data.enc === "raw" && bytes.length >= data.w * data.h * 4) {
+				if (frameCanvas.width !== data.w || frameCanvas.height !== data.h) {
+					frameCanvas.width = data.w;
+					frameCanvas.height = data.h;
+				}
+				const rgba = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, data.w * data.h * 4);
+				fctx.putImageData(new ImageData(rgba, data.w, data.h), 0, 0);
+				phoneRaw = true;
+			} else if (data.enc !== "raw") {
+				const type = data.enc === "jpg" ? "image/jpeg" : "image/png";
+				createImageBitmap(new Blob([bytes], { type }))
+					.then((bmp) => {
+						if (data.seq < phoneBitmapSeq) {
+							bmp.close();
+							return;
+						}
+						if (phoneBitmap) phoneBitmap.close();
+						phoneBitmap = bmp;
+						phoneRaw = false;
+					})
+					.catch(() => {});
+			}
+			phoneLive = true;
+			if (st && st.active !== undefined) phoneActive = st.active || "";
+			updatePhoneState();
+		}
+	}
 
 	function takePhonePacket(payload) {
 		const view2 = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -740,32 +866,75 @@
 		}
 	}
 
+	// Reads the chunked packets of either phone stream and hands each to `take`.
+	// A packet is up to 3.3 MB (raw RGBA frame): chunks are collected and only
+	// joined once a whole packet is there (joining on every chunk copied the
+	// growing buffer over and over and kept the main thread busy).
+	async function readPhonePackets(body, take) {
+		const reader = body.getReader();
+		const chunks = [];
+		let have = 0;
+		let need = -1;
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || !value.length) continue;
+			chunks.push(value);
+			have += value.length;
+			for (;;) {
+				if (need < 0) {
+					if (have < 8) break;
+					const head = new Uint8Array(8);
+					let got = 0;
+					for (const c of chunks) {
+						const n = Math.min(c.length, 8 - got);
+						head.set(c.subarray(0, n), got);
+						got += n;
+						if (got >= 8) break;
+					}
+					need = 8 + new DataView(head.buffer).getUint32(0, true);
+				}
+				if (have < need) break;
+				const pkt = new Uint8Array(need);
+				let off = 0;
+				while (off < need) {
+					const c = chunks[0];
+					const n = Math.min(c.length, need - off);
+					pkt.set(c.subarray(0, n), off);
+					off += n;
+					if (n === c.length) chunks.shift();
+					else chunks[0] = c.subarray(n);
+				}
+				have -= need;
+				need = -1;
+				take(pkt);
+			}
+		}
+	}
+
 	async function phoneStream() {
 		for (;;) {
+			// 1) The worker's frames: the async renderer's output, as the game got it.
+			try {
+				const res = await fetch("/phone.frames", { cache: "no-store" });
+				if (res.ok && res.body) {
+					phoneAsync = true;
+					phoneFrames = 0;
+					phoneFramesAt = performance.now();
+					phoneFrameRate = 0;
+					setStatus("connected (worker frames)", true);
+					await readPhonePackets(res.body, takePhoneFrame);
+				}
+			} catch (e) {
+				// Fall through to the tick's op stream.
+			}
+			phoneAsync = false;
+			// 2) The tick's op list (fallback): the page re-draws it.
 			try {
 				const res = await fetch("/phone.stream", { cache: "no-store" });
 				if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
-				setStatus("connected", true);
-				const reader = res.body.getReader();
-				let buf = new Uint8Array(0);
-				for (;;) {
-					const { value, done } = await reader.read();
-					if (done) break;
-					if (!value || !value.length) continue;
-					const next = new Uint8Array(buf.length + value.length);
-					next.set(buf, 0);
-					next.set(value, buf.length);
-					buf = next;
-					let off = 0;
-					while (buf.length - off >= 8) {
-						const head = new DataView(buf.buffer, buf.byteOffset + off, 8);
-						const total = head.getUint32(0, true);
-						if (buf.length - off < 8 + total) break;
-						takePhonePacket(buf.subarray(off, off + 8 + total));
-						off += 8 + total;
-					}
-					if (off > 0) buf = buf.slice(off);
-				}
+				setStatus("connected (op stream)", true);
+				await readPhonePackets(res.body, takePhonePacket);
 			} catch (e) {
 				// The game stopped or the page lost the server: retry shortly.
 			}

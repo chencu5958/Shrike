@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 mod keys;
 pub use keys::*;
+mod live;
+pub use live::{LiveFrames, LiveOverlay, Watch};
 
 /// The phone display's pixel size: the size the game's own phone apps use.
 pub const GLASS_W: f32 = 690.0;
@@ -82,6 +84,9 @@ pub struct PhoneShared {
     pub drawing: AtomicBool,
     /// True when the last tick drew a screen on the glass.
     pub live: AtomicBool,
+    /// The frames the raster worker pushed to the game, for the dev page
+    /// (`/phone.frames`): the worker publishes into it while a page watches.
+    pub live_frames: std::sync::Arc<LiveFrames>,
     /// The apps and their tiles.
     pub apps: Mutex<Vec<PhoneApp>>,
     /// Navigation keys pressed since the last app tick (bits: [`KEY_UP`] ...).
@@ -136,6 +141,7 @@ impl PhoneShared {
             glass,
             drawing: AtomicBool::new(false),
             live: AtomicBool::new(false),
+            live_frames: std::sync::Arc::new(LiveFrames::new()),
             apps: Mutex::new(Vec::new()),
             keys: AtomicU32::new(0),
             raw_keys: std::array::from_fn(|_| AtomicU32::new(0)),

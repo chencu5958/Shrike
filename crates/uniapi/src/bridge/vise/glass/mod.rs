@@ -87,11 +87,8 @@ const MAX_BUDGET_SKIPS: u32 = 3;
 /// a second). It used to be 24 ms (~41 fps) because every upload made the
 /// game create a fresh texture from its heap and free the previous one while
 /// the render thread could still be drawing with it (the game crashed
-/// 0xC0000005 under frame generation). The upload now takes the in-place
-/// path (`picture_gpu_try_update` -> `gpu_update_texture`: one memcpy into
-/// the upload buffer and one copy command on the game's queue; the texture is
-/// reused and the host skips the copy while the previous one is still on the
-/// GPU), so there is no texture churn to pace. The old 24 ms window only
+/// 0xC0000005 under frame generation). The upload is the game's own
+/// `picture_rgba` path, run on the tick thread. The old 24 ms window only
 /// cost animation frames: a 240 ms entrance got about 10 of them, and every
 /// dropped frame made the next one land on a different phase. Kept as a knob
 /// (`with_upload_interval`) for tests and for tuning; if texture churn ever
@@ -153,6 +150,9 @@ pub struct PhoneDisplay {
     uploaded: Vec<u8>,
     /// Screen uploads since the last "N upload(s)" log line and its time.
     uploads: u32,
+    /// Frames the raster worker drew since the last log line (blended
+    /// frames between ticks excluded).
+    worker_frames: u32,
     uploads_at: f64,
     /// Video-layer picture uploads since the last log line, and the serial of
     /// the last one (diagnostics: is the module's frame still arriving?).
@@ -206,6 +206,9 @@ pub struct PhoneDisplay {
     /// The raster layer's worker, when the async layer is on (`None`: the
     /// raster runs inline on the script thread).
     async_raster: Option<layers::AsyncRaster>,
+    /// The dev page's view of the worker's frames (`with_live_frames`): the
+    /// worker publishes every frame it pushed to the game into it.
+    live_frames: Option<std::sync::Arc<shrike_core::phone::LiveFrames>>,
     /// The hash of the frame the raster worker is drawing, if any.
     pending_hash: Option<u64>,
     /// The commands and images of that frame: what its pixels show, so the
@@ -259,6 +262,7 @@ impl PhoneDisplay {
             frame_hash: u64::MAX,
             uploaded: Vec::new(),
             uploads: 0,
+            worker_frames: 0,
             uploads_at: 0.0,
             video_uploads: 0,
             video_last_serial: 0,
@@ -280,6 +284,7 @@ impl PhoneDisplay {
             prev_cmds: Vec::new(),
             prev_images: Vec::new(),
             async_raster: None,
+            live_frames: None,
             pending_hash: None,
             pending_cmds: Vec::new(),
             pending_images: Vec::new(),
@@ -332,10 +337,25 @@ impl PhoneDisplay {
     /// when the worker thread cannot be created.
     pub fn with_async_raster(mut self, on: bool) -> Self {
         if on {
-            self.async_raster = layers::AsyncRaster::new();
+            // The worker is a render thread on its own (like the preview's):
+            // it never talks to the game. It rasterizes and blends the
+            // tick's frames and publishes them to the dev page; the tick
+            // uploads the pixels through the game's own `picture_rgba`.
+            self.async_raster = layers::AsyncRaster::new(self.live_frames.clone());
         } else {
             self.async_raster = None;
         }
+        self
+    }
+
+    /// The dev page shows the worker's frames (`/phone.frames`): every frame
+    /// the worker pushes to the game is published into `frames`. Only the
+    /// async raster with the in-place upload produces such frames.
+    pub fn with_live_frames(
+        mut self,
+        frames: std::sync::Arc<shrike_core::phone::LiveFrames>,
+    ) -> Self {
+        self.live_frames = Some(frames);
         self
     }
 
@@ -472,9 +492,14 @@ impl PhoneDisplay {
                     self.frame_hash = done_hash;
                     self.prev_cmds = std::mem::take(&mut self.pending_cmds);
                     self.prev_images = std::mem::take(&mut self.pending_images);
+                    self.worker_frames = self.worker_frames.saturating_add(1);
+                    // The worker only drew it: the game's upload is the
+                    // tick's own `picture_rgba`, the same path the
+                    // synchronous raster uses.
                     let upload_started = Instant::now();
                     self.upload_frame(host);
-                    self.timing.upload_at_us = micros(upload_started.duration_since(tick_start));
+                    self.timing.upload_at_us =
+                        micros(upload_started.duration_since(tick_start));
                     self.timing.upload_us = micros(upload_started.elapsed());
                 }
                 let want = self.pending_hash.is_none()
@@ -605,6 +630,32 @@ impl PhoneDisplay {
             // makes this a no-op for a static frame): a small picture per
             // tick is what makes a 60 fps video possible.
             self.upload_video_layers(host, &video_layers);
+            // The dev page draws the screen picture (the worker's frames) and
+            // needs the video layers over it: the screen picture excludes
+            // them, so they travel alongside it.
+            if let Some(f) = &self.live_frames {
+                if f.is_watched() {
+                    let overlays = video_layers
+                        .iter()
+                        .filter(|l| l.alpha > 0.0)
+                        .map(|l| {
+                            let (x, y, w, h) = video_rect(l);
+                            shrike_core::phone::LiveOverlay {
+                                id: l.image_id,
+                                serial: l.serial,
+                                pw: l.width,
+                                ph: l.height,
+                                x,
+                                y,
+                                w,
+                                h,
+                                rgba: l.rgba.clone(),
+                            }
+                        })
+                        .collect();
+                    f.publish_overlays(overlays);
+                }
+            }
             picture = self.draw_current(host, now, cmds.len());
         }
         let drawn = match picture {
@@ -697,8 +748,8 @@ impl PhoneDisplay {
                 host.log(
                     VISE_LOG_INFO,
                     &format!(
-                        "phone display: {} screen upload(s) in the last {:.0} s",
-                        self.uploads, UPLOAD_LOG_S
+                        "phone display: {} screen upload(s) by the tick, {} frame(s) by the raster worker in the last {:.0} s",
+                        self.uploads, self.worker_frames, UPLOAD_LOG_S
                     ),
                 );
             }
@@ -713,6 +764,7 @@ impl PhoneDisplay {
             }
             self.video_uploads = 0;
             self.uploads = 0;
+            self.worker_frames = 0;
             self.uploads_at = now;
         }
         self.on_glass = true;

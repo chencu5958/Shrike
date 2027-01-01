@@ -225,6 +225,7 @@ pub const VISE_PAUSE_ICON_KEY: i32 = 3;
 pub type VisePauseEntryFlags = u32;
 pub const VISE_PAUSE_ENTRY_FLAG_NONE: u32 = 0;
 pub const VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL: u32 = 1 << 0;
+pub const VISE_PAUSE_ENTRY_FLAG_BUNDLED: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -609,6 +610,8 @@ pub const VISE_EXT_HUD_CMD_LINE: i32 = 4;
 pub const VISE_EXT_HUD_CMD_TEXT: i32 = 5;
 pub const VISE_EXT_HUD_CMD_PUSH_CLIP: i32 = 6;
 pub const VISE_EXT_HUD_CMD_POP_CLIP: i32 = 7;
+/// reserved = image id; r1,g1,b1,a1 = UV bounds. Struct size unchanged.
+pub const VISE_EXT_HUD_CMD_IMAGE: i32 = 8;
 
 pub const VISE_EXT_HUD_POLL_CAPTURE: u32 = 0;
 pub const VISE_EXT_HUD_POLL_READ_ONLY: u32 = 1 << 0;
@@ -677,6 +680,32 @@ impl Default for ViseExternalHudPollV1 {
         unsafe { std::mem::zeroed() }
     }
 }
+
+/// CPU RGBA transfer; query with no buffer, then copy. A matching known_revision
+/// avoids copying unchanged pixels. Image ids never get reused.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ViseExternalHudImageV1 {
+    pub size: u32,
+    pub image_id: u32,
+    pub known_revision: u64,
+    pub pixels: *mut u8,
+    pub capacity: u32,
+    pub width: u32,
+    pub height: u32,
+    pub required_bytes: u32,
+    pub revision: u64,
+}
+
+impl Default for ViseExternalHudImageV1 {
+    fn default() -> Self {
+        // SAFETY: every field is plain data (integers, raw pointers and
+        // `Option<fn>`); all-zero is a valid empty table.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+pub type ViseCoreReadExternalHudImageV1Fn = unsafe extern "C" fn(image: *mut ViseExternalHudImageV1) -> i32;
 
 pub type ViseCorePollExternalHudV1Fn = unsafe extern "C" fn(io_poll: *mut ViseExternalHudPollV1) -> i32;
 
@@ -1122,6 +1151,8 @@ impl Default for ViseGameuiPromptStackV1 {
         unsafe { std::mem::zeroed() }
     }
 }
+
+pub type ViseGameuiSettingsPageClosedFn = unsafe extern "C" fn(user: *mut c_void, page_id: u32);
 
 pub const VISE_SETTINGS_ROW_BOOL: i32 = 0;
 pub const VISE_SETTINGS_ROW_INT: i32 = 1;
@@ -1623,6 +1654,9 @@ pub struct ViseGameuiApiV1 {
     pub settings_page_row_set_float: Option<unsafe extern "C" fn(*mut c_void, u32, f32) -> ViseStatus>,
     pub settings_page_row_set_range: Option<unsafe extern "C" fn(*mut c_void, u32, i32, i32, i32, f32, f32, f32) -> ViseStatus>,
     pub settings_page_row_poll: Option<unsafe extern "C" fn(*mut c_void, u32, *mut i32, *mut f32, *mut i32) -> ViseStatus>,
+    /// VISE_OK means the open request was accepted. The game may build the
+    /// screen later. A request that never activates has no close event.
+    /// A later selection can retry with the same page_id.
     pub settings_page_open: Option<unsafe extern "C" fn(*mut c_void, u32) -> ViseStatus>,
     pub settings_page_is_open: Option<unsafe extern "C" fn(*mut c_void, u32, *mut i32) -> ViseStatus>,
     /// Updates a row's help/description text live (supports native inline
@@ -1644,6 +1678,37 @@ pub struct ViseGameuiApiV1 {
     /// Copies the process-wide script-sprite counters. `ctx` is unused.
     /// Counts only calls that pass through NativeRegistry::invoke.
     pub sprite_budget: Option<unsafe extern "C" fn(*mut c_void, *mut ViseGameuiSpriteBudgetV1) -> ViseStatus>,
+    /// Show a native settings page row only while the controller row, a switch,
+    /// int or list row on the same page, holds a value in [min_value, max_value].
+    /// A list row's value is its option index. A hidden controller hides its
+    /// dependents too. controller_row_id 0 removes the rule. VISE applies the
+    /// rule inside the menu, so it works while plugin ticks are stopped. Hidden
+    /// rows keep their values. Check table size before use.
+    pub settings_page_row_set_visible_when: Option<unsafe extern "C" fn(*mut c_void, u32, u32, i32, i32) -> ViseStatus>,
+    /// Check size before use. Adds a multiple-choice row (the title's own
+    /// left/right selector) to a Settings section. The row reads "label: choice",
+    /// as the title draws the choice itself only from lists in its own data. Two
+    /// options named exactly "Off" and "On" become the title's own switch, which
+    /// draws those words. `options` are the 2 to 4 choice names; `descriptions` is NULL or one text per choice, shown in
+    /// the Settings page's description pane while that choice is selected (an
+    /// entry may be NULL). `value` is the starting choice, 0-based. Texts are
+    /// 1..255 bytes of UTF-8. settings_row_poll() reports the choice and
+    /// settings_row_remove() removes the row. NOT_SUPPORTED when the title's
+    /// selector rows could not be verified on this build.
+    pub settings_choice_add: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char, *const *const c_char, *const *const c_char, u32, i32, *mut u32) -> ViseStatus>,
+    /// Check size before use. Sets a Settings row's value without reporting a
+    /// change. An open Settings page shows it when the page is next built.
+    pub settings_row_set: Option<unsafe extern "C" fn(*mut c_void, u32, i32) -> ViseStatus>,
+    pub settings_row_needs: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> ViseStatus>,
+    /// Check size before use. Register or replace one callback per page. NULL
+    /// unregisters it. Called synchronously on the UI path once per exit, even
+    /// while paused. settings_page_is_open reports false. settings_page_row_poll
+    /// and settings_page_destroy are safe here. Destruction silently unregisters.
+    /// Before unloading or freeing user, unregister every affected page outside
+    /// the callback. Each call clears only that page's registration and waits
+    /// for all in-flight close callbacks. If all pages were already destroyed,
+    /// unregister the last registered ID to wait even on VISE_ERR_NOT_FOUND.
+    pub on_settings_page_closed: Option<unsafe extern "C" fn(*mut c_void, u32, ViseGameuiSettingsPageClosedFn, *mut c_void) -> ViseStatus>,
 }
 
 impl Default for ViseGameuiApiV1 {
@@ -1655,7 +1720,7 @@ impl Default for ViseGameuiApiV1 {
 }
 
 /// Function-pointer slot names of `ViseGameuiApiV1` in ABI order.
-pub const VISE_GAMEUI_API_V1_FIELDS: &[&str] = &["status", "notice_show", "notice_cancel", "hud_show", "hud_poll", "prompt_show", "prompt_pressed", "prompt_hide", "group_show", "group_poll", "group_close", "page_show", "page_close", "page_update", "page_poll", "phone_app_add", "phone_app_remove", "phone_reminder_add", "phone_message_send", "phone_feed_post", "phone_wallpaper_set", "phone_picture_set", "pause_row_add", "pause_row_remove", "settings_section_add", "settings_section_remove", "settings_row_add", "settings_row_remove", "settings_row_add_ex", "settings_row_poll", "radio_station_add", "radio_station_remove", "radio_tile_set", "picture_load", "picture_release", "picture_bind", "game_atlas", "texture_set_request", "texture_set_release", "phone_is_open", "phone_screen_rect", "phone_set_screen_rect", "phone_contact_add", "phone_contact_remove", "phone_contact_poll", "phone_app_poll", "mission_flag_get", "phone_app_add_clone", "phone_app_lock", "save_data_get", "save_data_set", "phone_label_watch", "phone_label_show", "phone_label_rows", "page_update_buttons", "text_key", "text_key_release", "phone_call_show", "phone_call_update", "phone_call_end", "phone_call_state", "map_style_add", "map_style_remove", "map_sprite_add", "map_sprite_remove", "map_row_add", "map_row_remove", "phone_home_apps", "phone_selected_app", "phone_open_app", "phone_messages", "picture_rgba", "phone_grid_snapshot", "map_sprite_swap", "text_set", "text_clear", "phone_screen_state", "phone_overlay_set", "phone_contact_callable_add", "phone_contact_callable_remove", "phone_contact_callable_clear", "phone_contact_callable_poll", "phone_contact_callable_choose", "prompt_show_for", "prompt_shown", "picture_key", "picture_source", "text_override", "phone_select_watch", "phone_select_poll", "prompt_stack_snapshot", "save_data_reset", "phone_app_dot", "pause_close", "need_text", "glyph_atlas", "settings_page_create", "settings_page_destroy", "settings_page_tab_add", "settings_page_section_add", "settings_page_row_add", "settings_page_row_set_int", "settings_page_row_set_float", "settings_page_row_set_range", "settings_page_row_poll", "settings_page_open", "settings_page_is_open", "settings_page_row_set_help", "settings_page_get_focused_row", "settings_page_select_tab", "raster_frame", "sprite_budget"];
+pub const VISE_GAMEUI_API_V1_FIELDS: &[&str] = &["status", "notice_show", "notice_cancel", "hud_show", "hud_poll", "prompt_show", "prompt_pressed", "prompt_hide", "group_show", "group_poll", "group_close", "page_show", "page_close", "page_update", "page_poll", "phone_app_add", "phone_app_remove", "phone_reminder_add", "phone_message_send", "phone_feed_post", "phone_wallpaper_set", "phone_picture_set", "pause_row_add", "pause_row_remove", "settings_section_add", "settings_section_remove", "settings_row_add", "settings_row_remove", "settings_row_add_ex", "settings_row_poll", "radio_station_add", "radio_station_remove", "radio_tile_set", "picture_load", "picture_release", "picture_bind", "game_atlas", "texture_set_request", "texture_set_release", "phone_is_open", "phone_screen_rect", "phone_set_screen_rect", "phone_contact_add", "phone_contact_remove", "phone_contact_poll", "phone_app_poll", "mission_flag_get", "phone_app_add_clone", "phone_app_lock", "save_data_get", "save_data_set", "phone_label_watch", "phone_label_show", "phone_label_rows", "page_update_buttons", "text_key", "text_key_release", "phone_call_show", "phone_call_update", "phone_call_end", "phone_call_state", "map_style_add", "map_style_remove", "map_sprite_add", "map_sprite_remove", "map_row_add", "map_row_remove", "phone_home_apps", "phone_selected_app", "phone_open_app", "phone_messages", "picture_rgba", "phone_grid_snapshot", "map_sprite_swap", "text_set", "text_clear", "phone_screen_state", "phone_overlay_set", "phone_contact_callable_add", "phone_contact_callable_remove", "phone_contact_callable_clear", "phone_contact_callable_poll", "phone_contact_callable_choose", "prompt_show_for", "prompt_shown", "picture_key", "picture_source", "text_override", "phone_select_watch", "phone_select_poll", "prompt_stack_snapshot", "save_data_reset", "phone_app_dot", "pause_close", "need_text", "glyph_atlas", "settings_page_create", "settings_page_destroy", "settings_page_tab_add", "settings_page_section_add", "settings_page_row_add", "settings_page_row_set_int", "settings_page_row_set_float", "settings_page_row_set_range", "settings_page_row_poll", "settings_page_open", "settings_page_is_open", "settings_page_row_set_help", "settings_page_get_focused_row", "settings_page_select_tab", "raster_frame", "sprite_budget", "settings_page_row_set_visible_when", "settings_choice_add", "settings_row_set", "settings_row_needs", "on_settings_page_closed"];
 
 pub const VISE_ITEM_CATALOG_API_VERSION: u32 = 1;
 #[repr(C)]

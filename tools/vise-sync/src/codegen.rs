@@ -600,11 +600,26 @@ fn parse_struct(
     for piece in split_top(body, ';') {
         let piece_off = body_start + offset;
         offset += piece.len() + 1;
-        let field = piece.trim();
+        let mut field = piece.trim();
+        // A preprocessor line inside the struct body (a `#define` between two
+        // fields) is not part of the next field.
+        let mut dropped = 0usize;
+        while field.starts_with('#') {
+            match field.find('\n') {
+                Some(nl) => {
+                    dropped += nl + 1;
+                    field = field[nl + 1..].trim_start();
+                }
+                None => {
+                    dropped += field.len();
+                    field = "";
+                }
+            }
+        }
         if field.is_empty() {
             continue;
         }
-        let lead = piece.len() - piece.trim_start().len();
+        let lead = piece.len() - piece.trim_start().len() + dropped;
         let doc = doc_before(comments, text, piece_off + lead);
 
         if let Some(p1) = field.find('(') {

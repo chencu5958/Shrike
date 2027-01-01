@@ -16,6 +16,10 @@
 //!   needs, compressed for the browser (JPEG for video frames, PNG for the
 //!   rest), each image once per serial. This is what the page draws; the
 //!   `phone` SSE event stays for older pages and the tests.
+//! - `GET /phone.frames` - the frames the raster worker drew (blended at
+//!   ~60 Hz between ticks) as a binary stream of raw RGBA frames. The page
+//!   draws these instead of re-drawing ops; 404 while the worker is off,
+//!   and the page falls back to `/phone.stream`.
 //! - `GET /phone/image?id=<id>&serial=<n>` - the RGBA pixels of one image of
 //!   the phone frame (raw, `X-Img-Width` / `X-Img-Height` headers).
 //! - `GET /audio?owner=<ext>` - the file a track has open (Range supported).
@@ -123,6 +127,10 @@ struct DevShared {
     debug_cmds: Mutex<Vec<String>>,
     /// The DebugUI view as of the last `sync` (open / page).
     debug_view: Mutex<Option<DebugView>>,
+    /// `/phone.frames` connections that streamed the worker's frames / were
+    /// refused with 404 (diagnostics for the page's "frames" switch).
+    frames_served: AtomicU64,
+    frames_refused: AtomicU64,
 }
 
 /// Handle to a running dev server. Dropping it stops the accept loop.
@@ -171,6 +179,8 @@ impl DevServer {
             debug_clients: AtomicUsize::new(0),
             debug_cmds: Mutex::new(Vec::new()),
             debug_view: Mutex::new(None),
+            frames_served: AtomicU64::new(0),
+            frames_refused: AtomicU64::new(0),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -333,7 +343,15 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
     };
     let (path, query) = full_path.split_once('?').unwrap_or((full_path.as_str(), ""));
     match (method.as_str(), path) {
-        ("GET", "/") => send(&mut stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
+        ("GET", "/") => {
+            // The page carries the hash of the script it was built with: a
+            // tab left open across a game / plugin update notices on the next
+            // `state` event that the server now serves another script and
+            // reloads itself (otherwise it keeps drawing with the old code,
+            // e.g. without `/phone.frames`).
+            let html = PAGE.replace("__SHRIKE_JS__", &js_hash());
+            send(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
+        }
         ("GET", "/dev.js") => send(&mut stream, 200, "application/javascript", DEV_JS.as_bytes()),
         ("GET", "/api/state") => {
             let json = state_json(&shared, true);
@@ -341,6 +359,7 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
         }
         ("GET", "/events") => sse(stream, shared),
         ("GET", "/phone.stream") => phone_stream(stream, shared),
+        ("GET", "/phone.frames") => phone_frames(stream, shared),
         ("GET", "/phone/image") => serve_image(&mut stream, &shared, query),
         ("GET", "/audio") => serve_audio(&mut stream, &shared, query, range.as_deref()),
         ("POST", "/eval") => {
@@ -411,6 +430,12 @@ fn handle(mut stream: TcpStream, shared: Arc<DevShared>) {
         }
         _ => send(&mut stream, 404, "text/plain", b"not found"),
     }
+}
+
+/// Fingerprint of the dev page script (`/dev.js`): the page compares it with
+/// the one the server serves and reloads itself when a newer build is up.
+fn js_hash() -> String {
+    format!("{:x}", fnv(DEV_JS))
 }
 
 /// `on` / `1` / `true` (anything else: off).
@@ -822,6 +847,142 @@ fn phone_stream(mut stream: TcpStream, shared: Arc<DevShared>) {
     }
 }
 
+/// `GET /phone.frames`: the frames the raster worker drew, as one binary
+/// stream, at the worker's rate (~60 Hz while an animation runs).
+/// Each chunk is one packet:
+///
+/// ```text
+/// u32 payload_len   (little-endian: JSON + JPEG bytes)
+/// u32 json_len      (little-endian)
+/// JSON              {"seq","w","h","enc":"jpg","len"}
+/// JPEG bytes
+/// ```
+///
+/// A packet always carries the newest frame the worker pushed: a frame the
+/// encoder did not get to is skipped. 404 while the worker has no
+/// worker is off (the page keeps to `/phone.stream`); the stream also ends
+/// if the worker goes away.
+fn phone_frames(mut stream: TcpStream, shared: Arc<DevShared>) {
+    let frames = shared.phone.live_frames.clone();
+    if !frames.is_enabled() {
+        shared.frames_refused.fetch_add(1, Ordering::Relaxed);
+        send(
+            &mut stream,
+            404,
+            "text/plain",
+            b"no worker frames (the raster worker is off)",
+        );
+        return;
+    }
+    let _ = stream.set_write_timeout(None);
+    let _ = stream.set_nodelay(true);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-shrike-phone-frames\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    shared.frames_served.fetch_add(1, Ordering::Relaxed);
+    let _watch = frames.watch();
+    let mut seen = 0u64;
+    // Video layers already sent on this connection: id -> serial.
+    let mut sent_video: HashMap<u64, u64> = HashMap::new();
+    let mut last_video: Vec<(u64, u64, u32, u32, u32, u32)> = Vec::new();
+    loop {
+        if shared.stop.load(Ordering::SeqCst) || !frames.is_enabled() {
+            break;
+        }
+        // 60 ms at most: a quiet screen (no new frame) is not an error, but a
+        // closed socket, a stop request or a changed video layer has to be
+        // noticed.
+        let frame = frames.wait(seen, Duration::from_millis(60));
+        let overlays = frames.overlays();
+        let video_key: Vec<(u64, u64, u32, u32, u32, u32)> = overlays
+            .iter()
+            .map(|o| (o.id, o.serial, o.x, o.y, o.w, o.h))
+            .collect();
+        let video_changed = video_key != last_video;
+        let Some((seq, w, h, rgba)) = frame else {
+            if video_changed {
+                let mut json = String::from("{\"seq\":0,\"w\":0,\"h\":0,\"enc\":\"\",\"len\":0,\"video\":[");
+                for (i, o) in overlays.iter().enumerate() {
+                    if i > 0 {
+                        json.push(',');
+                    }
+                    json.push_str(&format!(
+                        "{{\"id\":{},\"serial\":{},\"pw\":{},\"ph\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"enc\":\"\",\"len\":0}}",
+                        o.id, o.serial, o.pw, o.ph, o.x, o.y, o.w, o.h
+                    ));
+                }
+                json.push_str("]}");
+                if send_frames_packet(&mut stream, &json, &[]).is_err() {
+                    break;
+                }
+                last_video = video_key;
+            }
+            continue;
+        };
+        seen = seq;
+        // Raw RGBA, exactly what the worker pushed: JPEG encoding of a
+        // 690x1206 screen on the dev thread cost more than the frame rate
+        // (the page got a fraction of the worker's frames).
+        let bytes: Vec<u8> = rgba.to_vec();
+        // The video layers over the screen picture: one entry each, with
+        // their bytes when this connection does not have that serial yet.
+        let mut video_json = String::new();
+        let mut video_bytes: Vec<u8> = Vec::new();
+        for (i, o) in overlays.iter().enumerate() {
+            if i > 0 {
+                video_json.push(',');
+            }
+            let mut send = sent_video.get(&o.id) != Some(&o.serial);
+            let mut venc = String::new();
+            let mut vbytes: Vec<u8> = Vec::new();
+            if send {
+                if let Some((e, b)) = encode_for_stream(true, o.pw, o.ph, &o.rgba) {
+                    venc = e.to_string();
+                    vbytes = b;
+                } else {
+                    send = false;
+                }
+            }
+            video_json.push_str(&format!(
+                "{{\"id\":{},\"serial\":{},\"pw\":{},\"ph\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"enc\":\"{venc}\",\"len\":{}}}",
+                o.id, o.serial, o.pw, o.ph, o.x, o.y, o.w, o.h,
+                if send { vbytes.len() } else { 0 }
+            ));
+            if send {
+                sent_video.insert(o.id, o.serial);
+                video_bytes.extend_from_slice(&vbytes);
+            }
+        }
+        // Forget layers that are gone (a returning one travels again).
+        sent_video.retain(|id, _| overlays.iter().any(|o| o.id == *id));
+        let json = format!(
+            "{{\"seq\":{seq},\"w\":{w},\"h\":{h},\"enc\":\"raw\",\"len\":{},\"video\":[{video_json}]}}",
+            bytes.len()
+        );
+        let mut packet = Vec::with_capacity(8 + json.len() + bytes.len() + video_bytes.len());
+        packet.extend_from_slice(&((json.len() + bytes.len() + video_bytes.len()) as u32).to_le_bytes());
+        packet.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        packet.extend_from_slice(json.as_bytes());
+        packet.extend_from_slice(&bytes);
+        packet.extend_from_slice(&video_bytes);
+        if write_chunk(&mut stream, &packet).is_err() {
+            break;
+        }
+        last_video = video_key;
+    }
+}
+
+/// One `/phone.frames` packet: `u32 total, u32 json_len, JSON, bytes`.
+fn send_frames_packet(stream: &mut TcpStream, json: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut packet = Vec::with_capacity(8 + json.len() + bytes.len());
+    packet.extend_from_slice(&((json.len() + bytes.len()) as u32).to_le_bytes());
+    packet.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    packet.extend_from_slice(json.as_bytes());
+    packet.extend_from_slice(bytes);
+    write_chunk(stream, &packet)
+}
+
 /// The current overlay draw frame serialised as ops JSON plus its viewport size.
 fn frame_ops(shared: &DevShared) -> (String, f32, f32) {
     let Some(ui) = shared.frame.lock().ok().and_then(|slot| slot.clone()) else {
@@ -897,6 +1058,16 @@ fn state_json(shared: &DevShared, with_tick: bool) -> String {
         shared.preview.load(Ordering::SeqCst),
         shared.phone.is_open()
     ));
+    // Whether the phone canvas can stream the raster worker's frames
+    // (`/phone.frames`) and whether a page watches them right now.
+    out.push_str(&format!(
+        "\"frames\":{{\"enabled\":{},\"watched\":{},\"served\":{},\"refused\":{}}},",
+        shared.phone.live_frames.is_enabled(),
+        shared.phone.live_frames.is_watched(),
+        shared.frames_served.load(Ordering::Relaxed),
+        shared.frames_refused.load(Ordering::Relaxed)
+    ));
+    out.push_str(&format!("\"js\":\"{}\",", js_hash()));
     let view = shared
         .debug_view
         .lock()
@@ -1269,12 +1440,16 @@ mod tests {
 
     impl StreamReader {
         fn open(port: u16) -> Self {
+            Self::open_path(port, "/phone.stream")
+        }
+
+        fn open_path(port: u16, path: &str) -> Self {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             stream
-                .write_all(b"GET /phone.stream HTTP/1.1\r\nHost: x\r\n\r\n")
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
                 .unwrap();
             Self {
                 stream,
@@ -1390,6 +1565,35 @@ mod tests {
         assert!(json.contains(r#""serial":4"#), "{json}");
         assert!(json.contains(r#""enc":"png""#), "{json}");
         assert!(blob.len() > 8);
+    }
+
+    #[test]
+    fn phone_frames_stream_the_workers_frames_or_refuse() {
+        let phone = Arc::new(PhoneShared::new());
+        let server = DevServer::start(shared(), phone.clone(), 0).unwrap();
+        // No worker: no frames, the page keeps to /phone.stream.
+        let mut raw = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        raw.write_all(b"GET /phone.frames HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = raw.read(&mut head).unwrap();
+        assert!(
+            String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&head[..n])
+        );
+        // The worker is up: a frame it drew arrives as one raw packet.
+        let _watch = phone.live_frames.watch();
+        phone.live_frames.enable();
+        phone.live_frames.publish(4, 4, &[255u8; 64]);
+        let mut reader = StreamReader::open_path(server.port, "/phone.frames");
+        let (json, blob) = packet_parts(&reader.next(Duration::from_secs(2)).expect("a frame packet"));
+        assert!(json.contains(r#""seq":1,"w":4,"h":4,"enc":"raw""#), "{json}");
+        assert_eq!(blob, vec![255u8; 64], "the pixels as the worker pushed them");
+        // The stream ends once the worker is off.
+        phone.live_frames.disable();
+        assert!(reader.next(Duration::from_secs(2)).is_none());
     }
 
     #[test]

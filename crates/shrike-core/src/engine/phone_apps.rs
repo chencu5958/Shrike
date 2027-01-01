@@ -37,6 +37,12 @@ impl<H: Host> Engine<H> {
         self.phone.active()
     }
 
+    /// The phone display shared with the dev server and the glass worker
+    /// (`/phone.frames` reads the frames the worker pushed from it).
+    pub fn phone_shared(&self) -> std::sync::Arc<phone::PhoneShared> {
+        self.phone.clone()
+    }
+
     /// The player tapped the app screen (`n` taps since the last tick). The
     /// taps go to the active app's draw callback.
     pub fn phone_tap(&mut self, n: u32) {

@@ -27,9 +27,10 @@ pub const GAMEUI_MIN_SIZE: usize =
 pub const GAMEUI_ATLAS_SIZE: usize =
     std::mem::offset_of!(ViseGameuiApiV1, game_atlas) + std::mem::size_of::<usize>();
 
-/// Smallest host table that carries `sprite_budget` (the last slot of the
-/// generated table, from VISE ABI 1.11 / commit fa5e3fc).
-pub const GAMEUI_SPRITE_BUDGET_SIZE: usize = std::mem::size_of::<ViseGameuiApiV1>();
+/// Smallest host table that carries `sprite_budget` (VISE ABI 1.11 /
+/// commit fa5e3fc).
+pub const GAMEUI_SPRITE_BUDGET_SIZE: usize =
+    std::mem::offset_of!(ViseGameuiApiV1, sprite_budget) + std::mem::size_of::<usize>();
 
 /// `vise_gameui_sprite_budget_v1`: how many script sprites (`_DRAW_SCRIPT_SPRITE_WITH_UV`)
 /// went through VISE's native registry this game frame, against the game's
@@ -90,7 +91,7 @@ impl GameUi {
         let base = std::mem::size_of::<ViseGameuiApiV1>();
         // Zeroed past what an older host fills, so a slot it does not have
         // reads as None.
-        let mut buf = vec![0u8; GAMEUI_SPRITE_BUDGET_SIZE];
+        let mut buf = vec![0u8; std::mem::size_of::<ViseGameuiApiV1>()];
         let ok = unsafe { get(buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
         if ok == 0 {
             return None;
@@ -140,6 +141,10 @@ impl GameUi {
         }
     }
 
+    /// Size in bytes of the host's table (`api.size`).
+    pub fn table_size(&self) -> u32 {
+        self.table.size
+    }
     /// Register a phone home tile; returns its app id.
     pub fn phone_app_add(&self, name: &str, label: &str, icon_key: u64) -> Option<u32> {
         let f = self.table.phone_app_add?;
@@ -480,8 +485,10 @@ mod tests {
         // and `sprite_budget` after `glyph_atlas` (the last slot our
         // generated table has).
         let base = std::mem::size_of::<ViseGameuiApiV1>();
-        assert_eq!(base, std::mem::offset_of!(ViseGameuiApiV1, sprite_budget) + 8);
-        assert_eq!(GAMEUI_SPRITE_BUDGET_SIZE, base);
+        // `sprite_budget` sits where the ABI 1.11 table ended; the settings
+        // page slots were appended after it.
+        assert_eq!(GAMEUI_SPRITE_BUDGET_SIZE, std::mem::offset_of!(ViseGameuiApiV1, sprite_budget) + 8);
+        assert!(base > GAMEUI_SPRITE_BUDGET_SIZE);
         // `vise_gameui_sprite_budget_v1` is seven u32s.
         assert_eq!(std::mem::size_of::<SpriteBudget>(), 28);
         assert_eq!(std::mem::offset_of!(SpriteBudget, warn_at), 20);

@@ -819,10 +819,15 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
     // plugin's bus, with a fresh generation: cursors handed out before a
     // reload go stale, and unloading the plugin takes the bridge offline.
     super::bus_abi::install(engine.apps());
+    // The glass worker publishes the frames it pushes to the game here; the
+    // dev page streams them (`/phone.frames`).
+    let live_frames = engine.phone_shared().live_frames.clone();
     ShrikePlugin {
         engine,
         phone: PhoneTile::new(TILE_NAME, TILE_LABEL, TILE_ICON),
-        display: PhoneDisplay::new().with_async_raster(true),
+        display: PhoneDisplay::new()
+            .with_live_frames(live_frames)
+            .with_async_raster(true),
         debug: PhoneDebug::default(),
         exit_watch: false,
         overlay_token: 0,
