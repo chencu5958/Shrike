@@ -3,6 +3,7 @@
 //! Request: `{"w": px, "h": px, "n": [node, ...]}` where a node is
 //! - `{"s": style, "c": [child index, ...]}` - a box, or
 //! - `{"s": style, "t": "text", "fs": px, "fw": weight, "lh": px}` - a text leaf
+//!   (optional: `"ls"` letter spacing in px, `"nw": true` one unwrapped line)
 //!
 //! Children come after their parent in the flat list. `s` holds the resolved
 //! CSS values in camelCase (`flexDirection`, `justifyContent`, `margin:
@@ -25,13 +26,22 @@ pub struct Text {
     pub size: f32,
     pub weight: i32,
     pub line_height: f32,
+    /// Extra advance after every character, in px (CSS `letter-spacing`).
+    pub letter_spacing: f32,
+    /// One line that never wraps (CSS `white-space: nowrap`): the box may be
+    /// narrower than the text and the text is cut at draw time.
+    pub nowrap: bool,
 }
 
 impl Text {
     /// Pixels `s` takes in this leaf's face.
     pub fn width(&self, s: &str) -> f32 {
         let style = font::Style::from_weight(self.weight);
-        s.chars().map(|c| font::advance(style, c as u32, self.size)).sum()
+        let mut w: f32 = s.chars().map(|c| font::advance(style, c as u32, self.size)).sum();
+        if self.letter_spacing != 0.0 {
+            w += self.letter_spacing * s.chars().count() as f32;
+        }
+        w
     }
 
     /// Greedy word wrap: break at spaces, split a word that is wider than the
@@ -45,7 +55,14 @@ impl Text {
             .filter(|w| w.is_finite() && *w > 0.0)
             .map(f32::to_bits)
             .unwrap_or(u32::MAX);
-        let key = (self.text.clone(), self.size.to_bits(), self.weight, max);
+        let key = (
+            self.text.clone(),
+            self.size.to_bits(),
+            self.weight,
+            max,
+            self.letter_spacing.to_bits(),
+            self.nowrap,
+        );
         if let Ok(map) = wrap_cache().lock() {
             if let Some(lines) = map.get(&key) {
                 return lines.clone();
@@ -62,6 +79,10 @@ impl Text {
     }
 
     fn wrap_uncached(&self, max_w: Option<f32>) -> Vec<(String, f32)> {
+        if self.nowrap {
+            // One line whatever the width: the caller's box cuts it.
+            return vec![(self.text.clone(), self.width(&self.text))];
+        }
         let max = max_w.filter(|w| w.is_finite() && *w > 0.0);
         let space_w = self.width(" ");
         let mut lines: Vec<(String, f32)> = Vec::new();
@@ -130,7 +151,7 @@ impl Text {
     }
 }
 
-type WrapKey = (String, u32, i32, u32);
+type WrapKey = (String, u32, i32, u32, u32, bool);
 
 fn wrap_cache() -> &'static Mutex<HashMap<WrapKey, Arc<Vec<(String, f32)>>>> {
     static CACHE: OnceLock<Mutex<HashMap<WrapKey, Arc<Vec<(String, f32)>>>>> = OnceLock::new();
@@ -153,6 +174,8 @@ pub fn measure(text: &str, size: f32, weight: i32) -> f32 {
         size,
         weight,
         line_height: size * 1.3,
+        letter_spacing: 0.0,
+        nowrap: false,
     }
     .width(text)
 }
@@ -194,6 +217,8 @@ fn run(request: &str) -> Result<String, String> {
                 size,
                 weight: num(node.get("fw")).unwrap_or(0.0) as i32,
                 line_height: if lh > 0.0 { lh } else { size * 1.3 },
+                letter_spacing: num(node.get("ls")).unwrap_or(0.0) as f32,
+                nowrap: matches!(node.get("nw"), Some(Json::Bool(true))),
             };
             let id = tree
                 .new_leaf_with_context(style, text.clone())
@@ -226,6 +251,19 @@ fn run(request: &str) -> Result<String, String> {
         },
         |known, available, _node, ctx, _style| {
             let Some(t) = ctx else { return Size::ZERO };
+            if t.nowrap {
+                // One line, as wide as the text but never wider than the
+                // room there is: the box cuts it at draw time.
+                let full = t.width(&t.text);
+                let room = match available.width {
+                    AvailableSpace::Definite(v) => v,
+                    _ => full,
+                };
+                return Size {
+                    width: known.width.unwrap_or(full.min(room).max(0.0)),
+                    height: t.line_height,
+                };
+            }
             let max_w = match known.width {
                 Some(v) => Some(v),
                 None => match available.width {
@@ -620,6 +658,25 @@ mod tests {
             assert!(*w <= 150.0, "line wider than the column: {w}");
         }
         assert_eq!(box_of(&r, 1)[2], 150.0, "the leaf stretches to the column");
+    }
+
+    #[test]
+    fn nowrap_keeps_one_line_and_letter_spacing_widens_it() {
+        let req = r#"{"w": 150, "h": 100, "n": [
+            {"s": {"display": "flex", "flexDirection": "column"}, "c": [1]},
+            {"s": {}, "t": "a very long single line of words", "fs": 16, "lh": 20, "nw": true}
+        ]}"#;
+        let r = layout(req);
+        assert_eq!(lines_of(&r, 1).len(), 1, "nowrap text stays on one line");
+        let b = box_of(&r, 1);
+        assert_eq!(b[2], 150.0, "clamped to the column: {b:?}");
+        assert_eq!(b[3], 20.0);
+
+        let plain = r#"{"w": 400, "h": 100, "n": [{"s": {}, "c": [1]}, {"s": {}, "t": "abcd", "fs": 20, "lh": 26}]}"#;
+        let spaced = r#"{"w": 400, "h": 100, "n": [{"s": {}, "c": [1]}, {"s": {}, "t": "abcd", "fs": 20, "lh": 26, "ls": 5}]}"#;
+        let a = box_of(&layout(plain), 1);
+        let b = box_of(&layout(spaced), 1);
+        assert!((b[2] - a[2] - 20.0).abs() < 0.05, "4 characters x 5 px: plain {a:?} spaced {b:?}");
     }
 
     #[test]

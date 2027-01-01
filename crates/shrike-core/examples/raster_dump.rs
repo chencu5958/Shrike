@@ -81,6 +81,7 @@ fn main() {
                 align: f(op, "align", 0.0) as i32,
                 weight: f(op, "weight", 0.0) as i32,
                 max_width: f(op, "max", 0.0),
+                letter_spacing: f(op, "ls", 0.0),
             }),
             "clip" => cmds.push(DrawCmd::PushClip {
                 x: f(op, "x", 0.0),

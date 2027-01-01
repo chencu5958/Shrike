@@ -239,8 +239,8 @@ var shrike = (function () {
       // once per file change into the display's image list under `id`, then
       // drawn like a video frame. `maxSide` caps the decoded size (512 default).
       picture: function (id, file, x, y, w, h, a, maxSide) {
-        __shrike_ui_picture(String(id), String(file), [x, y, w, h,
-          (a === undefined || a === null) ? 1 : a, Number(maxSide) || 0]);
+        return __shrike_ui_picture(String(id), String(file), [x, y, w, h,
+          (a === undefined || a === null) ? 1 : a, Number(maxSide) || 0]) === true;
       },
       layout: function (json) { return __shrike_ui_layout(String(json)); },
       // The retained node tree: one batch of patches (see ui::tree::apply);

@@ -168,6 +168,7 @@ fn home_cmds(tiles: &[(String, String)], active_hint: &str) -> Vec<DrawCmd> {
             align: 0,
             weight: 2,
             max_width: 0.0,
+            letter_spacing: 0.0,
         },
         DrawCmd::Text {
             x: 36.0,
@@ -178,6 +179,7 @@ fn home_cmds(tiles: &[(String, String)], active_hint: &str) -> Vec<DrawCmd> {
             align: 0,
             weight: 0,
             max_width: 0.0,
+            letter_spacing: 0.0,
         },
     ];
     let rects = tile_rects(tiles.len());
@@ -201,6 +203,7 @@ fn home_cmds(tiles: &[(String, String)], active_hint: &str) -> Vec<DrawCmd> {
             align: 1,
             weight: 2,
             max_width: 0.0,
+            letter_spacing: 0.0,
         });
         c.push(DrawCmd::Text {
             x: r.x + r.w / 2.0,
@@ -211,6 +214,7 @@ fn home_cmds(tiles: &[(String, String)], active_hint: &str) -> Vec<DrawCmd> {
             align: 1,
             weight: 0,
             max_width: r.w - 16.0,
+            letter_spacing: 0.0,
         });
     }
     c

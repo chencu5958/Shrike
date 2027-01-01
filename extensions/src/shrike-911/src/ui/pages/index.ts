@@ -9,8 +9,8 @@ import { responseBlocks } from "./response";
 import { setBlocks } from "./settings";
 import type { Page } from "../block";
 
-export function buildPage(tab: Tab, w: number, viewH: number): Page {
-	const blocks = tab === "resp" ? responseBlocks(w) : tab === "call" ? callBlocks(w) : setBlocks(w);
+export function buildPage(tab: Tab, viewH: number): Page {
+	const blocks = tab === "resp" ? responseBlocks() : tab === "call" ? callBlocks() : setBlocks();
 	const fid = focusedId(tab);
 	let y = 8;
 	let focusTop = 0;

@@ -35,21 +35,29 @@ pub struct Node {
     pub font_size: f32,
     pub font_weight: i32,
     pub line_height: f32,
+    /// Extra advance after every character of a text node, in px.
+    pub letter_spacing: f32,
+    /// A text node that never wraps (one line, cut at draw time).
+    pub nowrap: bool,
     /// Style slots in the flat layout dialect (see `layout_flat`), one node's
-    /// 45 numbers.
+    /// 53 numbers.
     pub style: Vec<f64>,
     /// Box from the last layout pass: x, y, w, h (absolute).
     pub layout: [f32; 4],
     pub flags: u32,
 }
 
-/// The flat layout's per-node style: 45 numbers, every slot at its default
-/// (flex, relative, no margin/padding/inset/size, visible, no gap).
+/// The flat layout's per-node style: 53 numbers, every slot at its default
+/// (flex, relative, no margin/padding/inset/size, visible, no gap, flex
+/// shrink 1, no wrap, auto alignment and aspect ratio, auto basis).
 /// Slots: 0 kind, 1 display, 2 position, 3 direction, 4 justify, 5 align,
 /// 6 overflow, 7 flexGrow, 8..16 margin, 16..24 padding, 24..32 inset,
-/// 32..36 size (width, height), 36..40 min, 40..44 max, 44 gap. Lengths are
-/// `(kind, value)` pairs: kind 0 unset/auto, 1 px, 2 fraction.
-pub const STYLE_SLOTS: usize = 45;
+/// 32..36 size (width, height), 36..40 min, 40..44 max, 44 gap, 45
+/// flexShrink, 46 alignSelf (0 auto, 1 flex-start, 2 flex-end, 3 center,
+/// 4 baseline, 5 stretch), 47 flexWrap (0 nowrap, 1 wrap, 2 wrap-reverse),
+/// 48 aspectRatio (0 auto), 49..51 flexBasis, 51 rowGap, 52 columnGap.
+/// Lengths are `(kind, value)` pairs: kind 0 unset/auto, 1 px, 2 fraction.
+pub const STYLE_SLOTS: usize = 53;
 
 fn default_style() -> Vec<f64> {
     let mut v = vec![0.0; STYLE_SLOTS];
@@ -58,6 +66,7 @@ fn default_style() -> Vec<f64> {
     v[2] = 0.0; // position relative
     v[3] = 0.0; // row
     v[5] = 1.0; // align-items flex-start for a row
+    v[45] = 1.0; // flex-shrink: the Taffy default
     v
 }
 
@@ -71,6 +80,8 @@ impl Node {
             font_size: 14.0,
             font_weight: 0,
             line_height: 0.0,
+            letter_spacing: 0.0,
+            nowrap: false,
             style: default_style(),
             layout: [0.0; 4],
             flags: DIRTY_LAYOUT | DIRTY_DRAW,
@@ -396,6 +407,8 @@ impl Tree {
                     node.line_height as f64,
                     (texts.len() - 1) as f64,
                     0.0,
+                    node.letter_spacing as f64,
+                    if node.nowrap { 1.0 } else { 0.0 },
                 ]);
             } else {
                 nums.push(node.children.len() as f64);

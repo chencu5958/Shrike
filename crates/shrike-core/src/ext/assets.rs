@@ -89,7 +89,8 @@ pub(super) fn draw_video_image(
 
 /// `shrike.ui.picture(id, file, ...)`: a picture file (png/jpg/... through
 /// Windows WIC) is decoded into the display's image list under `id` once per
-/// file change, then drawn as an ordinary image op.
+/// file change, then drawn as an ordinary image op. False when the file was
+/// not found or could not be decoded (nothing was drawn).
 pub(super) fn draw_picture_image(
     ui: &SharedUi,
     phone: &Arc<PhoneShared>,
@@ -102,9 +103,29 @@ pub(super) fn draw_picture_image(
     h: f32,
     alpha: f32,
     max_side: u32,
-) {
+) -> bool {
+    let target = target(ui, phone);
+    let mut f = target.lock().unwrap_or_else(|e| e.into_inner());
+    picture_into(&mut f, shared, id, file, x, y, w, h, alpha, max_side)
+}
+
+/// The body of `shrike.ui.picture` for a caller that already holds the frame
+/// lock (the `shrike.ui.batch` decoder draws an `<img>` node this way).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn picture_into(
+    frame: &mut crate::ui::UiFrame,
+    shared: &std::rc::Rc<std::cell::RefCell<Shared>>,
+    id: &str,
+    file: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    alpha: f32,
+    max_side: u32,
+) -> bool {
     let Some(path) = resolve_asset(&shared.borrow(), file) else {
-        return;
+        return false;
     };
     let meta = std::fs::metadata(&path).ok();
     let stamp = PictureStamp {
@@ -125,11 +146,7 @@ pub(super) fn draw_picture_image(
         let cap = if max_side == 0 { 512 } else { max_side };
         match crate::media::picture::decode_rgba(&path, cap) {
             Ok((pw, ph, rgba)) => {
-                let target = target(ui, phone);
-                target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .upload_image(img, pw, ph, rgba);
+                frame.upload_image(img, pw, ph, rgba);
                 shared.borrow_mut().pictures.insert(id.to_string(), stamp);
             }
             Err(e) => {
@@ -137,12 +154,10 @@ pub(super) fn draw_picture_image(
                 let mut s = shared.borrow_mut();
                 s.pictures.insert(id.to_string(), stamp);
                 s.logs.push(format!("picture {file}: {e}"));
-                return;
+                return false;
             }
         }
     }
-    let target = target(ui, phone);
-    let mut f = target.lock().unwrap_or_else(|e| e.into_inner());
-    f.image(img, x, y, w, h, Color::rgba(alpha, alpha, alpha, alpha));
+    frame.image(img, x, y, w, h, Color::rgba(alpha, alpha, alpha, alpha));
+    true
 }
-

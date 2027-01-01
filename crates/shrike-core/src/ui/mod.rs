@@ -112,6 +112,8 @@ pub enum DrawCmd {
         weight: i32,
         /// When > 0, the text is cut (with a trailing `…`) to fit this width.
         max_width: f32,
+        /// Extra advance after every character, in px (CSS `letter-spacing`).
+        letter_spacing: f32,
     },
     /// Clip subsequent commands to this rectangle; pair with `PopClip`.
     PushClip {
@@ -300,6 +302,7 @@ impl UiFrame {
             align,
             weight,
             max_width: 0.0,
+            letter_spacing: 0.0,
         });
     }
 
@@ -325,6 +328,35 @@ impl UiFrame {
             align,
             weight,
             max_width,
+            letter_spacing: 0.0,
+        });
+    }
+
+    /// Like [`UiFrame::text_max`], with extra space between the characters
+    /// (`letter_spacing` px after each one). `max_width` 0 = no cut.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_spaced(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        size_px: f32,
+        color: Color,
+        align: i32,
+        weight: i32,
+        max_width: f32,
+        letter_spacing: f32,
+    ) {
+        self.push(DrawCmd::Text {
+            x,
+            y,
+            text: text.into(),
+            size_px,
+            color,
+            align,
+            weight,
+            max_width,
+            letter_spacing,
         });
     }
 

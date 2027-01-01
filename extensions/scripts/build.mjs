@@ -68,6 +68,9 @@ export async function buildAll() {
 			jsxFactory: "h",
 			jsxFragment: "Fragment",
 			alias: { "@shrike/ui": sdk },
+			// A stylesheet is imported as its text (the CSS module, see
+			// `src/shrike-911/src/theme/css.ts`).
+			loader: { ".css": "text" },
 			logLevel: "warning",
 		});
 		// The rest of the package: manifest, README and assets are not

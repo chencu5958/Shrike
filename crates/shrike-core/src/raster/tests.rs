@@ -134,6 +134,7 @@ fn text_is_drawn_with_the_baked_font_at_the_pen_position() {
             align: 0,
             weight: 0,
             max_width: 0.0,
+            letter_spacing: 0.0,
         },
         DrawCmd::Text {
             x: 60.0,
@@ -144,6 +145,7 @@ fn text_is_drawn_with_the_baked_font_at_the_pen_position() {
             align: ALIGN_CENTER,
             weight: 0,
             max_width: 0.0,
+            letter_spacing: 0.0,
         },
     ];
     let img = render(&cmds, &[], 120, 48);
@@ -407,6 +409,7 @@ fn an_aligned_text_change_repaints_its_full_old_and_new_bounds() {
                     align,
                     weight: 400,
                     max_width: 0.0,
+                    letter_spacing: 0.0,
                 },
             ]
         };
@@ -432,5 +435,55 @@ fn an_aligned_text_change_repaints_its_full_old_and_new_bounds() {
                 align, mx0, mx1, my0, my1, box_.x0, box_.x1, box_.y0, box_.y1
             );
         }
+    }
+}
+
+#[test]
+fn a_pill_matches_its_signed_distance_coverage_on_every_row() {
+    // A pill (r = h / 2) has no straight rows: the top and bottom rows of the
+    // middle span used to be filled without any vertical coverage, which left
+    // a notch at the top and bottom edge of the track. Compare the whole
+    // image with the per-pixel signed distance reference.
+    let sdf = |px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32| -> f32 {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let qx = (px - cx).abs() - (w * 0.5 - r);
+        let qy = (py - cy).abs() - (h * 0.5 - r);
+        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    };
+    let cases = [
+        (6.0f32, 6.0f32, 78.0f32, 46.0f32, 999.0f32),
+        (6.3, 6.7, 78.4, 46.2, 999.0),
+        (4.0, 4.0, 40.0, 46.0, 20.0),
+        (3.5, 5.5, 38.0, 38.0, 999.0),
+        (10.0, 10.0, 120.0, 30.0, 12.0),
+    ];
+    let (iw, ih) = (140u32, 70u32);
+    for (x, y, w, h, rounding) in cases {
+        let color = Color::rgba(0.2, 0.45, 1.0, 1.0);
+        let cmds = vec![DrawCmd::Rect { x, y, w, h, color, rounding }];
+        let img = render(&cmds, &[], iw, ih);
+        let r = rounding.min(w * 0.5).min(h * 0.5);
+        let mut bad = Vec::new();
+        for py in 0..ih {
+            for pxi in 0..iw {
+                let cx = pxi as f32 + 0.5;
+                let pyf = py as f32 + 0.5;
+                let cov = (0.5 - sdf(cx, pyf, x, y, w, h, r)).clamp(0.0, 1.0);
+                // Blended over the opaque black background: red = 0.2 * cov.
+                let want = (cov * 0.2 * 255.0).round() as i32;
+                let got = px(&img, iw, pxi, py)[0] as i32;
+                if (want - got).abs() > 1 {
+                    bad.push((pxi, py, want, got));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "rect ({x}, {y}, {w}, {h}, r {r}): {} pixels differ from the signed distance, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
     }
 }

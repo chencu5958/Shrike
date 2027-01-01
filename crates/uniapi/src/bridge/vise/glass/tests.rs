@@ -117,6 +117,7 @@ fn a_rect_and_text_become_script_sprites_in_display_pixels() {
             align: ALIGN_CENTER,
             weight: WEIGHT_REGULAR,
             max_width: 0.0,
+            letter_spacing: 0.0,
         },
         DrawCmd::Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0, color: white(), rounding: 12.0 },
     ];
@@ -183,6 +184,7 @@ fn a_screen_worth_more_than_the_sprite_budget_is_still_one_sprite() {
             align: ALIGN_CENTER,
             weight: WEIGHT_BOLD,
             max_width: 0.0,
+            letter_spacing: 0.0,
         });
     }
     let fallback = draw(&vh, &atlas(), 7, &cmds);

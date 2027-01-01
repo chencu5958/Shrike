@@ -6,7 +6,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeBatch } from "./test-batch.mjs";
-import { h, Fragment, render, parseColor, parseGradient, onFrame } from "./ui.ts";
+import {
+	h,
+	Fragment,
+	render,
+	parseColor,
+	parseGradient,
+	onFrame,
+	resetCss,
+	registerCss,
+	parseCss,
+	hitTest,
+	tween,
+	tweenColor,
+	textTop,
+} from "./ui.ts";
 
 // The layout engine: Core's Taffy crate as wasm (the dev page's copy), driven
 // by the dev shim's `__shrikeWasm` glue.
@@ -72,6 +86,22 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			s.rowGap = gap;
 			s.columnGap = gap;
 		}
+		// The slots after `gap` (see layout_flat.rs).
+		s.flexShrink = nums[i++];
+		const alignSelf = nums[i++];
+		if (alignSelf) s.alignSelf = ["", "flex-start", "flex-end", "center", "baseline", "stretch"][alignSelf];
+		const wrap = nums[i++];
+		if (wrap) s.flexWrap = ["nowrap", "wrap", "wrap-reverse"][wrap];
+		const ratio = nums[i++];
+		if (ratio > 0) s.aspectRatio = ratio;
+		const bk = nums[i++];
+		const bv = nums[i++];
+		if (bk === 1) s.flexBasis = bv;
+		else if (bk === 2) s.flexBasis = bv * 100 + "%";
+		const rowGap = nums[i++];
+		const colGap = nums[i++];
+		if (rowGap) s.rowGap = rowGap;
+		if (colGap) s.columnGap = colGap;
 		for (const key of Object.keys(s)) if (s[key] === undefined) delete s[key];
 		const node = { s };
 		if (kind === 1) {
@@ -79,7 +109,9 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			node.fs = nums[i];
 			node.fw = nums[i + 1];
 			node.lh = nums[i + 2];
-			i += 5;
+			if (nums[i + 5]) node.ls = nums[i + 5];
+			if (nums[i + 6]) node.nw = true;
+			i += 7;
 		} else {
 			const c = nums[i++];
 			node.c = nums.slice(i, i + c);
@@ -111,6 +143,12 @@ function recorder() {
 	globalThis.shrike = {
 		spanBegin: (name) => recorder.spans.push("+" + name),
 		spanEnd: () => recorder.spans.push("-"),
+		// A stand-in for the runtime's tweens: `to` returns the tween's `from`
+		// (or its target when no `from` is given).
+		anim: {
+			to: (key, to, o) => ({ tick() {}, value: o && o.from !== undefined ? o.from : to }),
+			forget: () => {},
+		},
 		ui: {
 			rect: (...a) => ops.push(["rect", ...a]),
 			rectOutline: (...a) => ops.push(["outline", ...a]),
@@ -120,6 +158,7 @@ function recorder() {
 			unclip: () => ops.push(["unclip"]),
 			text: (...a) => ops.push(["text", ...a]),
 			textMax: (...a) => ops.push(["textMax", ...a]),
+			picture: (...a) => ops.push(["picture", ...a]),
 			viewport: () => [1920, 1080],
 			layout: (json) => globalThis.__shrikeLayout(String(json)),
 			layoutFlat: (nums, texts) => layoutFlatViaJson(globalThis.shrike.ui.layout, nums, texts),
@@ -338,10 +377,15 @@ test("a cached tree (render with a key) is re-emitted, and draw-time fields anim
 	// Unchanged again: the ops built for the new values are reused.
 	render(tree(), 0, 0, 100, 100, "page");
 	assert.deepEqual(ops.splice(0), moved);
-	// A colour changed in place is not picked up: colours need a new key.
+	// A paint-only field (a colour) changed in place is picked up too, without
+	// a new key and without a new layout.
 	child.backgroundColor = "#0f0";
 	render(tree(), 0, 0, 100, 100, "page");
-	assert.deepEqual(ops.splice(0), moved);
+	const recolored = ops.splice(0);
+	assert.deepEqual(recolored.filter((o) => o[0] === "rect")[1].slice(5, 8), [0, 1, 0]);
+	// Unchanged again: the ops built for the new values are reused.
+	render(tree(), 0, 0, 100, 100, "page");
+	assert.deepEqual(ops.splice(0), recolored);
 	// A new key rebuilds the tree.
 	render(tree(), 0, 0, 100, 100, "page2");
 	const rebuilt = ops.splice(0).filter((o) => o[0] === "rect");
@@ -397,4 +441,154 @@ test("onFrame hooks run before every cached frame and are dropped with the tree"
 	render(build(false), 0, 0, 100, 100, "page");
 	render(build(false), 0, 0, 100, 100, "page");
 	assert.equal(frames, 2, "the old hook no longer runs");
+});
+
+// ---------------------------------------------------------------------------
+// stylesheet cascade, new layout fields, <img>, text extras, hit testing, tweens
+// ---------------------------------------------------------------------------
+
+test("a registered stylesheet styles class elements, inline style wins and colour inherits", () => {
+	resetCss();
+	registerCss(`
+		.card { display: flex; flex-direction: column; padding: 10px 20px; background-color: #102030;
+		        border-width: 2px; border-color: rgba(255,255,255,0.5); border-radius: 8px; gap: 6px; color: #00ff00; }
+		.card > .title { font-size: 20px; font-weight: 700; }
+	`);
+	const ops = recorder();
+	render(
+		h(
+			"div",
+			{ class: "card", style: { width: 200, height: 100, backgroundColor: "#ff0000" } },
+			h("div", { class: "title" }, "Hi"),
+			h("div", {}, "plain"),
+		),
+		0,
+		0,
+		200,
+		100,
+	);
+	resetCss();
+	const rect = ops.find((o) => o[0] === "rect");
+	assert.ok(rect, "the card box is drawn");
+	assert.deepEqual(rect.slice(1, 5), [0, 0, 200, 100]);
+	// Inline background wins over the class.
+	assert.deepEqual(rect.slice(5, 8), [1, 0, 0]);
+	assert.equal(rect[9], 8, "border radius from the class");
+	const outline = ops.find((o) => o[0] === "outline");
+	assert.ok(outline && outline[9] === 8 && outline[10] === 2, "2 px border, radius 8");
+	const texts = ops.filter((o) => o[0] === "text");
+	assert.equal(texts.length, 2);
+	// `.title`: 20 px bold, inherits the card's green, starts at the padding.
+	assert.equal(texts[0][3], "Hi");
+	assert.equal(texts[0][4], 20);
+	assert.equal(texts[0][10], 2, "bold");
+	assert.ok(Math.abs(texts[0][6] - 1) < 1e-6 && Math.abs(texts[0][5]) < 1e-6, "green");
+	assert.equal(texts[0][1], 20, "left padding");
+	// The plain text: 16 px, green, one gap (6) below the 26 px title line.
+	assert.equal(texts[1][4], 16);
+	assert.ok(Math.abs(texts[1][6] - 1) < 1e-6, "colour inherited through the card");
+	assert.ok(Math.abs(texts[1][2] - textTop(42, 16, 1.3)) < 1e-6, "y = 10 + 26 + 6, got " + texts[1][2]);
+});
+
+test("strict stylesheets reject kit-only property names and unsupported transforms", () => {
+	assert.throws(() => parseCss(".a { padding-x: 4px; }", { strict: true }), /unsupported property 'padding-x'/);
+	assert.throws(() => parseCss(".a { transform: scale(2); }", { strict: true }), /unsupported transform/);
+	assert.throws(() => parseCss(".a { overflow: clip; }", { strict: true }), /unsupported overflow/);
+	assert.doesNotThrow(() => parseCss(".a { padding: 4px 8px; border: 1px solid #fff; transform: translateX(4px); }", { strict: true }));
+	// Without strict a kit-only name is skipped, not thrown.
+	assert.doesNotThrow(() => parseCss(".a { padding-x: 4px; }"));
+});
+
+test("class styles pass flex-wrap, aspect-ratio, gaps and align-self to the layout", () => {
+	resetCss();
+	registerCss(`
+		.row { display: flex; flex-direction: row; flex-wrap: wrap; row-gap: 6px; column-gap: 10px; align-items: flex-start; }
+		.box { width: 80px; aspect-ratio: 2; background-color: #ffffff; }
+		.end { align-self: flex-end; }
+	`);
+	const ops = recorder();
+	render(
+		h("div", { class: "row", style: { width: 200, height: 120 } }, h("div", { class: "box" }), h("div", { class: "box end" }), h("div", { class: "box" })),
+		0,
+		0,
+		200,
+		120,
+	);
+	resetCss();
+	const rects = ops.filter((o) => o[0] === "rect").map((o) => o.slice(1, 5));
+	assert.equal(rects.length, 3);
+	assert.deepEqual(rects[0], [0, 0, 80, 40], "aspect ratio 2: 80 x 40");
+	assert.equal(rects[1][0], 90, "column gap 10 between the first two");
+	assert.equal(rects[1][2], 80);
+	assert.equal(rects[2][0], 0, "the third box wrapped");
+	assert.ok(rects[2][1] >= 46, "below the first row (at least 40 + row gap 6), got " + rects[2][1]);
+});
+
+test("<img src> draws a picture op at the layout box", () => {
+	const ops = recorder();
+	render(
+		h("div", { style: { padding: 10, display: "flex", flexDirection: "row" } }, h("img", { src: "avatar.png", id: "avatar", style: { width: 40, height: 40 } })),
+		5,
+		5,
+		100,
+		60,
+	);
+	const pic = ops.find((o) => o[0] === "picture");
+	assert.ok(pic, "a picture op");
+	assert.deepEqual(pic.slice(1, 7), ["kit:avatar", "avatar.png", 15, 15, 40, 40]);
+});
+
+test("ellipsis, max lines and letter spacing map to the text ops", () => {
+	const ops = recorder();
+	render(h("div", { style: { width: 120, fontSize: 16, whiteSpace: "nowrap", textOverflow: "ellipsis" } }, "a very long line that does not fit"), 0, 0, 120, 40);
+	const cut = ops.find((o) => o[0] === "textMax");
+	assert.ok(cut, "text_max op");
+	assert.equal(cut[3], "a very long line that does not fit");
+	assert.equal(cut[11], 120, "cut at the box width");
+
+	const spaced = recorder();
+	render(h("div", { style: { fontSize: 16, letterSpacing: 2 } }, "abc"), 0, 0, 100, 40);
+	const sp = spaced.find((o) => o[0] === "textMax");
+	assert.ok(sp && sp[11] === 0 && sp[12] === 2, "letter spacing travels as the last argument");
+
+	const capped = recorder();
+	render(h("div", { style: { width: 60, fontSize: 16, maxLines: 1 } }, "one two three four five six seven eight nine ten eleven twelve"), 0, 0, 60, 80);
+	assert.equal(capped.filter((o) => o[0] === "text").length, 1, "only the first line is drawn");
+});
+
+test("hitTest reports the topmost id under a point", () => {
+	render(
+		h(
+			"div",
+			{ id: "panel", style: { width: 200, height: 100 } },
+			h("div", { id: "row1", style: { height: 40, backgroundColor: "#111111" } }),
+			h("div", { id: "row2", style: { height: 40, marginLeft: 50, backgroundColor: "#222222" } }),
+		),
+		10,
+		20,
+		200,
+		100,
+	);
+	assert.equal(hitTest(30, 30), "row1");
+	assert.equal(hitTest(70, 80), "row2");
+	assert.equal(hitTest(30, 80), "panel", "left of row2 (its margin left), inside the panel");
+	assert.equal(hitTest(300, 300), null);
+});
+
+test("tween / tweenColor write into the style object they drive", () => {
+	const rec = recorder();
+	const style = { opacity: 1 };
+	assert.equal(tween(style, "opacity", 1, 200, { from: 0 }), 0);
+	assert.equal(style.opacity, 0);
+	globalThis.shrike.anim = { to: () => ({ tick() {}, value: 1 }), forget: () => {} };
+	assert.equal(tween(style, "opacity", 1, 200), 1);
+	assert.equal(style.opacity, 1);
+	globalThis.shrike.anim = { to: () => ({ tick() {}, value: 0.5 }), forget: () => {} };
+	const box = { borderColor: "rgba(0,0,0,1)" };
+	// The first target is taken as is (nothing to travel from).
+	assert.equal(tweenColor(box, "borderColor", "rgba(0,0,0,1)", 100), "rgba(0,0,0,1)");
+	// A new target is mixed from the old one at the tween's value (0.5 here).
+	assert.equal(tweenColor(box, "borderColor", "rgba(255,255,255,1)", 100), "rgba(128,128,128,1)");
+	assert.equal(box.borderColor, "rgba(128,128,128,1)");
+	void rec;
 });

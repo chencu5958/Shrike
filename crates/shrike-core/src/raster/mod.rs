@@ -280,7 +280,7 @@ fn op_box(cmd: &DrawCmd) -> (f32, f32, f32, f32) {
             let t = *thickness;
             r(x1.min(*x2) - t, y1.min(*y2) - t, x1.max(*x2) + t, y1.max(*y2) + t)
         }
-        DrawCmd::Text { x, y, text, size_px, align, weight, max_width, .. } => {
+        DrawCmd::Text { x, y, text, size_px, align, weight, max_width, letter_spacing, .. } => {
             // The engine lays the text out with the same per-character
             // advances `font::measure` sums, then places the pen so the line
             // is centered on `x` or ENDS at `x` (right-aligned): the painted
@@ -289,7 +289,7 @@ fn op_box(cmd: &DrawCmd) -> (f32, f32, f32, f32) {
             // advances (j, quotes, CJK brackets). Assuming the pen starts at
             // x leaves the leftmost old glyphs unpainted — ghosts.
             let style = font::Style::from_weight(*weight);
-            let mut wide = font::measure(style, text, *size_px);
+            let mut wide = font::measure(style, text, *size_px) + *letter_spacing * text.chars().count() as f32;
             if *max_width > 0.0 {
                 // The engine cuts to max_width, ellipsis included within it.
                 wide = wide.min(*max_width);
@@ -450,9 +450,9 @@ pub fn frame_hash(cmds: &[DrawCmd]) -> u64 {
                 hash_color(&mut h, *to);
                 direction.hash(&mut h);
             }
-            DrawCmd::Text { x, y, text, size_px, color, align, weight, max_width } => {
+            DrawCmd::Text { x, y, text, size_px, color, align, weight, max_width, letter_spacing } => {
                 5u8.hash(&mut h);
-                for v in [x, y, size_px, max_width] {
+                for v in [x, y, size_px, max_width, letter_spacing] {
                     v.to_bits().hash(&mut h);
                 }
                 text.hash(&mut h);

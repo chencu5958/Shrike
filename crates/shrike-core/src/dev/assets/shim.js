@@ -52,6 +52,22 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			s.rowGap = gap;
 			s.columnGap = gap;
 		}
+		// The slots after `gap` (see `layout_flat.rs`).
+		s.flexShrink = nums[i++];
+		const alignSelf = nums[i++];
+		if (alignSelf) s.alignSelf = ["", "flex-start", "flex-end", "center", "baseline", "stretch"][alignSelf];
+		const wrap = nums[i++];
+		if (wrap) s.flexWrap = ["nowrap", "wrap", "wrap-reverse"][wrap];
+		const ratio = nums[i++];
+		if (ratio > 0) s.aspectRatio = ratio;
+		const bk = nums[i++];
+		const bv = nums[i++];
+		if (bk === 1) s.flexBasis = bv;
+		else if (bk === 2) s.flexBasis = bv * 100 + "%";
+		const rowGap = nums[i++];
+		const colGap = nums[i++];
+		if (rowGap) s.rowGap = rowGap;
+		if (colGap) s.columnGap = colGap;
 		for (const key of Object.keys(s)) if (s[key] === undefined) delete s[key];
 		const node = { s };
 		if (kind === 1) {
@@ -59,7 +75,9 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			node.fs = nums[i];
 			node.fw = nums[i + 1];
 			node.lh = nums[i + 2];
-			i += 5;
+			if (nums[i + 5]) node.ls = nums[i + 5];
+			if (nums[i + 6]) node.nw = true;
+			i += 7;
 		} else {
 			const c = nums[i++];
 			node.c = nums.slice(i, i + c);
@@ -189,21 +207,11 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			op({ op: "gradient", x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, dir: dir || 0, rad: rad || 0 }),
 		clip: (x, y, w, h) => op({ op: "clip", x, y, w, h }),
 		unclip: () => op({ op: "unclip" }),
-		text: (x, y, text, size, r, g, b, a, align, weight) =>
-			op({
-				op: "text",
-				x,
-				y,
-				text: String(text),
-				size,
-				r,
-				g,
-				b,
-				a,
-				align: align || 0,
-				weight: weight || 0,
-				max: 0,
-			}),
+		text: (x, y, text, size, r, g, b, a, align, weight, ls) => {
+			const o = { op: "text", x, y, text: String(text), size, r, g, b, a, align: align || 0, weight: weight || 0, max: 0 };
+			if (ls) o.ls = ls;
+			return op(o);
+		},
 		// A video frame (`shrike.phone.video`): the page records the draw; the
 		// browser preview shows a placeholder box (the frame data is only
 		// decoded in game).
@@ -211,23 +219,15 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			op({ op: "image", id: String(id), x, y, w, h, alpha: alpha === undefined ? 1 : alpha }),
 		// A picture file (shrike.ui.picture): recorded like a video frame; the
 		// browser preview draws a placeholder box.
-		picture: (id, file, x, y, w, h, alpha) =>
-			op({ op: "image", id: String(id), file: String(file), x, y, w, h, alpha: alpha === undefined ? 1 : alpha }),
-		textMax: (x, y, text, size, r, g, b, a, align, weight, max) =>
-			op({
-				op: "text",
-				x,
-				y,
-				text: String(text),
-				size,
-				r,
-				g,
-				b,
-				a,
-				align: align || 0,
-				weight: weight || 0,
-				max: max || 0,
-			}),
+		picture: (id, file, x, y, w, h, alpha) => {
+			op({ op: "image", id: String(id), file: String(file), x, y, w, h, alpha: alpha === undefined ? 1 : alpha });
+			return true;
+		},
+		textMax: (x, y, text, size, r, g, b, a, align, weight, max, ls) => {
+			const o = { op: "text", x, y, text: String(text), size, r, g, b, a, align: align || 0, weight: weight || 0, max: max || 0 };
+			if (ls) o.ls = ls;
+			return op(o);
+		},
 		// `shrike.ui.batch`: the same ops the individual calls record, decoded
 		// from the flat number list (see the binding `__shrike_ui_batch`).
 		batch: (nums, texts) => {
@@ -259,6 +259,12 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 				} else if (c === 7) {
 					ui.textMax(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9]);
 					i += 10;
+				} else if (c === 8) {
+					ui.picture(t[k++] || "", t[k++] || "", nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4]);
+					i += 6;
+				} else if (c === 9) {
+					ui.textMax(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9], nums[i + 10]);
+					i += 11;
 				} else {
 					return;
 				}
@@ -269,6 +275,10 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 		// `__shrikeLayout` / `__shrikeMeasure` are installed by the page from
 		// `/shrike_layout.wasm` (see `__shrikeWasm` below).
 
+		// The retained node tree (`shrike.ui.patch`): the browser preview draws
+		// through the immediate-mode ops only, so the patch is accepted and
+		// creates nothing.
+		patch: () => [],
 		layoutFlat: (nums, texts) => layoutFlatViaJson(shrike.ui.layout, nums, texts),
 		layout: (json) => {
 			const f = globalThis.__shrikeLayout;
@@ -468,7 +478,8 @@ function layoutFlatViaJson(layoutJson, nums, texts) {
 			};
 			let next = 1;
 			const transitions = new Map();
-			const clockMs = () => S.time * 1000;
+			// S.time is the shim's clock in milliseconds (advanced by __shrikeTick).
+			const clockMs = () => S.time;
 			class Tw {
 				constructor(from, to, o) {
 					this.id = 0;

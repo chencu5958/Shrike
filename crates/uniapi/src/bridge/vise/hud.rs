@@ -195,6 +195,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApiV1) {
                 align,
                 weight,
                 max_width,
+                // The host's text call has no letter spacing: ignored here.
+                letter_spacing: _,
             } => {
                 if api.size < draw_api_size() {
                     continue;

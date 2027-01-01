@@ -349,10 +349,14 @@ pub(super) fn install(
     // rounding thickness), 2 line (x1 y1 x2 y2 r g b a thickness), 3
     // gradient (x y w h r0 g0 b0 a0 r1 g1 b1 a1 dir rounding), 4 clip (x y w
     // h), 5 unclip, 6 text (x y size r g b a align weight + next text), 7
-    // text_max (x y size r g b a align weight maxWidth + next text).
+    // text_max (x y size r g b a align weight maxWidth + next text), 8
+    // picture (x y w h alpha maxSide + next two texts: id, file), 9 text
+    // with letter spacing (x y size r g b a align weight maxWidth
+    // letterSpacing + next text).
     {
         let ui = ui.clone();
         let phone = phone.clone();
+        let shared = shared.clone();
         globals.set(
             "__shrike_ui_batch",
             Function::new(
@@ -450,6 +454,41 @@ pub(super) fn install(
                                 }
                                 t += 1;
                                 i += 10;
+                            }
+                            8 if i + 6 <= n => {
+                                if let (Some(id), Some(file)) = (texts.get(t), texts.get(t + 1)) {
+                                    super::assets::picture_into(
+                                        &mut frame,
+                                        &shared,
+                                        id,
+                                        file,
+                                        f(i),
+                                        f(i + 1),
+                                        f(i + 2),
+                                        f(i + 3),
+                                        f(i + 4),
+                                        f(i + 5).max(0.0) as u32,
+                                    );
+                                }
+                                t += 2;
+                                i += 6;
+                            }
+                            9 if i + 11 <= n => {
+                                if let Some(text) = texts.get(t) {
+                                    frame.text_spaced(
+                                        f(i),
+                                        f(i + 1),
+                                        text.clone(),
+                                        f(i + 2),
+                                        Color::rgba(f(i + 3), f(i + 4), f(i + 5), f(i + 6)),
+                                        nums[i + 7] as i32,
+                                        nums[i + 8] as i32,
+                                        f(i + 9),
+                                        f(i + 10),
+                                    );
+                                }
+                                t += 1;
+                                i += 11;
                             }
                             // A truncated or unknown op: stop (the rest of
                             // the buffer cannot be trusted to line up).
@@ -1074,7 +1113,7 @@ pub(super) fn install(
             "__shrike_ui_picture",
             Function::new(
                 ctx.clone(),
-                move |id: String, file: String, args: Vec<f64>| {
+                move |id: String, file: String, args: Vec<f64>| -> bool {
                     let at = |i: usize| args.get(i).copied().unwrap_or(0.0);
                     draw_picture_image(
                         &ui,
@@ -1088,7 +1127,7 @@ pub(super) fn install(
                         at(3) as f32,
                         at(4) as f32,
                         at(5).max(0.0) as u32,
-                    );
+                    )
                 },
             )?,
         )?;

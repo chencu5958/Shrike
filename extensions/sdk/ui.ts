@@ -19,7 +19,8 @@
 //   display: "block" | "flex" | "none"      flexDirection: "row" | "column"
 //   justifyContent: "flex-start" | "center" | "flex-end" | "space-between"
 //   alignItems: "flex-start" | "center" | "flex-end"
-//   flexGrow, gap
+//   flexGrow, flexShrink, flexBasis, flexWrap, alignSelf, aspectRatio,
+//   gap, rowGap, columnGap
 //   position: "relative" | "absolute"; top / right / bottom / left
 //   width / minWidth / maxWidth (number px or "50%"); height / minHeight / maxHeight (px numbers)
 //   padding, paddingX, paddingY, paddingTop / Right / Bottom / Left
@@ -27,7 +28,12 @@
 //   backgroundColor, background: "linear-gradient(180deg, #a, #b)"
 //   borderWidth, borderColor, borderRadius
 //   color, fontSize, fontWeight, textAlign, lineHeight, opacity, translateX/Y,
+//   letterSpacing, whiteSpace: "nowrap", textOverflow: "ellipsis", maxLines,
 //   overflow: "hidden" | "scroll" (scrollY/scrollX), ...
+//
+// Elements: `class` / `className` (a stylesheet registered with
+// `registerCss()` cascades onto them: see sdk/css.ts), `id` (found again by
+// `hitTest`), `src` on an `<img>` (a picture file drawn as a layout node).
 //
 // Colors: "#rgb", "#rrggbb", "#rrggbbaa", "rgb(r, g, b)", "rgba(r, g, b, a)" or
 // a few names (white, black, transparent, red, green, blue, gray, orange,
@@ -37,6 +43,10 @@
 // measures text with, through `shrike.ui.layout`: `render()` sends the tree
 // as JSON and gets every box and every wrapped line back. A tree that did not
 // change since the last render is not sent again.
+
+import { computeStyle, cssRuleCount, parseCss, registerCss, resetCss, type Computed, type ElLike, type RGBA as CssColor } from "./css.ts";
+
+export { registerCss, parseCss, resetCss };
 
 declare const shrike: {
 	log(message: string): void;
@@ -61,6 +71,11 @@ declare const shrike: {
 	/** Timed spans for the Flame view (Core records them around the draw). */
 	spanBegin(name: string): void;
 	spanEnd(): void;
+	/** Passive number tweens; `tick()` advances them by the time since the last tick. */
+	anim: {
+		to(key: string, to: number, options?: { from?: number; duration?: number; ease?: string }): { tick(ms?: number): void; value: number };
+		forget(key?: string): void;
+	};
 };
 
 export type Dim = number | string;
@@ -71,7 +86,16 @@ export interface Style {
 	justifyContent?: "flex-start" | "center" | "flex-end" | "space-between";
 	alignItems?: "flex-start" | "center" | "flex-end";
 	flexGrow?: number;
+	flexShrink?: number;
+	/** Shrink/grow base width; number px or "50%". */
+	flexBasis?: Dim;
+	flexWrap?: "nowrap" | "wrap" | "wrap-reverse";
+	alignSelf?: "auto" | "flex-start" | "center" | "flex-end" | "stretch" | "baseline";
+	/** width / height, whichever is known. */
+	aspectRatio?: number;
 	gap?: number;
+	rowGap?: Dim;
+	columnGap?: Dim;
 	position?: "relative" | "absolute";
 	top?: Dim;
 	right?: Dim;
@@ -107,6 +131,14 @@ export interface Style {
 	fontWeight?: number;
 	textAlign?: "left" | "center" | "right";
 	lineHeight?: number;
+	/** Extra advance after every character, in px. */
+	letterSpacing?: number;
+	/** "nowrap": the text stays on one line and is cut at the box edge. */
+	whiteSpace?: "normal" | "nowrap";
+	/** "ellipsis": a line too wide for the box is cut with a trailing `…`. */
+	textOverflow?: "clip" | "ellipsis";
+	/** At most this many lines of a text; the rest is not drawn. */
+	maxLines?: number;
 	opacity?: number;
 	/** Draw-time offset of this node and its children; not part of layout. */
 	translateX?: number;
@@ -121,6 +153,12 @@ export interface VNode {
 	tag: string;
 	style: Style;
 	children: Child[];
+	/** Space separated class names. */
+	cls?: string;
+	/** The node's id (`hitTest` reports it). */
+	id?: string;
+	/** `<img>`: the picture file to draw. */
+	src?: string;
 }
 
 export type Child = VNode | string | number | boolean | null | undefined | Child[];
@@ -140,16 +178,28 @@ type RGBA = [number, number, number, number];
 const recTag: string[] = [];
 const recStyle: Style[] = [];
 const recKids: Child[][] = [];
+const recCls: string[] = [];
+const recId: string[] = [];
+const recSrc: string[] = [];
 // Bumped every time the lists are cleared: an id carries the generation it
 // was created in, so a stale id can never resolve to a node of a later build.
 let recGen = 0;
 const REC_GEN = 1_000_000;
 
-function record(tag: string, style: Style, children: Child[]): number {
+function record(tag: string, style: Style, children: Child[], cls = "", id = "", src = ""): number {
 	recTag.push(tag);
 	recStyle.push(style);
 	recKids.push(children);
+	recCls.push(cls);
+	recId.push(id);
+	recSrc.push(src);
 	return -(recGen * REC_GEN + recTag.length);
+}
+
+function classList(v: unknown): string {
+	if (v === undefined || v === null || v === false) return "";
+	if (Array.isArray(v)) return v.filter((x) => typeof x === "string" && x !== "").join(" ");
+	return String(v).trim();
 }
 
 export function h(type: any, props: any, ...kids: Child[]): any {
@@ -160,7 +210,10 @@ export function h(type: any, props: any, ...kids: Child[]): any {
 		const out = type({ ...p, children });
 		return out === undefined || out === null ? record("div", {}, []) : out;
 	}
-	return record(type === Fragment ? Fragment : String(type), p.style || {}, children);
+	const cls = classList(p.class !== undefined ? p.class : p.className);
+	const id = p.id === undefined || p.id === null ? "" : String(p.id);
+	const src = typeof p.src === "string" ? p.src : "";
+	return record(type === Fragment ? Fragment : String(type), p.style || {}, children, cls, id, src);
 }
 
 function flatten(items: Child[]): Child[] {
@@ -279,11 +332,36 @@ interface Inherit {
 	fontWeight: number;
 	textAlign: "left" | "center" | "right";
 	lineHeight: number;
+	letterSpacing: number;
+	whiteSpace: "normal" | "nowrap";
+	textOverflow: "clip" | "ellipsis";
+	maxLines: number;
+}
+
+/** The style of an anonymous text node: the text-only fields it inherits. */
+const EMPTY_STYLE: Style = {};
+function textLeafStyle(inh: Inherit): Style {
+	if (inh.letterSpacing === 0 && inh.whiteSpace === "normal" && inh.textOverflow === "clip" && inh.maxLines === 0) return EMPTY_STYLE;
+	return { letterSpacing: inh.letterSpacing, whiteSpace: inh.whiteSpace, textOverflow: inh.textOverflow, maxLines: inh.maxLines };
 }
 
 interface LNode {
 	style: Style;
 	text: string;
+	tag: string;
+	/** Space separated class names ("" for none). */
+	cls: string;
+	classes: string[] | null;
+	/** The element's id (`hitTest` reports it). */
+	id: string;
+	/** `<img>`: the picture file. */
+	src: string;
+	/** The inline style object the caller passed (mutated between frames by animations). */
+	inline: Style | null;
+	/** The style the stylesheet gave the node (cascade sheets only). */
+	base: Style | null;
+	/** The style's values at the last frame (dirty check of a cached tree). */
+	snap: unknown[] | null;
 	children: LNode[];
 	x: number;
 	y: number;
@@ -341,6 +419,10 @@ const BASE_TEXT: Inherit = {
 	fontWeight: 400,
 	textAlign: "left",
 	lineHeight: 1.3,
+	letterSpacing: 0,
+	whiteSpace: "normal",
+	textOverflow: "clip",
+	maxLines: 0,
 };
 
 // Vertical metrics of the UI face (HarmonyOS Sans, per 1000 font units; the
@@ -376,6 +458,14 @@ function makeNode(style: Style, opacity: number, inh: Inherit): LNode {
 	return {
 		style,
 		text: "",
+		tag: "",
+		cls: "",
+		classes: null,
+		id: "",
+		src: "",
+		inline: null,
+		base: null,
+		snap: null,
 		children: [],
 		x: 0,
 		y: 0,
@@ -404,8 +494,7 @@ function buildChild(c: Child, opacity: number, inh: Inherit, out: LNode[]): void
 		if (Math.floor(raw / REC_GEN) !== recGen) return;
 		const r = raw % REC_GEN;
 		if (r < 0 || r >= recTag.length) return;
-		const v = { tag: recTag[r], style: recStyle[r], children: recKids[r] } as VNode;
-		buildNode(v, opacity, inh, out);
+		buildNode(recTag[r], recStyle[r], recKids[r], recCls[r], recId[r], recSrc[r], opacity, inh, out);
 		return;
 	}
 	if (typeof c === "string" || typeof c === "number") {
@@ -424,11 +513,21 @@ function buildChild(c: Child, opacity: number, inh: Inherit, out: LNode[]): void
 		for (const k of v.children) buildChild(k, opacity, inh, out);
 		return;
 	}
-	buildNode(v, opacity, inh, out);
+	buildNode(v.tag, v.style, v.children, v.cls || "", v.id || "", v.src || "", opacity, inh, out);
 }
 
-function buildNode(v: VNode, opacity: number, inh: Inherit, out: LNode[]): void {
-	const s = v.style || {};
+function buildNode(
+	tag: string,
+	style: Style,
+	children: Child[],
+	cls: string,
+	id: string,
+	src: string,
+	opacity: number,
+	inh: Inherit,
+	out: LNode[],
+): void {
+	const s = style || {};
 	const op = opacity * (s.opacity === undefined ? 1 : s.opacity);
 	const own: Inherit = {
 		color: s.color ? parseColor(s.color) : inh.color,
@@ -436,19 +535,29 @@ function buildNode(v: VNode, opacity: number, inh: Inherit, out: LNode[]): void 
 		fontWeight: s.fontWeight === undefined ? inh.fontWeight : s.fontWeight,
 		textAlign: s.textAlign === undefined ? inh.textAlign : s.textAlign,
 		lineHeight: s.lineHeight === undefined ? inh.lineHeight : s.lineHeight,
+		letterSpacing: s.letterSpacing === undefined ? inh.letterSpacing : s.letterSpacing,
+		whiteSpace: s.whiteSpace === undefined ? inh.whiteSpace : s.whiteSpace,
+		textOverflow: s.textOverflow === undefined ? inh.textOverflow : s.textOverflow,
+		maxLines: s.maxLines === undefined ? inh.maxLines : s.maxLines,
 	};
 	const node = makeNode(s, op, own);
+	node.tag = tag;
+	node.cls = cls;
+	if (cls !== "") node.classes = cls.split(/\s+/).filter((x) => x !== "");
+	node.id = id;
+	node.src = src;
+	node.inline = s;
 	let pending = "";
 	const flush = () => {
 		if (pending === "") return;
-		const t = makeNode({}, op, own);
+		const t = makeNode(textLeafStyle(own), op, own);
 		t.text = pending;
 		node.children.push(t);
 		pending = "";
 	};
 	// Children go straight into the node's list (no per-child arrays, no
 	// flatMap, no spread): the kit builds this tree on every frame.
-	for (const k of v.children) {
+	for (const k of children) {
 		if (typeof k === "number" && k < 0) {
 			flush();
 			buildChild(k, op, own, node.children);
@@ -463,6 +572,149 @@ function buildNode(v: VNode, opacity: number, inh: Inherit, out: LNode[]): void 
 	}
 	flush();
 	out.push(node);
+}
+
+// ---------------------------------------------------------------------------
+// stylesheet cascade (class / id / tag / attribute selectors: sdk/css.ts)
+// ---------------------------------------------------------------------------
+
+function colorText(c: CssColor): string {
+	return "rgba(" + Math.round(c[0] * 255) + "," + Math.round(c[1] * 255) + "," + Math.round(c[2] * 255) + "," + Math.round(c[3] * 1000) / 1000 + ")";
+}
+
+/** A computed CSS length ("12px", "50%", "auto") in the kit's dialect. */
+function lengthOf(v: string): Dim | undefined {
+	if (v === "" || v === "auto") return undefined;
+	const t = v.trim();
+	if (t.endsWith("%")) return t;
+	const n = parseFloat(t);
+	return Number.isFinite(n) ? n : undefined;
+}
+
+/** The kit style of a computed CSS style. */
+function styleFromComputed(cs: Computed): Style {
+	const s: Style = {};
+	s.display = cs.display === "flex" ? "flex" : cs.display === "none" ? "none" : "block";
+	s.flexDirection = cs.flexDirection as Style["flexDirection"];
+	s.flexWrap = cs.flexWrap as Style["flexWrap"];
+	s.justifyContent = cs.justifyContent as Style["justifyContent"];
+	s.alignItems = cs.alignItems as Style["alignItems"];
+	if (cs.alignSelf !== "auto") s.alignSelf = cs.alignSelf as Style["alignSelf"];
+	s.flexGrow = cs.flexGrow;
+	s.flexShrink = cs.flexShrink;
+	if (cs.flexBasis !== "auto") s.flexBasis = lengthOf(cs.flexBasis);
+	s.position = cs.position === "absolute" ? "absolute" : "relative";
+	s.top = lengthOf(cs.top);
+	s.right = lengthOf(cs.right);
+	s.bottom = lengthOf(cs.bottom);
+	s.left = lengthOf(cs.left);
+	s.width = lengthOf(cs.width);
+	s.height = lengthOf(cs.height);
+	s.minWidth = lengthOf(cs.minWidth);
+	s.minHeight = lengthOf(cs.minHeight);
+	s.maxWidth = lengthOf(cs.maxWidth);
+	s.maxHeight = lengthOf(cs.maxHeight);
+	s.paddingTop = lengthOf(cs.padding[0]) ?? 0;
+	s.paddingRight = lengthOf(cs.padding[1]) ?? 0;
+	s.paddingBottom = lengthOf(cs.padding[2]) ?? 0;
+	s.paddingLeft = lengthOf(cs.padding[3]) ?? 0;
+	s.marginTop = lengthOf(cs.margin[0]) ?? 0;
+	s.marginRight = lengthOf(cs.margin[1]) ?? 0;
+	s.marginBottom = lengthOf(cs.margin[2]) ?? 0;
+	s.marginLeft = lengthOf(cs.margin[3]) ?? 0;
+	s.rowGap = lengthOf(cs.rowGap) ?? 0;
+	s.columnGap = lengthOf(cs.columnGap) ?? 0;
+	if (cs.aspectRatio > 0) s.aspectRatio = cs.aspectRatio;
+	const bw = Math.max(cs.borderWidth[0], cs.borderWidth[1], cs.borderWidth[2], cs.borderWidth[3]);
+	if (bw > 0) {
+		s.borderWidth = bw;
+		s.borderColor = cs.borderColor ? colorText(cs.borderColor) : "#ffffff";
+	}
+	if (cs.borderRadius > 0) s.borderRadius = cs.borderRadius;
+	if (cs.backgroundImage) {
+		const g = cs.backgroundImage;
+		s.background = "linear-gradient(" + (g.dir === 1 ? "180deg" : "90deg") + ", " + colorText(g.from) + ", " + colorText(g.to) + ")";
+	} else if (cs.backgroundColor) {
+		s.backgroundColor = colorText(cs.backgroundColor);
+	}
+	s.color = colorText(cs.color);
+	s.fontSize = cs.fontSize;
+	s.fontWeight = cs.fontWeight;
+	s.textAlign = cs.textAlign as Style["textAlign"];
+	s.lineHeight = cs.lineHeight / cs.fontSize;
+	if (cs.opacity !== 1) s.opacity = cs.opacity;
+	if (cs.translateX !== 0) s.translateX = cs.translateX;
+	if (cs.translateY !== 0) s.translateY = cs.translateY;
+	if (cs.letterSpacing !== 0) s.letterSpacing = cs.letterSpacing;
+	if (cs.textOverflow === "ellipsis") s.textOverflow = "ellipsis";
+	if (cs.maxLines > 0) s.maxLines = cs.maxLines;
+	if (cs.whiteSpace === "nowrap") s.whiteSpace = "nowrap";
+	if (cs.overflow !== "visible") s.overflow = cs.overflow === "scroll" ? "scroll" : "hidden";
+	if (cs.scrollX !== 0) s.scrollX = cs.scrollX;
+	if (cs.scrollY !== 0) s.scrollY = cs.scrollY;
+	return s;
+}
+
+/**
+ * Give every node of a freshly built tree the styles its classes (and its
+ * parent's inherited values) add up to. Runs only when a stylesheet is
+ * registered: an extension that never calls `registerCss` keeps the plain
+ * style-object path.
+ */
+function applySheet(root: LNode): void {
+	const elOf = new Map<LNode, ElLike>();
+	const skeleton = (n: LNode, parent: ElLike | null) => {
+		if (n.text !== "") return;
+		const attrs: Record<string, string> = {};
+		if (n.id !== "") attrs.id = n.id;
+		const el: ElLike = {
+			kind: "element",
+			tag: n.tag,
+			attrs,
+			classes: new Set(n.classes ?? []),
+			inlineStyle: null,
+			styleObj: n.inline as Record<string, unknown> | null,
+			parent,
+			children: [],
+		};
+		if (parent) parent.children.push(el);
+		elOf.set(n, el);
+		for (const k of n.children) skeleton(k, el);
+	};
+	const style = (n: LNode, parentCs: Computed | null) => {
+		const el = elOf.get(n);
+		if (!el) {
+			// An anonymous text node: the text face of its parent.
+			if (parentCs) {
+				n.color = parentCs.color;
+				n.fontSize = parentCs.fontSize;
+				n.fontWeight = parentCs.fontWeight;
+				n.textAlign = parentCs.textAlign as Inherit["textAlign"];
+				n.lineHeight = parentCs.lineHeight / parentCs.fontSize;
+				if (n.style === EMPTY_STYLE) n.style = {};
+				const ts = n.style;
+				ts.letterSpacing = parentCs.letterSpacing;
+				ts.whiteSpace = parentCs.whiteSpace === "nowrap" ? "nowrap" : undefined;
+				ts.textOverflow = parentCs.textOverflow === "ellipsis" ? "ellipsis" : "clip";
+				ts.maxLines = parentCs.maxLines > 0 ? parentCs.maxLines : undefined;
+			}
+			return;
+		}
+		const cs = computeStyle(el, parentCs);
+		const base = styleFromComputed(cs);
+		n.base = base;
+		// The merged style stays one object for the tree's lifetime: a cached
+		// tree re-merges it with the (mutable) inline style every frame.
+		n.style = n.inline ? Object.assign({}, base, n.inline) : base;
+		n.color = cs.color;
+		n.fontSize = cs.fontSize;
+		n.fontWeight = cs.fontWeight;
+		n.textAlign = cs.textAlign as Inherit["textAlign"];
+		n.lineHeight = cs.lineHeight / cs.fontSize;
+		for (const k of n.children) style(k, cs);
+	};
+	for (const k of root.children) skeleton(k, null);
+	for (const k of root.children) style(k, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -489,45 +741,6 @@ function len(v: Dim | undefined): number | string | undefined {
 	return parseFloat(t) || 0;
 }
 
-/** The kit's style object in the layout crate's JSON dialect. */
-function layoutStyle(node: LNode): Record<string, unknown> {
-	const s = node.style;
-	const flex = s.display === "flex";
-	const dir = s.flexDirection ?? "row";
-	const style: Record<string, unknown> = {
-		display: flex ? "flex" : "block",
-		// The kit's width includes padding (CSS border-box).
-		boxSizing: "border-box",
-		position: s.position === "absolute" ? "absolute" : "relative",
-		flexDirection: dir,
-		flexGrow: s.flexGrow ?? 0,
-		margin: node.mar,
-		padding: node.pad,
-	};
-	if (flex) {
-		style.justifyContent = s.justifyContent ?? "flex-start";
-		// A column's children fill the width (like blocks); a row's items
-		// keep their own height.
-		style.alignItems = s.alignItems ?? (dir === "row" ? "flex-start" : "stretch");
-	}
-	if (s.gap !== undefined) {
-		style.rowGap = s.gap;
-		style.columnGap = s.gap;
-	}
-	if (s.top !== undefined) style.top = len(s.top);
-	if (s.right !== undefined) style.right = len(s.right);
-	if (s.bottom !== undefined) style.bottom = len(s.bottom);
-	if (s.left !== undefined) style.left = len(s.left);
-	if (s.width !== undefined) style.width = len(s.width);
-	if (s.minWidth !== undefined) style.minWidth = len(s.minWidth);
-	if (s.maxWidth !== undefined) style.maxWidth = len(s.maxWidth);
-	if (s.height !== undefined) style.height = len(s.height);
-	if (s.minHeight !== undefined) style.minHeight = len(s.minHeight);
-	if (s.maxHeight !== undefined) style.maxHeight = len(s.maxHeight);
-	if (s.overflow === "hidden" || s.overflow === "scroll") style.overflow = "hidden";
-	return style;
-}
-
 interface LayoutResult {
 	ok: boolean;
 	n?: number[];
@@ -552,6 +765,10 @@ const JUSTIFY: Record<string, number> = {
 const ALIGN: Record<string, number> = {
 	stretch: 0, "flex-start": 1, start: 1, "flex-end": 2, end: 2, center: 3, baseline: 4,
 };
+const ALIGN_SELF: Record<string, number> = {
+	auto: 0, "flex-start": 1, start: 1, "flex-end": 2, end: 2, center: 3, baseline: 4, stretch: 5,
+};
+const WRAP: Record<string, number> = { nowrap: 0, wrap: 1, "wrap-reverse": 2 };
 
 function codeOf(v: string | undefined, table: Record<string, number>, dflt: number): number {
 	return v !== undefined && table[v] !== undefined ? table[v] : dflt;
@@ -601,6 +818,11 @@ function layout(root: LNode, w: number, h: number): void {
 		const s = n.style;
 		const flex = s.display === "flex";
 		const dir = s.flexDirection ?? "row";
+		// The style may have been replaced (stylesheet cascade) or edited in
+		// place (a cached tree's animation) since the node was built: the
+		// padding / margin quads are read again here.
+		n.pad = padOf(s);
+		n.mar = marOf(s);
 		nums.push(
 			n.text !== "" ? 1 : 0,
 			flex ? 0 : 1,
@@ -624,11 +846,21 @@ function layout(root: LNode, w: number, h: number): void {
 		pushLen(nums, s.maxWidth);
 		pushLen(nums, s.maxHeight);
 		nums.push(s.gap ?? 0);
+		// The slots after `gap` (see layout_flat.rs): flexShrink, alignSelf,
+		// flexWrap, aspectRatio, flexBasis (kind, value), rowGap, columnGap.
+		nums.push(s.flexShrink ?? 1);
+		nums.push(codeOf(s.alignSelf, ALIGN_SELF, 0));
+		nums.push(codeOf(s.flexWrap, WRAP, 0));
+		nums.push(s.aspectRatio !== undefined && s.aspectRatio > 0 ? s.aspectRatio : 0);
+		pushLen(nums, s.flexBasis);
+		nums.push(px(s.rowGap !== undefined ? s.rowGap : s.gap ?? 0, 0));
+		nums.push(px(s.columnGap !== undefined ? s.columnGap : s.gap ?? 0, 0));
 		if (n.text !== "") {
 			n.lineH = n.fontSize * n.lineHeight;
 			texts.push(n.text);
-			// size, weight, line height, text index, no children
-			nums.push(n.fontSize, weightOf(n.fontWeight), n.lineH, texts.length - 1, 0);
+			// size, weight, line height, text index, no children, letter
+			// spacing, nowrap (0 / 1)
+			nums.push(n.fontSize, weightOf(n.fontWeight), n.lineH, texts.length - 1, 0, s.letterSpacing ?? 0, s.whiteSpace === "nowrap" ? 1 : 0);
 		} else {
 			const kids: number[] = [];
 			for (const k of n.children) {
@@ -681,6 +913,7 @@ function layout(root: LNode, w: number, h: number): void {
 		n.w = flat[at + 2];
 		n.h = flat[at + 3];
 	}
+	lastNodes = nodes;
 	const lines = result.t ?? [];
 	let li = 0;
 	for (let i = 0; i < nodes.length; i++) {
@@ -714,13 +947,6 @@ function place(node: LNode, ox: number, oy: number): void {
 // an array in Rust for every op of the frame.
 let opNums: number[] = [];
 let opTexts: string[] = [];
-// The nodes of the frame that carry a draw-time field (`opacity`,
-// `translateX/Y`, `scrollX/Y`) and their values at the last emit: when a
-// cached tree's values did not change, the ops built last time are sent
-// again without walking the tree.
-let dynNodes: Style[] = [];
-let dynVals: number[] = [];
-
 function emit(node: LNode, dx = 0, dy = 0, parentOpacity = 1): void {
 	const s = node.style;
 	// Opacity is resolved here from the ancestor chain rather than baked in by
@@ -734,10 +960,6 @@ function emit(node: LNode, dx = 0, dy = 0, parentOpacity = 1): void {
 	// transform costs nothing but the draw ops.
 	const tx = s.translateX ?? 0;
 	const ty = s.translateY ?? 0;
-	if (s.opacity !== undefined || s.translateX !== undefined || s.translateY !== undefined || s.scrollX !== undefined || s.scrollY !== undefined) {
-		dynNodes.push(s);
-		dynVals.push(ownOpacity, tx, ty, s.scrollX ?? 0, s.scrollY ?? 0);
-	}
 	const x = node.x + dx + tx;
 	const y = node.y + dy + ty;
 
@@ -768,6 +990,12 @@ function emit(node: LNode, dx = 0, dy = 0, parentOpacity = 1): void {
 		const c = parseColor(s.borderColor ?? "#ffffff");
 		opNums.push(1, x, y, node.w, node.h, c[0], c[1], c[2], c[3] * o, s.borderRadius ?? 0, s.borderWidth);
 	}
+	if (node.src !== "") {
+		// `<img src>`: a picture file decoded into the frame's image list
+		// under its own id (the file is re-read only when it changed).
+		opNums.push(8, x, y, node.w, node.h, o, 0, opTexts.length, opTexts.length + 1);
+		opTexts.push("kit:" + (node.id || node.src), node.src);
+	}
 
 	if (node.lines.length > 0) {
 		const c = node.color;
@@ -780,10 +1008,22 @@ function emit(node: LNode, dx = 0, dy = 0, parentOpacity = 1): void {
 		// line box is `lineH` tall (1.3 x size by default): `textTop` puts the
 		// glyphs where CSS would with the face's ascent / descent.
 		const top = textTop(y + node.pad[0], node.fontSize, node.lineHeight);
-		for (let i = 0; i < node.lines.length; i++) {
+		const ls = s.letterSpacing ?? 0;
+		const maxW = s.textOverflow === "ellipsis" ? cw : 0;
+		const count = s.maxLines && s.maxLines > 0 ? Math.min(node.lines.length, s.maxLines) : node.lines.length;
+		for (let i = 0; i < count; i++) {
 			const line = node.lines[i];
 			if (!line) continue;
-			opNums.push(6, tx0, top + i * node.lineH, node.fontSize, c[0], c[1], c[2], c[3] * o, align, weight);
+			const ly = top + i * node.lineH;
+			if (ls !== 0) {
+				// 9: text with letter spacing (maxWidth 0 = no cut).
+				opNums.push(9, tx0, ly, node.fontSize, c[0], c[1], c[2], c[3] * o, align, weight, maxW, ls);
+			} else if (maxW > 0) {
+				// 7: text cut to maxWidth with a trailing ellipsis.
+				opNums.push(7, tx0, ly, node.fontSize, c[0], c[1], c[2], c[3] * o, align, weight, maxW);
+			} else {
+				opNums.push(6, tx0, ly, node.fontSize, c[0], c[1], c[2], c[3] * o, align, weight);
+			}
 			opTexts.push(line);
 		}
 	}
@@ -834,6 +1074,10 @@ let cachedRoot: LNode | null = null;
 let cachedBox: [number, number, number, number] = [0, 0, 0, 0];
 let cachedNums: number[] = [];
 let cachedTexts: string[] = [];
+// The nodes of the cached tree (flat order) and of the last tree built.
+let cachedNodes: LNode[] = [];
+let lastNodes: LNode[] = [];
+let lastRoot: LNode | null = null;
 // Per-frame hooks of the cached tree: components whose animation is draw-time
 // (the TabBar's sliding pill) register one while the tree is built; it runs
 // before every frame so their style objects follow the tween without a rebuild.
@@ -851,26 +1095,11 @@ export function onFrame(fn: () => void): void {
 	buildingHooks.push(fn);
 }
 
-/** Walk the tree: fills `opNums` / `opTexts` and records the draw-time fields. */
+/** Walk the tree: fills `opNums` / `opTexts`. */
 function emitFrame(root: LNode): void {
 	opNums = [];
 	opTexts = [];
-	dynNodes = [];
-	dynVals = [];
 	emit(root);
-}
-
-/** True when the draw-time fields of the tree still hold the values `dynVals` recorded. */
-function drawTimeUnchanged(): boolean {
-	for (let i = 0, j = 0; i < dynNodes.length; i++, j += 5) {
-		const s = dynNodes[i];
-		if ((s.opacity === undefined ? 1 : s.opacity) !== dynVals[j]) return false;
-		if ((s.translateX ?? 0) !== dynVals[j + 1]) return false;
-		if ((s.translateY ?? 0) !== dynVals[j + 2]) return false;
-		if ((s.scrollX ?? 0) !== dynVals[j + 3]) return false;
-		if ((s.scrollY ?? 0) !== dynVals[j + 4]) return false;
-	}
-	return true;
 }
 
 /** Remember the ops just sent, so the next frame can send them again as they are. */
@@ -879,6 +1108,57 @@ function cacheOps(): void {
 	cachedTexts = opTexts;
 	opNums = [];
 	opTexts = [];
+}
+
+/** Every style field a cached tree compares each frame. */
+const SNAP_KEYS: (keyof Style)[] = [
+	"display", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis", "aspectRatio",
+	"gap", "rowGap", "columnGap", "position", "top", "right", "bottom", "left", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+	"padding", "paddingX", "paddingY", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+	"margin", "marginX", "marginY", "marginTop", "marginRight", "marginBottom", "marginLeft",
+	"overflow", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "whiteSpace", "maxLines",
+	"backgroundColor", "background", "borderWidth", "borderColor", "borderRadius", "color", "textAlign", "opacity", "translateX", "translateY",
+	"scrollX", "scrollY", "textOverflow",
+];
+/** The fields that change a layout (the rest only change the draw ops). */
+const LAYOUT_FIELDS: Record<string, true> = {
+	display: true, flexDirection: true, flexWrap: true, justifyContent: true, alignItems: true, alignSelf: true, flexGrow: true, flexShrink: true, flexBasis: true,
+	aspectRatio: true, gap: true, rowGap: true, columnGap: true, position: true, top: true, right: true, bottom: true, left: true, width: true, height: true,
+	minWidth: true, minHeight: true, maxWidth: true, maxHeight: true, padding: true, paddingX: true, paddingY: true, paddingTop: true, paddingRight: true,
+	paddingBottom: true, paddingLeft: true, margin: true, marginX: true, marginY: true, marginTop: true, marginRight: true, marginBottom: true, marginLeft: true,
+	overflow: true, fontSize: true, fontWeight: true, lineHeight: true, letterSpacing: true, whiteSpace: true, maxLines: true,
+};
+
+/**
+ * Bring `node.style` up to date with its inline style (a cascade node keeps a
+ * merged copy) and report what changed since the last frame: 0 nothing, 1 a
+ * paint-only field, 2 a layout field.
+ */
+function initSnap(node: LNode): void {
+	const s = node.style;
+	const snap = new Array(SNAP_KEYS.length);
+	for (let i = 0; i < SNAP_KEYS.length; i++) snap[i] = s[SNAP_KEYS[i]];
+	node.snap = snap;
+}
+
+function refreshStyle(node: LNode): number {
+	const s = node.style;
+	if (node.base && node.inline && node.inline !== s) Object.assign(s, node.base, node.inline);
+	const snap = node.snap;
+	if (snap === null) {
+		initSnap(node);
+		return 0;
+	}
+	let change = 0;
+	for (let i = 0; i < SNAP_KEYS.length; i++) {
+		const v = s[SNAP_KEYS[i]];
+		if (v !== snap[i]) {
+			snap[i] = v;
+			if (LAYOUT_FIELDS[SNAP_KEYS[i]]) change = 2;
+			else if (change === 0) change = 1;
+		}
+	}
+	return change;
 }
 
 export function render(child: Child, x: number, y: number, w: number, h: number, key?: string): void {
@@ -895,9 +1175,25 @@ export function render(child: Child, x: number, y: number, w: number, h: number,
 		// The tree was not rebuilt: anything registered for a new build is not
 		// part of this frame.
 		buildingHooks = [];
-		if (cachedNums.length > 0 && drawTimeUnchanged()) {
+		// An animation that only writes style fields of the cached tree (any
+		// field: colours, border, opacity, translate, sizes, gaps) needs no
+		// rebuild: compare each node's style with the values of the last frame
+		// and re-emit, re-laying out only when a layout field changed.
+		let change = 0;
+		for (const n of cachedNodes) {
+			const c = refreshStyle(n);
+			if (c > change) change = c;
+		}
+		if (change === 0 && cachedNums.length > 0) {
 			shrike.ui.batch(cachedNums, cachedTexts);
 			return;
+		}
+		if (change === 2) {
+			shrike.spanBegin("kit.layout");
+			layout(cachedRoot, w, h);
+			place(cachedRoot, x, y);
+			cachedNodes = lastNodes;
+			shrike.spanEnd();
 		}
 		shrike.spanBegin("kit.emit");
 		emitFrame(cachedRoot);
@@ -911,15 +1207,24 @@ export function render(child: Child, x: number, y: number, w: number, h: number,
 	shrike.spanBegin("kit.build");
 	const root = makeNode({ width: w, height: h }, 1, BASE_TEXT);
 	buildChild(child, 1, BASE_TEXT, root.children);
+	if (cssRuleCount() > 0) applySheet(root);
 	// The records are only needed until the build is done: clear them so the
 	// lists stay small however many trees a session builds.
 	recTag.length = 0;
 	recStyle.length = 0;
 	recKids.length = 0;
+	recCls.length = 0;
+	recId.length = 0;
+	recSrc.length = 0;
 	recGen++;
 	shrike.spanEnd();
 	layout(root, w, h);
 	place(root, x, y);
+	lastRoot = root;
+	// The snapshot of a cached tree is taken here, before any onFrame hook of
+	// the next frame can change a style: the hook's change is what the next
+	// frame compares against.
+	for (const n of lastNodes) initSnap(n);
 	shrike.spanBegin("kit.emit");
 	emitFrame(root);
 	shrike.spanEnd();
@@ -931,12 +1236,11 @@ export function render(child: Child, x: number, y: number, w: number, h: number,
 		cachedRoot = root;
 		cachedBox = [x, y, w, h];
 		cachedHooks = buildingHooks;
+		cachedNodes = lastNodes;
 		cacheOps();
 	} else {
 		opNums = [];
 		opTexts = [];
-		dynNodes = [];
-		dynVals = [];
 		// A frame without a key is not cached: drop the cache, so a later keyed
 		// render cannot reuse ops built before this frame.
 		cachedRoot = null;
@@ -946,6 +1250,118 @@ export function render(child: Child, x: number, y: number, w: number, h: number,
 		cachedHooks = [];
 	}
 	buildingHooks = [];
+}
+
+// ---------------------------------------------------------------------------
+// hit testing and style tweens
+// ---------------------------------------------------------------------------
+
+/**
+ * The id of the topmost element that has an `id` prop and whose box contains
+ * (x, y) (overlay coordinates), as of the last `render`. `null` when no such
+ * element is there.
+ */
+export function hitTest(x: number, y: number): string | null {
+	const root = cachedRoot ?? lastRoot;
+	if (!root) return null;
+	let best: string | null = null;
+	const walk = (n: LNode, dx: number, dy: number, parentOpacity: number) => {
+		const s = n.style;
+		if (s.display === "none") return;
+		const tx = s.translateX ?? 0;
+		const ty = s.translateY ?? 0;
+		const nx = n.x + dx + tx;
+		const ny = n.y + dy + ty;
+		const o = parentOpacity * (s.opacity === undefined ? 1 : s.opacity);
+		if (n.id !== "" && o > 0 && x >= nx && x < nx + n.w && y >= ny && y < ny + n.h) best = n.id;
+		const scroll = s.overflow === "scroll";
+		const cx = dx + tx - (scroll ? (s.scrollX ?? 0) : 0);
+		const cy = dy + ty - (scroll ? (s.scrollY ?? 0) : 0);
+		for (const k of n.children) walk(k, cx, cy, o);
+	};
+	walk(root, 0, 0, 1);
+	return best;
+}
+
+/** Mix two CSS colours (`t` 0 = `a`, 1 = `b`). */
+function mixColorText(a: string, b: string, t: number): string {
+	const x = parseColor(a);
+	const y = parseColor(b);
+	const k = t < 0 ? 0 : t > 1 ? 1 : t;
+	return colorText([x[0] + (y[0] - x[0]) * k, x[1] + (y[1] - x[1]) * k, x[2] + (y[2] - x[2]) * k, x[3] + (y[3] - x[3]) * k]);
+}
+
+const tweenIds = new WeakMap<object, number>();
+let nextTweenId = 1;
+
+export interface TweenOptions {
+	/** Start value when the tween starts (default 0). */
+	from?: number;
+	ease?: string;
+}
+
+function tweenKey(target: object, prop: string): string {
+	let id = tweenIds.get(target);
+	if (id === undefined) {
+		id = nextTweenId++;
+		tweenIds.set(target, id);
+	}
+	return "kit." + id + "." + prop;
+}
+
+/**
+ * Immediate-mode tween of one numeric style property: call it every frame with
+ * the style object it drives; it eases towards `to` and writes the value into
+ * `target[prop]` (a cached tree picks the change up by itself, no new key).
+ *
+ *   tween(anim.card, "opacity", 1, 240, { from: 0 });
+ */
+export function tween<T extends object>(target: T, prop: keyof T & string, to: number, duration = 200, options: TweenOptions = {}): number {
+	const t = shrike.anim.to(tweenKey(target, prop), to, { from: options.from, duration, ease: options.ease });
+	t.tick();
+	(target as Record<string, unknown>)[prop] = t.value;
+	return t.value;
+}
+
+interface ColorTween {
+	from: string;
+	to: string;
+	gen: number;
+	key: string;
+	t: { tick(ms?: number): void; value: number };
+}
+
+const colorTweens = new WeakMap<object, Map<string, ColorTween>>();
+
+/**
+ * Like `tween`, for a colour property (`"#rrggbb"`, `"rgba(...)"`): when the
+ * target colour changes the colour on screen is mixed from where it was to
+ * the new one.
+ *
+ *   tweenColor(anim.row, "borderColor", "#4da6ff", 180);
+ */
+export function tweenColor<T extends object>(target: T, prop: keyof T & string, to: string, duration = 200, options: TweenOptions = {}): string {
+	let map = colorTweens.get(target);
+	if (!map) {
+		map = new Map();
+		colorTweens.set(target, map);
+	}
+	let st = map.get(prop);
+	if (!st) {
+		st = { from: to, to, gen: 0, key: tweenKey(target, prop) + ".0", t: shrike.anim.to(tweenKey(target, prop) + ".0", 1, { from: 1, duration: 1, ease: options.ease }) };
+		map.set(prop, st);
+	} else if (st.to !== to) {
+		st.from = st.t.value >= 1 ? st.to : mixColorText(st.from, st.to, st.t.value);
+		st.to = to;
+		st.gen++;
+		shrike.anim.forget(st.key);
+		st.key = tweenKey(target, prop) + "." + st.gen;
+		st.t = shrike.anim.to(st.key, 1, { from: 0, duration, ease: options.ease });
+	}
+	st.t.tick();
+	const out = mixColorText(st.from, st.to, st.t.value);
+	(target as Record<string, unknown>)[prop] = out;
+	return out;
 }
 
 // Components and the tiny store built on top of the kit.

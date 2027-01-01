@@ -11,8 +11,12 @@
 //! 1 hidden), flexGrow, margin [4 x (kind, value)] (0 zero, 1 px, 2 %,
 //! 3 auto), padding [4 x (kind, value)] (0 zero, 1 px, 2 %), ten length
 //! slots (top right bottom left width height minWidth minHeight maxWidth
-//! maxHeight; kind 0 unset, 1 px, 2 %), gap; text nodes: size, weight,
-//! line height, index into `texts`; children count + indices.
+//! maxHeight; kind 0 unset, 1 px, 2 %), gap, flexShrink, alignSelf (0 auto,
+//! 1 flex-start, 2 flex-end, 3 center, 4 baseline, 5 stretch), flexWrap
+//! (0 nowrap, 1 wrap, 2 wrap-reverse), aspectRatio (0 = auto), flexBasis
+//! (kind, value), rowGap, columnGap; text nodes: size, weight, line height,
+//! index into `texts`, no children, letterSpacing, nowrap (0 / 1); children
+//! count + indices.
 //!
 //! Answer: `(numbers, lines)`: `n`, `4n` box numbers, then for every text
 //! node its line count and each line's width; `lines` holds the text of
@@ -167,7 +171,36 @@ pub fn layout_flat(nums: &[f64], texts: &[String]) -> Result<(Vec<f64>, Vec<Stri
         style.min_size = Size { width: r.dim()?, height: r.dim()? };
         style.max_size = Size { width: r.dim()?, height: r.dim()? };
         let gap = r.f()? as f32;
-        style.gap = Size { width: length(gap), height: length(gap) };
+        // The slots after `gap` (see the module comment). A sender that stops
+        // at `gap` (nothing does any more) gets the defaults: no shrink limit
+        // changes, no wrap, auto alignment, the plain gap on both axes.
+        style.flex_shrink = r.f()? as f32;
+        style.align_self = match r.f()? as i32 {
+            1 => Some(AlignSelf::FlexStart),
+            2 => Some(AlignSelf::FlexEnd),
+            3 => Some(AlignSelf::Center),
+            4 => Some(AlignSelf::Baseline),
+            5 => Some(AlignSelf::Stretch),
+            _ => None,
+        };
+        style.flex_wrap = match r.f()? as i32 {
+            1 => FlexWrap::Wrap,
+            2 => FlexWrap::WrapReverse,
+            _ => FlexWrap::NoWrap,
+        };
+        let ratio = r.f()? as f32;
+        if ratio > 0.0 {
+            style.aspect_ratio = Some(ratio);
+        }
+        style.flex_basis = r.dim()?;
+        let mut row_gap = r.f()? as f32;
+        let mut col_gap = r.f()? as f32;
+        if row_gap == 0.0 && col_gap == 0.0 {
+            // A request from before the two gaps were separate.
+            row_gap = gap;
+            col_gap = gap;
+        }
+        style.gap = Size { width: length(col_gap), height: length(row_gap) };
         if i == 0 {
             // The root is the screen: always the available size.
             style.size = Size { width: length(w), height: length(h) };
@@ -179,11 +212,15 @@ pub fn layout_flat(nums: &[f64], texts: &[String]) -> Result<(Vec<f64>, Vec<Stri
             let lh = r.f()? as f32;
             let ti = r.u()?;
             let _kids = r.u()?;
+            let letter_spacing = r.f()? as f32;
+            let nowrap = r.u()? != 0;
             texts_ctx.push(Some(Text {
                 text: texts.get(ti).cloned().unwrap_or_default(),
                 size,
                 weight,
                 line_height: if lh > 0.0 { lh } else { size * 1.3 },
+                letter_spacing,
+                nowrap,
             }));
             kids_of.push(Vec::new());
         } else {
@@ -227,6 +264,18 @@ pub fn layout_flat(nums: &[f64], texts: &[String]) -> Result<(Vec<f64>, Vec<Stri
         },
         |known, available, _node, ctx, _style| {
             let Some(t) = ctx else { return Size::ZERO };
+            if t.nowrap {
+                // One line: as wide as the text, never wider than the room.
+                let full = t.width(&t.text);
+                let room = match available.width {
+                    AvailableSpace::Definite(v) => v,
+                    _ => full,
+                };
+                return Size {
+                    width: known.width.unwrap_or(full.min(room).max(0.0)),
+                    height: t.line_height,
+                };
+            }
             let max_w = match known.width {
                 Some(v) => Some(v),
                 None => match available.width {
@@ -309,6 +358,13 @@ mod tests {
             out.extend_from_slice(&[0.0, 0.0]); // size / min / max unset
         }
         out.push(gap);
+        out.push(1.0); // flexShrink: the Taffy default
+        out.push(0.0); // alignSelf auto
+        out.push(0.0); // flexWrap nowrap
+        out.push(0.0); // aspectRatio auto
+        out.extend_from_slice(&[0.0, 0.0]); // flexBasis auto
+        out.push(gap); // rowGap
+        out.push(gap); // columnGap
     }
 
     #[test]
@@ -328,9 +384,9 @@ mod tests {
         nums.push(2.0);
         nums.push(3.0);
         node_nums(&mut nums, 1.0, 0.0, 0.0, 0.0, 0.0);
-        nums.extend_from_slice(&[12.0, 0.0, 16.0, 0.0, 0.0]);
+        nums.extend_from_slice(&[12.0, 0.0, 16.0, 0.0, 0.0, 0.0, 0.0]);
         node_nums(&mut nums, 1.0, 0.0, 0.0, 0.0, 0.0);
-        nums.extend_from_slice(&[12.0, 0.0, 16.0, 1.0, 0.0]);
+        nums.extend_from_slice(&[12.0, 0.0, 16.0, 1.0, 0.0, 0.0, 0.0]);
         let texts = vec!["Hello".to_string(), "World wide".to_string()];
 
         let j: shrike_common::json::Json = shrike_common::json::parse(&crate::layout::layout(json)).unwrap();
@@ -366,5 +422,75 @@ mod tests {
             at += cnt;
         }
         assert_eq!(lines.len(), 2);
+    }
+
+    /// Overwrite one style slot of the node that starts at `at` (the slot
+    /// layout: 0 kind .. 44 gap, 45 flexShrink, 46 alignSelf, 47 flexWrap,
+    /// 48 aspectRatio, 49/50 flexBasis, 51 rowGap, 52 columnGap).
+    fn set(out: &mut [f64], at: usize, slot: usize, v: f64) {
+        out[at + slot] = v;
+    }
+
+    #[test]
+    fn flat_passes_wrap_aspect_ratio_alignment_and_gaps() {
+        let json = r#"{"w":200,"h":120,"n":[
+            {"s":{"display":"flex","boxSizing":"border-box","position":"relative","flexDirection":"row","alignItems":"flex-start","flexWrap":"wrap","rowGap":6,"columnGap":10,"margin":[0,0,0,0],"padding":[0,0,0,0]},"c":[1,2,3]},
+            {"s":{"width":80,"aspectRatio":2,"flexShrink":0,"margin":[0,0,0,0],"padding":[0,0,0,0]},"c":[]},
+            {"s":{"width":80,"aspectRatio":2,"alignSelf":"flex-end","margin":[0,0,0,0],"padding":[0,0,0,0]},"c":[]},
+            {"s":{"width":80,"aspectRatio":2,"margin":[0,0,0,0],"padding":[0,0,0,0]},"c":[]}
+        ]}"#;
+        let mut nums = vec![200.0, 120.0, 4.0];
+        let root = nums.len();
+        node_nums(&mut nums, 0.0, 0.0, 0.0, 0.0, 0.0);
+        set(&mut nums, root, 47, 1.0); // flexWrap: wrap
+        set(&mut nums, root, 51, 6.0); // rowGap
+        set(&mut nums, root, 52, 10.0); // columnGap
+        nums.push(3.0);
+        nums.push(1.0);
+        nums.push(2.0);
+        nums.push(3.0);
+        for i in 0..3 {
+            let at = nums.len();
+            node_nums(&mut nums, 0.0, 0.0, 0.0, 0.0, 0.0);
+            nums[at + 32] = 1.0; // width: px
+            nums[at + 33] = 80.0;
+            set(&mut nums, at, 48, 2.0); // aspectRatio 2
+            nums.push(0.0); // children count
+            if i == 0 {
+                set(&mut nums, at, 45, 0.0); // flexShrink 0
+            }
+            if i == 1 {
+                set(&mut nums, at, 46, 2.0); // alignSelf: flex-end
+            }
+        }
+        let texts: Vec<String> = Vec::new();
+        let j: shrike_common::json::Json = shrike_common::json::parse(&crate::layout::layout(json)).unwrap();
+        let (flat, _) = layout_flat(&nums, &texts).unwrap();
+        assert_eq!(flat[0], 4.0);
+        let jb = match j.get("b") {
+            Some(shrike_common::json::Json::Array(a)) => a,
+            _ => panic!("no boxes"),
+        };
+        for i in 0..4 {
+            let row = match &jb[i] {
+                shrike_common::json::Json::Array(r) => r,
+                _ => panic!("box {i}"),
+            };
+            for k in 0..4 {
+                let want = row[k].as_f64().unwrap() as f32;
+                let got = flat[1 + i * 4 + k] as f32;
+                assert!((want - got).abs() < 0.02, "box {i} slot {k}: json {want} flat {got}");
+            }
+        }
+        // The layout really used the new slots: two boxes on the first row,
+        // the third wrapped below with the 6 px row gap, heights from the
+        // aspect ratio.
+        let bx = |i: usize| (flat[1 + i * 4] as f32, flat[2 + i * 4] as f32, flat[3 + i * 4] as f32, flat[4 + i * 4] as f32);
+        assert_eq!(bx(1), (0.0, 0.0, 80.0, 40.0));
+        // columnGap 10 between the two boxes of the first row, the third one
+        // wrapped below the first with rowGap 6.
+        assert_eq!((bx(2).0, bx(2).2, bx(2).3), (90.0, 80.0, 40.0));
+        assert_eq!((bx(3).0, bx(3).2, bx(3).3), (0.0, 80.0, 40.0));
+        assert_eq!(bx(3).1, bx(2).1 + 40.0 + 6.0);
     }
 }

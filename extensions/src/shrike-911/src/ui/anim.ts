@@ -8,9 +8,6 @@ import { currentScene } from "../app/selectors";
 // so entrance / sheet animations mutate these objects in place each frame.
 export const anim: { page: any; sheetDim: any; sheetCard: any } = { page: null, sheetDim: null, sheetCard: null };
 
-// Animations are ticked by the draw callback, which has no dt: the tweens
-// read the host clock themselves (`shrike.now()`).
-
 /** Focus highlight fade-in (0..1) of the focus id `id` (the draw callback ticks it). */
 export function focusGlow(id: string): number {
 	if (lastGlow && lastGlow !== id) shrike.anim.forget("911.glow:" + lastGlow);

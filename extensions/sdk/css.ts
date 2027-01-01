@@ -10,9 +10,16 @@
 // Declarations: every layout property the layout crate understands, the paint
 // properties the renderer draws (background-color, background:
 // linear-gradient(...), border, border-radius, color, font-size, font-weight,
-// text-align, line-height, opacity) and the shorthands margin, padding,
+// text-align, line-height, opacity), text layout (letter-spacing,
+// white-space: nowrap, text-overflow: ellipsis, max-lines), the draw-time
+// transform translateX()/translateY() and the shorthands margin, padding,
 // border, border-radius, background, gap and flex. color, font-size,
 // font-weight, text-align and line-height inherit.
+//
+// `registerCss(css, { strict: true })` makes the parser throw on anything it
+// cannot honour (an unknown property, an unsupported transform) instead of
+// skipping it: the extension's stylesheet fails on load rather than doing
+// nothing on the first frame.
 
 export type RGBA = [number, number, number, number];
 
@@ -158,8 +165,25 @@ export interface Computed {
 	fontSize: number;
 	fontWeight: number;
 	textAlign: string;
+	/** Resolved line box height in px (`fontSize * 1.3` unless set). */
 	lineHeight: number;
+	/** A `line-height` declaration in px (0 = `normal`), inherited as px. */
+	lineHeightPx: number;
 	opacity: number;
+	/** Extra advance after every character, px (CSS letter-spacing). */
+	letterSpacing: number;
+	/** "clip" | "ellipsis" */
+	textOverflow: string;
+	/** 0 = no limit (CSS max-lines). */
+	maxLines: number;
+	/** "normal" | "nowrap" */
+	whiteSpace: string;
+	/** Draw-time offset of `transform: translateX()/translateY()`, px. */
+	translateX: number;
+	translateY: number;
+	/** `overflow: scroll` offsets (the kit's `scrollX` / `scrollY`). */
+	scrollX: number;
+	scrollY: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -169,13 +193,79 @@ export interface Computed {
 const rules: Rule[] = [];
 let nextOrder = 0;
 
+/** Every longhand the cascade understands (shorthands expand into these). */
+const LONGHANDS = new Set([
+	"display",
+	"position",
+	"top",
+	"right",
+	"bottom",
+	"left",
+	"width",
+	"height",
+	"min-width",
+	"min-height",
+	"max-width",
+	"max-height",
+	"aspect-ratio",
+	"margin-top",
+	"margin-right",
+	"margin-bottom",
+	"margin-left",
+	"padding-top",
+	"padding-right",
+	"padding-bottom",
+	"padding-left",
+	"border-top-width",
+	"border-right-width",
+	"border-bottom-width",
+	"border-left-width",
+	"border-color",
+	"border-radius",
+	"background-color",
+	"background-image",
+	"color",
+	"font-size",
+	"font-weight",
+	"text-align",
+	"line-height",
+	"opacity",
+	"overflow",
+	"overflow-x",
+	"overflow-y",
+	"box-sizing",
+	"flex-direction",
+	"flex-wrap",
+	"justify-content",
+	"align-items",
+	"align-self",
+	"row-gap",
+	"column-gap",
+	"flex-grow",
+	"flex-shrink",
+	"flex-basis",
+	"letter-spacing",
+	"text-overflow",
+	"white-space",
+	"max-lines",
+	"transform",
+]);
+
+const SHORTHANDS = new Set(["margin", "padding", "border", "border-width", "border-radius", "background", "gap", "flex"]);
+
+export interface CssOptions {
+	/** Throw on a property, selector or value the engine cannot honour. */
+	strict?: boolean;
+}
+
 /** Parse a stylesheet and add its rules to the registry. */
-export function registerCss(css: string): void {
-	for (const rule of parseCss(css)) rules.push(rule);
+export function registerCss(css: string, options: CssOptions = {}): void {
+	for (const rule of parseCss(css, options)) rules.push(rule);
 }
 
 /** Parse a stylesheet into rules (also used by tests). */
-export function parseCss(css: string): Rule[] {
+export function parseCss(css: string, options: CssOptions = {}): Rule[] {
+	const strict = options.strict === true;
 	const out: Rule[] = [];
 	const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
 	let i = 0;
@@ -187,16 +277,47 @@ export function parseCss(css: string): Rule[] {
 		if (close < 0) break;
 		const body = text.slice(open + 1, close);
 		i = close + 1;
-		if (!prelude || prelude.startsWith("@")) continue; // @media, @keyframes, ...
+		if (!prelude || prelude.startsWith("@")) {
+			// @media, @keyframes, ... are not supported: a strict sheet may
+			// not rely on them.
+			if (strict && prelude && !prelude.startsWith("@charset")) throw new Error("css: unsupported at-rule '" + prelude + "'");
+			continue;
+		}
 		const selectors = parseSelectorList(prelude);
-		if (selectors.length === 0) continue;
+		if (selectors.length === 0) {
+			if (strict) throw new Error("css: unsupported selector '" + prelude + "'");
+			continue;
+		}
 		const decls = parseDecls(body);
+		if (strict) for (const d of decls) checkStrict(d, prelude);
 		if (decls.length === 0) continue;
 		let spec: [number, number, number] = [0, 0, 0];
 		for (const s of selectors) spec = maxSpec(spec, specificity(s));
 		out.push({ selectors, decls, order: nextOrder++, spec });
 	}
 	return out;
+}
+
+/** Strict mode: the property must be one the cascade applies, and a
+ * transform must be one the kit can draw (translateX / translateY). */
+function checkStrict(d: Decl, selector: string): void {
+	const where = " in '" + selector + "'";
+	if (!LONGHANDS.has(d.prop) && !SHORTHANDS.has(d.prop)) {
+		throw new Error("css: unsupported property '" + d.prop + "'" + where);
+	}
+	if (d.prop === "transform") {
+		const v = d.value.trim();
+		if (v === "none") return;
+		for (const part of v.split(/\s+/)) {
+			if (!/^translate[XY]\(-?[\d.]+(px)?\)$/.test(part)) {
+				throw new Error("css: unsupported transform '" + d.value + "'" + where);
+			}
+		}
+	}
+	if (d.prop === "overflow" || d.prop === "overflow-x" || d.prop === "overflow-y") {
+		const v = d.value.trim().toLowerCase();
+		if (v !== "visible" && v !== "hidden" && v !== "scroll") throw new Error("css: unsupported overflow '" + d.value + "'" + where);
+	}
 }
 
 function matchBrace(text: string, open: number): number {
@@ -485,12 +606,20 @@ function expand(prop: string, value: string, out: Map<string, string>): void {
 			if (color) out.set("border-color", color);
 			return;
 		}
-		case "border-width":
-		case "border-radius": {
+		case "border-width": {
+			// `border-width: 2px` / `1px 2px 3px 4px` -> border-<side>-width.
 			const t = splitWs(value);
 			if (t.length === 0) return;
 			const v = [t[0], t[1] ?? t[0], t[2] ?? t[0], t[3] ?? t[1] ?? t[0]];
-			for (let i = 0; i < 4; i++) out.set(`${prop}-${QUAD[i]}`, v[i]);
+			for (let i = 0; i < 4; i++) out.set(`border-${QUAD[i]}-width`, v[i]);
+			return;
+		}
+		case "border-radius": {
+			// One radius only (the renderer draws a uniform rounding): the
+			// first value wins.
+			const t = splitWs(value);
+			if (t.length === 0) return;
+			out.set("border-radius", t[0]);
 			return;
 		}
 		case "background": {
@@ -498,6 +627,25 @@ function expand(prop: string, value: string, out: Map<string, string>): void {
 			else out.set("background-color", value);
 			return;
 		}
+		// The kit's own axis shorthands, when they arrive through an inline
+		// style object (`paddingX: 24`): the stylesheet itself must use the
+		// standard longhands (strict mode rejects these names there).
+		case "padding-x":
+			out.set("padding-left", value);
+			out.set("padding-right", value);
+			return;
+		case "padding-y":
+			out.set("padding-top", value);
+			out.set("padding-bottom", value);
+			return;
+		case "margin-x":
+			out.set("margin-left", value);
+			out.set("margin-right", value);
+			return;
+		case "margin-y":
+			out.set("margin-top", value);
+			out.set("margin-bottom", value);
+			return;
 		case "gap": {
 			const t = splitWs(value);
 			if (t.length === 0) return;
@@ -594,8 +742,19 @@ function initial(parent: Computed | null): Computed {
 		fontSize: parent ? parent.fontSize : 16,
 		fontWeight: parent ? parent.fontWeight : 400,
 		textAlign: parent ? parent.textAlign : "left",
-		lineHeight: parent ? parent.lineHeight : 0,
+		lineHeight: 0,
+		// `normal` (no declaration) inherits as "normal" (the factor is applied
+		// to each element's own font size); an explicit length inherits as px.
+		lineHeightPx: parent ? parent.lineHeightPx : 0,
 		opacity: 1,
+		letterSpacing: 0,
+		textOverflow: "clip",
+		maxLines: 0,
+		whiteSpace: "normal",
+		translateX: 0,
+		translateY: 0,
+		scrollX: 0,
+		scrollY: 0,
 	};
 }
 
@@ -678,10 +837,10 @@ function apply(cs: Computed, prop: string, value: string): void {
 			break;
 		case "line-height": {
 			const v = value.trim().toLowerCase();
-			if (v === "normal") cs.lineHeight = 0;
-			else if (v.endsWith("%")) cs.lineHeight = (em * parseFloat(v)) / 100;
-			else if (/^-?\d*\.?\d+$/.test(v)) cs.lineHeight = em * parseFloat(v);
-			else cs.lineHeight = px(normLen(v, em));
+			if (v === "normal") cs.lineHeightPx = 0;
+			else if (v.endsWith("%")) cs.lineHeightPx = (em * parseFloat(v)) / 100;
+			else if (/^-?\d*\.?\d+$/.test(v)) cs.lineHeightPx = em * parseFloat(v);
+			else cs.lineHeightPx = px(normLen(v, em));
 			break;
 		}
 		case "opacity": {
@@ -693,9 +852,21 @@ function apply(cs: Computed, prop: string, value: string): void {
 		case "overflow-x":
 		case "overflow-y": {
 			const v = value.trim().toLowerCase();
-			cs.overflow = v === "visible" ? "visible" : "hidden";
+			cs.overflow = v === "visible" ? "visible" : v === "scroll" ? "scroll" : "hidden";
 			break;
 		}
+		case "scroll-x":
+			cs.scrollX = px(normLen(value, em));
+			break;
+		case "scroll-y":
+			cs.scrollY = px(normLen(value, em));
+			break;
+		case "translate-x":
+			cs.translateX = px(normLen(value, em));
+			break;
+		case "translate-y":
+			cs.translateY = px(normLen(value, em));
+			break;
 		case "box-sizing":
 			cs.boxSizing = value.trim().toLowerCase() === "border-box" ? "border-box" : "content-box";
 			break;
@@ -726,6 +897,37 @@ function apply(cs: Computed, prop: string, value: string): void {
 				const a = parseFloat(m[1]);
 				const b = m[2] ? parseFloat(m[2]) : 1;
 				cs.aspectRatio = b > 0 ? a / b : 0;
+			}
+			break;
+		}
+		case "letter-spacing": {
+			const v = value.trim().toLowerCase();
+			cs.letterSpacing = v === "normal" ? 0 : px(normLen(v, em));
+			break;
+		}
+		case "text-overflow":
+			cs.textOverflow = value.trim().toLowerCase() === "ellipsis" ? "ellipsis" : "clip";
+			break;
+		case "white-space":
+			cs.whiteSpace = value.trim().toLowerCase() === "nowrap" ? "nowrap" : "normal";
+			break;
+		case "max-lines": {
+			const n = parseInt(value.trim(), 10);
+			cs.maxLines = Number.isFinite(n) && n > 0 ? n : 0;
+			break;
+		}
+		case "transform": {
+			const v = value.trim();
+			if (v === "none") {
+				cs.translateX = 0;
+				cs.translateY = 0;
+				break;
+			}
+			for (const part of v.split(/\s+/)) {
+				const m = part.match(/^translate([XY])\((-?[\d.]+)(?:px)?\)$/);
+				if (!m) break;
+				if (m[1] === "X") cs.translateX = parseFloat(m[2]);
+				else cs.translateY = parseFloat(m[2]);
 			}
 			break;
 		}
@@ -778,8 +980,13 @@ export function computeStyle(el: ElLike, parent: Computed | null): Computed {
 	for (const [prop, value] of decls) if (prop === "font-size") apply(cs, prop, value);
 	for (const [prop, value] of decls) if (prop !== "font-size" && prop !== "line-height") apply(cs, prop, value);
 	for (const [prop, value] of decls) if (prop === "line-height") apply(cs, prop, value);
-	if (cs.lineHeight <= 0) cs.lineHeight = cs.fontSize * 1.3;
+	cs.lineHeight = cs.lineHeightPx > 0 ? cs.lineHeightPx : cs.fontSize * 1.3;
 	return cs;
+}
+
+/** How many rules are registered (0 = no stylesheet: the kit skips the cascade). */
+export function cssRuleCount(): number {
+	return rules.length;
 }
 
 /** Only the tests need this: forget every registered rule. */

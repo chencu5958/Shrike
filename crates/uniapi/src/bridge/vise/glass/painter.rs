@@ -75,7 +75,8 @@ pub(super) fn draw(host: &ViseHost, atlas: &GameAtlas, rt: i32, cmds: &[DrawCmd]
                 align,
                 weight,
                 max_width,
-            } => painter.text(*x, *y, text, *size_px, *color, *align, *weight, *max_width),
+                letter_spacing,
+            } => painter.text(*x, *y, text, *size_px, *color, *align, *weight, *max_width, *letter_spacing),
             DrawCmd::PushClip { x, y, w, h } => painter.push_clip(*x, *y, *w, *h),
             DrawCmd::PopClip => painter.clip = None,
             // Pixel canvases are an overlay feature (uploaded RGBA8); the
@@ -312,6 +313,7 @@ impl<'a> Painter<'a> {
         align: i32,
         weight: i32,
         max_width: f32,
+        letter_spacing: f32,
     ) {
         if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
             return;
@@ -322,11 +324,13 @@ impl<'a> Painter<'a> {
             return;
         };
         let scale = size_px / font.size.max(1) as f32;
+        // One character's step: its glyph advance plus the letter spacing.
         let advance_of = |code: u32| -> f32 {
-            match font.glyphs.binary_search_by_key(&code, |g| g.code) {
+            let adv = match font.glyphs.binary_search_by_key(&code, |g| g.code) {
                 Ok(i) => font.glyphs[i].advance as f32 * scale,
                 Err(_) => 0.0,
-            }
+            };
+            adv + letter_spacing
         };
         // Cut the text to max_width with a trailing ellipsis when asked.
         let mut shown: Vec<char> = text.chars().collect();
@@ -381,7 +385,7 @@ impl<'a> Painter<'a> {
                     uv,
                 );
             }
-            pen += g.advance as f32 * scale;
+            pen += g.advance as f32 * scale + letter_spacing;
         }
     }
 }

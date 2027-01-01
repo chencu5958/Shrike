@@ -64,7 +64,8 @@ impl<'a> Raster<'a> {
                     align,
                     weight,
                     max_width,
-                } => self.text(*x, *y, text, *size_px, *color, *align, *weight, *max_width),
+                    letter_spacing,
+                } => self.text(*x, *y, text, *size_px, *color, *align, *weight, *max_width, *letter_spacing),
                 DrawCmd::PushClip { x, y, w, h } => {
                     let next = [*x, *y, *w, *h];
                     let r = match self.clip.last() {
@@ -216,7 +217,18 @@ impl<'a> Raster<'a> {
                 let a0 = lx1.max(sx0);
                 let a1 = rx0.min(sx1);
                 if a1 > a0 {
-                    self.fill_span(py, a0, a1, color);
+                    // The span is only the part of the row the box covers: a
+                    // pill (r = h / 2) has no straight rows at all, and the
+                    // rows just above / below it must not get the middle
+                    // filled (that left a notch at the top and bottom edge).
+                    let cy = (y1.min(fy + 1.0) - y.max(fy)).clamp(0.0, 1.0);
+                    if cy >= 1.0 {
+                        self.fill_span(py, a0, a1, color);
+                    } else if cy > 0.0 {
+                        for px in a0..a1 {
+                            self.blend(px, py, color, cy);
+                        }
+                    }
                 }
             } else {
                 // Straight row: exact area coverage on the two edge columns,
@@ -493,12 +505,14 @@ impl<'a> Raster<'a> {
         align: i32,
         weight: i32,
         max_width: f32,
+        letter_spacing: f32,
     ) {
         if text.is_empty() || !size_px.is_finite() || size_px <= 0.0 {
             return;
         }
         let style = font::Style::from_weight(weight);
-        let advance = |code: u32| -> f32 { font::advance(style, code, size_px) };
+        // One character's step: its glyph advance plus the letter spacing.
+        let advance = |code: u32| -> f32 { font::advance(style, code, size_px) + letter_spacing };
         // Cut to max_width with a trailing ellipsis when asked.
         let mut shown: Vec<char> = text.chars().collect();
         if max_width > 0.0 {

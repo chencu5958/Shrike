@@ -279,6 +279,8 @@ declare const shrike: {
 		 * name under the package's `textures/media/`. The file is decoded once
 		 * per change into the display's image list under `id` (longest side
 		 * `maxSide`, 512 by default), then drawn like a video frame.
+		 * Returns false (and draws nothing) when the file is not found or
+		 * cannot be decoded.
 		 */
 		picture(
 			id: string,
@@ -289,7 +291,7 @@ declare const shrike: {
 			h: number,
 			alpha?: number,
 			maxSide?: number,
-		): void;
+		): boolean;
 		/**
 		 * Lay out a tree with the layout crate (Taffy) and the font metrics,
 		 * in JSON: `{ w, h, n: [{ s: style, c: [child] } | { s, t, fs, fw, lh }] }`
@@ -311,9 +313,12 @@ declare const shrike: {
 		 * `x1 y1 x2 y2 r g b a thickness`, 3 gradient `x y w h r0 g0 b0 a0 r1
 		 * g1 b1 a1 dir rounding`, 4 clip `x y w h`, 5 unclip, 6 text `x y size
 		 * r g b a align weight`, 7 textMax `x y size r g b a align weight
-		 * maxWidth`), `texts` the strings for the text ops in order. Same
-		 * result as the individual calls with one FFI call and one lock; the
-		 * UI kit draws a frame through it.
+		 * maxWidth`, 8 picture `x y w h alpha maxSide textIndex textIndex+1`
+		 * (a picture file decoded into the frame's image list under the id
+		 * text 0, from the path text 1), 9 textSpaced `x y size r g b a align
+		 * weight maxWidth letterSpacing`), `texts` the strings for the text
+		 * ops in order. Same result as the individual calls with one FFI call
+		 * and one lock; the UI kit draws a frame through it.
 		 */
 		batch(nums: number[], texts: string[]): void;
 	};

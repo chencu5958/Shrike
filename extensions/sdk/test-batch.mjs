@@ -30,6 +30,16 @@ export function decodeBatch(nums, texts, ui) {
 		} else if (c === 7) {
 			ui.textMax(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9]);
 			i += 10;
+		} else if (c === 8) {
+			// 8: picture (x y w h alpha maxSide + next two texts: id, file).
+			const id = t[k++];
+			const file = t[k++];
+			if (ui.picture) ui.picture(id || "", file || "", nums[i], nums[i + 1], nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5]);
+			i += 6;
+		} else if (c === 9) {
+			// 9: text with letter spacing (maxWidth, letterSpacing + next text).
+			ui.textMax(nums[i], nums[i + 1], t[k++] || "", nums[i + 2], nums[i + 3], nums[i + 4], nums[i + 5], nums[i + 6], nums[i + 7], nums[i + 8], nums[i + 9], nums[i + 10]);
+			i += 11;
 		} else {
 			return;
 		}

@@ -1014,8 +1014,9 @@ fn ops_json(frame: &UiFrame) -> String {
                 align,
                 weight,
                 max_width,
+                letter_spacing,
             } => format!(
-                "{{\"op\":\"text\",\"x\":{x},\"y\":{y},\"text\":{},\"size\":{size_px},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"align\":{align},\"weight\":{weight},\"max\":{max_width}}}",
+                "{{\"op\":\"text\",\"x\":{x},\"y\":{y},\"text\":{},\"size\":{size_px},\"r\":{},\"g\":{},\"b\":{},\"a\":{},\"align\":{align},\"weight\":{weight},\"max\":{max_width},\"ls\":{letter_spacing}}}",
                 json_str(text),
                 color.r,
                 color.g,
