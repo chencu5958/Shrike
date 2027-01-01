@@ -27,14 +27,10 @@ use shrike_common::json::Json;
 /// The unit roles the display draws (initial of the badge, colour).
 pub const ROLES: [&str; 9] = ["patrol", "swat", "air", "ems", "fire", "k9", "tow", "boat", "tank"];
 
-/// The services a 911 call can be routed to: key, the unit it sends (role,
-/// name, ETA in seconds). The unit reaches the scene six seconds after the
-/// ETA (`total = eta + 6`), 240 m away — the same figures the app drew.
-pub const SERVICES: [(&str, &str, &str, f64); 3] = [
-    ("police", "patrol", "Patrol 12", 18.0),
-    ("fire", "fire", "Fire 2", 24.0),
-    ("ems", "ems", "EMS 5", 21.0),
-];
+/// The services a 911 call can be routed to: key and the role of the unit it
+/// sends. The unit itself is sent through [`Dispatch::send`] like every
+/// other dispatch, so a game host spawns the real vehicle for it.
+pub const SERVICES: [(&str, &str); 3] = [("police", "patrol"), ("fire", "fire"), ("ems", "ems")];
 
 /// The switches: key and default. The app shows the labels; the core owns
 /// the values and answers with them. The defaults are the old Shrike 2.x
@@ -622,23 +618,14 @@ impl Dispatch {
         if self.call.state != CallState::Menu {
             return false;
         }
-        let Some(&(key, role, name, eta)) = SERVICES.iter().find(|s| s.0 == service) else {
+        let Some(&(key, role)) = SERVICES.iter().find(|s| s.0 == service) else {
             return false;
         };
-        let water_redirect = role == "patrol"
-            && self.scenes.first().map(|s| s.water).unwrap_or(false)
-            && self.setting("coast_guard");
-        let id = if water_redirect {
-            self.send(0, "boat").0
-        } else {
-            let id = self.next_id;
-            self.next_id += 1;
-            let unit = unit(id, role, name, Status::Enroute, eta, eta + 6.0, 240.0);
-            if let Some(scene) = self.scenes.first_mut() {
-                scene.units.push(unit);
-            }
-            id
-        };
+        // The service's unit goes through `send` like a dispatched one: with
+        // a game host it is a real vehicle, without one it is a timer unit.
+        // `send` also turns a patrol sent to a water scene into the coast
+        // guard boat when that switch is on.
+        let id = self.send(0, role).0;
         if !self.scenes.is_empty() {
             self.refresh_tiers();
             self.escalate(0);
@@ -770,7 +757,7 @@ impl Dispatch {
             let target = host.target(sid);
             let mut gone: Vec<u32> = Vec::new();
             let mut arrived: Vec<u32> = Vec::new();
-            for unit in &scene.units {
+            for unit in &mut scene.units {
                 let Some(entity) = unit.entity else {
                     continue;
                 };
@@ -786,7 +773,14 @@ impl Dispatch {
                 }
                 if unit.status == Status::Enroute {
                     if let (Some(pos), Some(t)) = (host.unit_position(entity), target) {
-                        if distance(pos, t) <= ARRIVE_M {
+                        let d = distance(pos, t);
+                        // The distance on the screen is the real one while the
+                        // host knows where the unit is (model units keep 240).
+                        if (unit.dist - f64::from(d)).abs() >= 0.5 {
+                            unit.dist = f64::from(d);
+                            changed = true;
+                        }
+                        if d <= ARRIVE_M {
                             arrived.push(unit.id);
                         }
                     }
@@ -800,6 +794,7 @@ impl Dispatch {
             for unit in &mut scene.units {
                 if arrived.contains(&unit.id) && unit.status == Status::Enroute {
                     unit.eta = 0.0;
+                    unit.dist = 0.0;
                     unit.status = Status::OnScene;
                     arrived_here = true;
                 }
@@ -1097,6 +1092,22 @@ impl Dispatch {
             changed |= self.escalate(index);
         }
         changed |= self.respond_wanted();
+        // A sent call is about the unit it sent: when that unit is gone (the
+        // scene resolved, or the game lost it), the call ends with it.
+        if self.call.state == CallState::Sent
+            && !self.call.unit.map_or(false, |id| {
+                self.scenes
+                    .iter()
+                    .any(|scene| scene.units.iter().any(|u| u.id == id))
+            })
+        {
+            self.call = Call {
+                state: CallState::Idle,
+                service: None,
+                unit: None,
+            };
+            changed = true;
+        }
         changed
     }
 
@@ -1237,16 +1248,44 @@ mod tests {
         assert_eq!(d.call().service, Some("fire"));
         let id = d.call().unit.unwrap();
         let sent = d.scene("self").unwrap().units.iter().find(|u| u.id == id).expect("the unit is on the caller's scene");
-        assert_eq!(sent.name, "Fire 2");
+        assert_eq!(sent.name, "Fire 3");
         assert_eq!(sent.role, "fire");
         assert_eq!(sent.status, Status::Enroute);
-        assert_eq!(sent.eta, 24.0);
-        assert_eq!(sent.total, 30.0);
+        assert_eq!(sent.eta, 18.0);
+        assert_eq!(sent.total, 24.0);
         assert!(d.hangup());
         assert_eq!(d.call().state, CallState::Idle);
         assert_eq!(d.call().service, None);
         assert_eq!(d.call().unit, None);
         assert!(!d.hangup(), "already idle");
+    }
+
+    #[test]
+    fn a_sent_call_ends_when_the_response_resolves() {
+        let mut d = demo();
+        assert!(d.dial());
+        assert!(d.choose("police"));
+        assert_eq!(d.call().state, CallState::Sent);
+        assert!(d.report(Incident::Cleared, "self"));
+        run(&mut d, 60);
+        assert!(d.scene("self").unwrap().units.is_empty());
+        assert_eq!(d.call().state, CallState::Idle);
+        assert_eq!(d.call().service, None);
+        assert_eq!(d.call().unit, None);
+    }
+
+    #[test]
+    fn a_call_ends_when_the_game_lost_its_unit() {
+        let (mut d, fake) = hosted();
+        assert!(d.report(Incident::Cleared, "self"));
+        assert!(d.dial());
+        assert!(d.choose("police"));
+        assert_eq!(d.call().state, CallState::Sent);
+        let entity = *fake.borrow().positions.keys().next().unwrap();
+        fake.borrow_mut().states.insert(entity, 2);
+        d.advance(1.0);
+        assert!(d.scene("self").unwrap().units.iter().all(|u| u.entity != Some(entity)));
+        assert_eq!(d.call().state, CallState::Idle);
     }
 
     #[test]
@@ -1322,6 +1361,39 @@ mod tests {
     }
 
     #[test]
+    fn a_911_call_spawns_its_unit_through_the_host() {
+        let (mut d, fake) = hosted();
+        let before = fake.borrow().spawns.len();
+        assert!(d.dial());
+        assert!(d.choose("police"));
+        let id = d.call().unit.unwrap();
+        let u = d
+            .scene("self")
+            .unwrap()
+            .units
+            .iter()
+            .find(|u| u.id == id)
+            .expect("the sent unit is on the caller's scene");
+        assert_eq!(u.role, "patrol");
+        assert_eq!(u.name, "Patrol 13");
+        assert!(u.entity.is_some(), "the game host spawned the vehicle for the call");
+        assert_eq!(fake.borrow().spawns.len(), before + 1);
+        let (kind, scene, _) = fake.borrow().spawns[before];
+        assert_eq!((kind, scene), (0, 0), "a patrol, on the caller's scene");
+
+        // A service whose unit the game refuses leaves no timer unit behind.
+        let mut d = demo();
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(Fake::default()));
+        fake.borrow_mut().fail_spawn = true;
+        d.set_host(Some(Box::new(FakeHost(fake.clone()))));
+        let ems_before = d.scene("self").unwrap().units.iter().filter(|u| u.role == "ems").count();
+        assert!(d.dial());
+        assert!(d.choose("ems"));
+        let ems_after = d.scene("self").unwrap().units.iter().filter(|u| u.role == "ems").count();
+        assert_eq!(ems_after, ems_before, "no ems unit is added when the spawn is refused");
+    }
+
+    #[test]
     fn the_json_snapshot_carries_the_whole_state() {
         let mut d = demo();
         d.dial();
@@ -1341,8 +1413,8 @@ mod tests {
             _ => None,
         }).unwrap();
         let sent = units.iter().find(|u| u.get("id").and_then(Json::as_str) == Some(unit.as_str())).expect("unit id in scenes");
-        assert_eq!(sent.get("name").and_then(Json::as_str), Some("Patrol 12"));
-        assert_eq!(sent.get("eta").and_then(Json::as_f64), Some(18.0));
+        assert_eq!(sent.get("name").and_then(Json::as_str), Some("Patrol 13"));
+        assert_eq!(sent.get("eta").and_then(Json::as_f64), Some(16.0));
         assert_eq!(v.get("settings").and_then(|s| s.get("wanted")).and_then(|b| match b {
             Json::Bool(b) => Some(*b),
             _ => None,
@@ -1783,6 +1855,7 @@ mod tests {
         let u = unit_named(&d, "wp", "Patrol 13").unwrap();
         assert_eq!(u.status, Status::Enroute);
         assert_eq!(u.eta, 16.0);
+        assert!((u.dist - 500.0).abs() < 1.0, "the distance on screen is the real one: {}", u.dist);
 
         // The host reports it at the waypoint: on scene.
         fake.borrow_mut().positions.insert(entity, [1000.0, 0.0, 0.0]);

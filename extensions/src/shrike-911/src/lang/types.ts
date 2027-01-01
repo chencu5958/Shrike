@@ -41,6 +41,7 @@ export interface Dict {
 	// Actions (toasts and notes)
 	dispatched: (name: string) => string;
 	calling: string;
+	ringingSub: string;
 	serviceDispatched: (label: string, unit: string, eta: number) => string;
 	callEnded: string;
 	updated: (label: string, on: boolean) => string;
@@ -65,6 +66,8 @@ export interface Dict {
 	// Unit list
 	emptyTitle: string;
 	emptySub: string;
+	noScene: string;
+	noSceneSub: string;
 
 	// About sheet
 	aboutAuthor: string;
@@ -124,4 +127,5 @@ export interface Dict {
 	hintClose: string;
 	hintScene: string;
 	hintPage: string;
+	hintCancel: string;
 }

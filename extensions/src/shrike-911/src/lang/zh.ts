@@ -50,6 +50,7 @@ export const ZH: Dict = {
 
 	dispatched: (name) => "已派出 " + name + " · 在途 16 s",
 	calling: "正在呼叫 911…",
+	ringingSub: "正在接通调度中心",
 	serviceDispatched: (label, unit, eta) => "已派出 " + label + " " + unit + " · 在途 " + eta + " s",
 	callEnded: "已结束通话",
 	updated: (label, on) => "已更新 · " + (on ? "开启" : "关闭") + " " + label,
@@ -72,6 +73,8 @@ export const ZH: Dict = {
 
 	emptyTitle: "待命中",
 	emptySub: "暂无单位出动",
+	noScene: "暂无警情",
+	noSceneSub: "拨打 911 或在下方派遣",
 
 	aboutAuthor: "作者",
 	aboutLicense: "许可",
@@ -125,4 +128,5 @@ export const ZH: Dict = {
 	hintClose: "Enter 关闭",
 	hintScene: "← → 切换场景 · ↑ ↓ 选择 · Enter 确认",
 	hintPage: "← → 切换页面 · ↑ ↓ 选择 · Enter 确认",
+	hintCancel: "Backspace 取消",
 };

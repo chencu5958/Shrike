@@ -224,9 +224,9 @@ mod tests {
             .iter()
             .find(|u| u.get("id").and_then(Json::as_str) == Some(unit.as_str()))
             .expect("the sent unit is on the caller's scene");
-        assert_eq!(sent.get("name").and_then(Json::as_str), Some("EMS 5"));
+        assert_eq!(sent.get("name").and_then(Json::as_str), Some("EMS 1"));
         assert_eq!(sent.get("status").and_then(Json::as_str), Some("enroute"));
-        assert_eq!(sent.get("eta").and_then(Json::as_f64), Some(21.0));
+        assert_eq!(sent.get("eta").and_then(Json::as_f64), Some(15.0));
 
         let v = json::parse(&reply(&mut m, "hangup", "[]")).unwrap();
         assert_eq!(field(&v, &["call", "state"]).and_then(Json::as_str), Some("idle"));

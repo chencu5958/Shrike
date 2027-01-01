@@ -50,6 +50,7 @@ export const ES: Dict = {
 
 	dispatched: (name) => "Enviado " + name + " · 16 s en camino",
 	calling: "Llamando al 911…",
+	ringingSub: "Conectando con el centro de despacho",
 	serviceDispatched: (label, unit, eta) => "Enviado " + label + " " + unit + " · " + eta + " s en camino",
 	callEnded: "Llamada finalizada",
 	updated: (label, on) => "Actualizado · " + label + (on ? " activado" : " desactivado"),
@@ -72,6 +73,8 @@ export const ES: Dict = {
 
 	emptyTitle: "En espera",
 	emptySub: "Ninguna unidad enviada",
+	noScene: "Sin escena activa",
+	noSceneSub: "Llama al 911 o despacha abajo",
 
 	aboutAuthor: "Autor",
 	aboutLicense: "Licencia",
@@ -126,4 +129,5 @@ export const ES: Dict = {
 	hintClose: "Enter: cerrar",
 	hintScene: "← → escena · ↑ ↓ seleccionar · Enter confirmar",
 	hintPage: "← → página · ↑ ↓ seleccionar · Enter confirmar",
+	hintCancel: "Retroceso: cancelar",
 };
