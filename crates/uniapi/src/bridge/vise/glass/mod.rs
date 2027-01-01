@@ -81,14 +81,22 @@ fn micros(d: Duration) -> u32 {
 /// After this many frames in a row went over the raster budget the next one
 /// is uploaded anyway: a slow raster is better than a screen that never moves.
 const MAX_BUDGET_SKIPS: u32 = 3;
-/// Minimum time between two screen-picture uploads. Every upload has the game
-/// make a fresh texture from its heap and frees the previous one while the
-/// render thread may still be drawing with it; an animated screen pushed that
-/// swap out to once per tick and the game crashed (0xC0000005) under frame
-/// generation. 24 ms still halves the churn against 60 uploads a second
-/// while keeping 30 fps video free of phase-lock judder (a 33 ms window
-/// against a 33.3 ms frame drops a frame every few seconds).
-const MIN_UPLOAD_INTERVAL: Duration = Duration::from_millis(24);
+/// Minimum time between two screen-picture uploads.
+///
+/// OFF by default: the glass uploads every frame the tick asks for (up to 60
+/// a second). It used to be 24 ms (~41 fps) because every upload made the
+/// game create a fresh texture from its heap and free the previous one while
+/// the render thread could still be drawing with it (the game crashed
+/// 0xC0000005 under frame generation). The upload now takes the in-place
+/// path (`picture_gpu_try_update` -> `gpu_update_texture`: one memcpy into
+/// the upload buffer and one copy command on the game's queue; the texture is
+/// reused and the host skips the copy while the previous one is still on the
+/// GPU), so there is no texture churn to pace. The old 24 ms window only
+/// cost animation frames: a 240 ms entrance got about 10 of them, and every
+/// dropped frame made the next one land on a different phase. Kept as a knob
+/// (`with_upload_interval`) for tests and for tuning; if texture churn ever
+/// comes back, set it to 16-24 ms here.
+const MIN_UPLOAD_INTERVAL: Duration = Duration::ZERO;
 /// Counts of the last frame drawn on the glass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlassStats {

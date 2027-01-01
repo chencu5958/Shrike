@@ -520,8 +520,9 @@ fn the_phone_target_is_bound_on_the_first_frame_and_restored_on_close() {
     );
 }
 
-/// Animated screens changed their whole picture every tick; the upload rate
-/// is capped so the game's texture churn stays survivable.
+/// The upload interval is a knob, off by default (`MIN_UPLOAD_INTERVAL` is
+/// zero, the glass uploads every changed frame); when it is set, changed
+/// frames inside the interval are held back until the next slot.
 #[test]
 fn animated_frames_upload_at_most_once_per_interval() {
     let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,6 +531,7 @@ fn animated_frames_upload_at_most_once_per_interval() {
     let uploads = std::sync::Arc::new(AtomicU32::new(0));
     let seen = uploads.clone();
     let mut d = PhoneDisplay::new()
+        .with_upload_interval(Duration::from_millis(24))
         .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
             seen.fetch_add(1, Ordering::SeqCst);
             Some(0x7777)
@@ -570,6 +572,47 @@ fn animated_frames_upload_at_most_once_per_interval() {
     );
     assert!(d.tick(&vh, 1.0, true, &glass));
     assert_eq!(uploads.load(Ordering::SeqCst), 2, "the next slot uploads");
+}
+
+/// The default is no interval: a screen that changes every tick is uploaded
+/// on every tick (60 fps when the game ticks 60 times a second).
+#[test]
+fn changed_frames_upload_every_tick_by_default() {
+    let _one_at_a_time = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(MIN_UPLOAD_INTERVAL, Duration::ZERO);
+    let h = host();
+    let vh = unsafe { ViseHost::from_raw(&h) }.unwrap();
+    let uploads = std::sync::Arc::new(AtomicU32::new(0));
+    let seen = uploads.clone();
+    let mut d = PhoneDisplay::new()
+        .with_picture(move |_name: &str, _w: u32, _h: u32, _: &[u8]| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(0x7777)
+        })
+        .with_raster_budget(Duration::from_secs(60));
+    let glass = shared();
+    glass
+        .lock()
+        .unwrap()
+        .rect(0.0, 0.0, GLASS_W as f32, GLASS_H as f32, Color::rgba(0.1, 0.2, 0.3, 1.0), 0.0);
+    assert!(d.tick(&vh, 1.0, true, &glass));
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    for i in 0..3 {
+        glass.lock().unwrap().rect(
+            10.0 + i as f32 * 5.0,
+            10.0,
+            20.0,
+            20.0,
+            Color::rgba(1.0, 0.0, 0.0, 1.0),
+            4.0,
+        );
+        assert!(d.tick(&vh, 1.0, true, &glass));
+    }
+    assert_eq!(
+        uploads.load(Ordering::SeqCst),
+        4,
+        "every changed frame goes up, no interval"
+    );
 }
 
 #[test]
