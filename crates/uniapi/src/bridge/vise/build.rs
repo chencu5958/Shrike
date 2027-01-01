@@ -8,11 +8,18 @@
 //! Layout (one VISE package, see `packages/shrike/vise.mod.json`):
 //!
 //! ```text
-//! packages/shrike/
+//! packages/shrike/               the VISE package (never grows)
 //!   vise.mod.json
+//!   shrike.ini                   trust list; `root = ../../shrike` names the data root
 //!   plugins/shrike_core.asi      this crate's cdylib (target/release/uniapi.dll)
-//!   extensions/*.js              compiled TypeScript bundles (QuickJS)
+//! shrike/                        the data root named by `root =`
+//!   extensions/                  compiled TypeScript bundles (QuickJS)
+//!   modules/                     SRK module folders
+//!   textures/media/              big files, fonts, cache
 //! ```
+//!
+//! Without the `root =` line the package folder is the data root (the layout
+//! of the dev checkout).
 
 use super::plugin;
 use super::{PluginMeta, ViseHostApiV1, VisePluginInfoV1, entry};

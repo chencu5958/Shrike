@@ -34,11 +34,13 @@ impl<H: Host> Engine<H> {
     /// Windows maps anything, and refuses what it does not trust with a log
     /// line and an error toast that stays at least 10 seconds.
     ///
-    /// Returns how many modules this call loaded; a module that is already
-    /// loaded is skipped (never reloaded: a frame it presented may still be
-    /// on screen). A bad module is not fatal to the others.
+    /// Returns how many modules this call loaded or reloaded; a module that is
+    /// already loaded and unchanged is skipped, one whose folder now names
+    /// another binary is reloaded in place (a new instance; the old DLL stays
+    /// mapped). A bad module is not fatal to the others.
     pub fn load_srk_modules(&mut self, dir: &Path) -> usize {
-        let allowed = manifest::read_trusted(dir.parent().map(|p| p.join("shrike.ini")).as_deref());
+        let ini = self.ini_path.clone().or_else(|| dir.parent().map(|p| p.join("shrike.ini")));
+        let allowed = manifest::read_trusted(ini.as_deref());
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) => {
@@ -82,17 +84,52 @@ impl<H: Host> Engine<H> {
             .to_string();
         let loaded = self.srk.with(|reg| reg.loaded_sha(&name)).flatten();
         if let Some(sha) = loaded {
-            // Already in the process. Say so once when the folder now names
-            // another binary: a module is never swapped under a live frame.
-            let now = manifest::audit(folder, allowed).map(|a| a.sha256).ok();
-            if now.as_deref().is_some_and(|n| n != sha) {
-                self.log(format!(
-                    "srk: module {name} changed on disk ({} -> {}); restart to load the new one",
-                    &sha[..16],
-                    &now.unwrap_or_default()[..16]
-                ));
+            // Already in the process. When the folder now names another
+            // binary (a rebuild, packed under a new file name) the new build
+            // replaces the old instance; the old DLL stays mapped — it is
+            // never unloaded, a frame it presented may still be on screen
+            // and a thread of its own may still be running — and only its
+            // instance is destroyed. Anything the audit or the load refuses
+            // keeps the old instance.
+            if !folder.join("srk.json").is_file() {
+                return Ok(false);
             }
-            return Ok(false);
+            let failed = |engine: &mut Self, why: &str| {
+                engine.log(format!(
+                    "srk: module {name} reload failed: {why} (keeping sha256 {})",
+                    &sha[..16]
+                ));
+            };
+            let audit = match manifest::audit(folder, allowed) {
+                Ok(audit) => audit,
+                Err(why) => {
+                    failed(self, &why);
+                    return Ok(false);
+                }
+            };
+            if audit.sha256 == sha {
+                return Ok(false);
+            }
+            let module = match DllModule::load(&audit) {
+                Ok(module) => module,
+                Err(why) => {
+                    failed(self, &why);
+                    return Ok(false);
+                }
+            };
+            let id = audit.manifest.id.clone();
+            let dll = audit.manifest.dll.clone();
+            let new_sha = audit.sha256.clone();
+            let byline = audit.manifest.byline();
+            if !self.srk.with(|reg| reg.replace(Box::new(module))).unwrap_or(false) {
+                failed(self, "it is no longer loaded");
+                return Ok(false);
+            }
+            self.log(format!(
+                "srk: module {id} reloaded ({dll}, sha256 {}{byline})",
+                &new_sha[..16]
+            ));
+            return Ok(true);
         }
         let audit = manifest::audit(folder, allowed)?;
         let module = DllModule::load(&audit)?;

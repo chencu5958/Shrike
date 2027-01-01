@@ -714,6 +714,11 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
 
     // Package layout: <pkg>/plugins/<asi> -> <pkg>/extensions/*.js.
     // Flat layout: <plugins>/<asi> -> <plugins>/extensions/*.js.
+    // A `root =` line in the package's shrike.ini keeps that ini in the
+    // package while the extensions, modules and media live in another folder.
+    if let Some(layout) = paths::layout() {
+        engine.set_ini_path(&layout.ini);
+    }
     if let Some(dir) = paths::extensions_dir() {
         // The embedded face carries ASCII only; the CJK glyphs come from a
         // subset the package ships in its asset tier (textures/media/fonts),

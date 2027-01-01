@@ -505,3 +505,40 @@ fn a_module_that_reads_held_keys_makes_its_app_take_every_keyboard_key() {
     assert!(!all);
     assert_eq!(keys, vec![0x0D, 0x25, 0x26, 0x27, 0x28]);
 }
+
+#[test]
+fn a_module_folder_change_is_reloaded_in_place_while_the_game_runs() {
+    let root = std::env::temp_dir().join(format!("shrike-srk-hot-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ext = root.join("extensions");
+    let modules = root.join("modules");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::create_dir_all(&modules).unwrap();
+    write_package(&ext, "probe", r#"shrike.log("probe");"#);
+    let mut engine = Engine::new(TestHost::new());
+    assert_eq!(engine.load_extensions_dir(&ext), 1);
+    engine.tick(0.1);
+    let start = engine.take_events().join("\n");
+    assert!(!start.contains("modules changed on disk"), "{start}");
+
+    // A module folder appears while the game runs: the watcher (its own
+    // thread) sees it and the tick reloads the modules — the folder is
+    // refused (no manifest), the reload itself ran and the extensions were
+    // not reloaded with it.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let late = modules.join("late");
+    std::fs::create_dir_all(&late).unwrap();
+    std::fs::write(late.join("srk.json"), "{}").unwrap();
+    let mut all = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && !all.contains("srk: modules changed on disk - reloading") {
+        engine.tick(0.5);
+        all.push_str(&engine.take_events().join("\n"));
+        all.push('\n');
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(all.contains("srk: modules changed on disk - reloading"), "{all}");
+    assert!(all.contains("srk: module late refused"), "{all}");
+    assert!(!all.contains("extensions changed on disk"), "{all}");
+    let _ = std::fs::remove_dir_all(&root);
+}

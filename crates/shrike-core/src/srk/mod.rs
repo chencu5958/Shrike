@@ -270,6 +270,27 @@ impl SrkRegistry {
         true
     }
 
+    /// Put `module` in place of the loaded module with the same id (a hot
+    /// reload): the old instance is dropped first — its `destroy` runs — and
+    /// the new one takes its entry; the frame and the image id stay, so a
+    /// picture the old build presented is still drawn until the new one
+    /// presents its own. A module that was disabled after a fault is enabled
+    /// again. False (and nothing changed) when no module with that id is
+    /// loaded.
+    pub fn replace(&mut self, module: Box<dyn SrkModule>) -> bool {
+        let id = module.id();
+        if id.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.module.id() == id) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut entry.module, module);
+        drop(old);
+        entry.fault = None;
+        true
+    }
+
     pub fn ids(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.module.id().to_string()).collect()
     }
@@ -1214,6 +1235,28 @@ mod tests {
                 .any(|l| l.contains("module bad disabled") && l.contains("tick() panicked")),
             "{logs:?}"
         );
+    }
+
+    #[test]
+    fn replacing_a_module_swaps_the_instance_and_lifts_its_fault() {
+        let phone = Arc::new(PhoneShared::new());
+        let ui = crate::ui::shared();
+        let mut reg = SrkRegistry::default();
+        assert!(reg.register(Box::new(GuardModule::new("bad", Mode::Panic))));
+        let mut logs = Vec::new();
+        assert_eq!(reg.call("bad", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "");
+        assert!(reg.faulted("bad"));
+        assert!(!reg.manifest_json().contains("\"bad\""));
+        // The new build takes the old one's place: enabled again, callable.
+        assert!(reg.replace(Box::new(GuardModule::new("bad", Mode::Fine))));
+        assert!(!reg.faulted("bad"));
+        assert!(reg.manifest_json().contains("\"bad\""));
+        logs.clear();
+        assert_eq!(reg.call("bad", "ping", "[]", &phone, &ui, None, 0.0, false, None, &mut logs), "ok");
+        assert_eq!(reg.ids(), vec!["bad".to_string()]);
+        // An id that is not loaded has nothing to replace.
+        assert!(!reg.replace(Box::new(GuardModule::new("ghost", Mode::Fine))));
+        assert_eq!(reg.ids(), vec!["bad".to_string()]);
     }
 
     #[test]

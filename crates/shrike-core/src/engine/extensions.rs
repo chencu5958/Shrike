@@ -8,6 +8,10 @@ use super::*;
 pub(super) struct ExtDirState {
     dir: std::path::PathBuf,
     stamps: Vec<Stamp>,
+    /// `<package>/modules` (the package's SRK modules) and the mtime of every
+    /// file in it: a changed module folder is reloaded in place.
+    mod_dir: std::path::PathBuf,
+    mod_stamps: Vec<Stamp>,
 }
 
 /// `ext:item` pairs of one `key = ...` line in the package's `shrike.ini`
@@ -114,22 +118,23 @@ const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 /// background thread does the scanning now and leaves the result in a slot;
 /// the tick only takes the slot and reloads when it changed.
 pub(super) struct ExtWatch {
-    latest: std::sync::Arc<std::sync::Mutex<Option<Vec<Stamp>>>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<(Vec<Stamp>, Vec<Stamp>)>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ExtWatch {
-    fn start(dir: std::path::PathBuf) -> Self {
-        let latest: std::sync::Arc<std::sync::Mutex<Option<Vec<Stamp>>>> = Default::default();
+    fn start(dir: std::path::PathBuf, modules: std::path::PathBuf) -> Self {
+        let latest: std::sync::Arc<std::sync::Mutex<Option<(Vec<Stamp>, Vec<Stamp>)>>> = Default::default();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (slot, flag, folder) = (latest.clone(), stop.clone(), dir);
+        let (slot, flag, folder, mods) = (latest.clone(), stop.clone(), dir, modules);
         let _ = std::thread::Builder::new()
             .name("shrike-ext-watch".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
                 while !flag.load(Ordering::Relaxed) {
                     let stamps = scan_stamps(&folder);
-                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamps);
+                    let mod_stamps = scan_stamps(&mods);
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamps, mod_stamps));
                     // Sleep in short steps so the thread ends promptly.
                     let mut left = WATCH_EVERY;
                     while left > std::time::Duration::ZERO && !flag.load(Ordering::Relaxed) {
@@ -143,7 +148,7 @@ impl ExtWatch {
     }
 
     /// The result of the latest scan, if it has not been taken yet.
-    fn take(&self) -> Option<Vec<Stamp>> {
+    fn take(&self) -> Option<(Vec<Stamp>, Vec<Stamp>)> {
         self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
@@ -214,11 +219,12 @@ impl<H: Host> Engine<H> {
     pub fn load_extensions_dir(&mut self, dir: &std::path::Path) -> usize {
         // A package's SRK modules live next to its extensions: Core loads
         // them from `<package>/modules/` itself (`Engine::load_srk_modules`).
-        if let Some(package) = dir.parent() {
-            let modules = package.join("modules");
-            if modules.is_dir() {
-                self.load_srk_modules(&modules);
-            }
+        let modules = dir
+            .parent()
+            .map(|package| package.join("modules"))
+            .unwrap_or_default();
+        if modules.is_dir() {
+            self.load_srk_modules(&modules);
         }
         self.ext_failures = 0;
         self.telemetry.clear_extensions();
@@ -227,7 +233,7 @@ impl<H: Host> Engine<H> {
             ext.clear_net_policies();
             ext.clear_storage_policies();
         }
-        let ini = dir.parent().map(|p| p.join("shrike.ini"));
+        let ini = self.ini_path.clone().or_else(|| dir.parent().map(|p| p.join("shrike.ini")));
         let deny = read_cap_denies(ini.as_deref());
         let net_grants = read_net_grants(ini.as_deref());
         match ext::ExtRuntime::new(
@@ -399,8 +405,10 @@ impl<H: Host> Engine<H> {
         self.ext_dir = Some(ExtDirState {
             dir: dir.to_path_buf(),
             stamps: scan_stamps(dir),
+            mod_dir: modules.clone(),
+            mod_stamps: scan_stamps(&modules),
         });
-        self.ext_watch = Some(ExtWatch::start(dir.to_path_buf()));
+        self.ext_watch = Some(ExtWatch::start(dir.to_path_buf(), modules));
         self.ext_check_at = self.now + 0.5;
         self.ext_failures = failed;
         loaded
@@ -418,10 +426,21 @@ impl<H: Host> Engine<H> {
         let Some(state) = self.ext_dir.as_ref() else {
             return;
         };
-        let Some(stamps) = self.ext_watch.as_ref().and_then(|w| w.take()) else {
+        let Some((stamps, mod_stamps)) = self.ext_watch.as_ref().and_then(|w| w.take()) else {
             return;
         };
         if stamps == state.stamps {
+            // The bundles did not change; a module folder might have. The
+            // reload of a module is in place (new instance, old DLL stays
+            // mapped) and skips the modules whose binary is unchanged.
+            if mod_stamps != state.mod_stamps {
+                let modules = state.mod_dir.clone();
+                if let Some(state) = self.ext_dir.as_mut() {
+                    state.mod_stamps = mod_stamps;
+                }
+                self.log("srk: modules changed on disk - reloading".to_string());
+                self.load_srk_modules(&modules);
+            }
             return;
         }
         let dir = state.dir.clone();

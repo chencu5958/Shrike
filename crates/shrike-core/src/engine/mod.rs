@@ -73,6 +73,9 @@ pub struct Engine<H: Host> {
     toast_image_key: Option<(String, ui::ToastKind, Option<u64>)>,
     phone_until: f64,
     ext_dir: Option<ExtDirState>,
+    /// The owner's `shrike.ini` (`srk =`, `net =`, `deny =`), when the host
+    /// names it; otherwise `<data root>/shrike.ini`.
+    ini_path: Option<std::path::PathBuf>,
     /// The background thread that rescans the extensions folder.
     ext_watch: Option<ExtWatch>,
     ext_check_at: f64,
@@ -139,6 +142,7 @@ impl<H: Host> Engine<H> {
             toast_image_key: None,
             phone_until: 0.0,
             ext_dir: None,
+            ini_path: None,
             ext_watch: None,
             ext_check_at: 0.0,
             ext_failures: 0,
@@ -168,6 +172,13 @@ impl<H: Host> Engine<H> {
     /// (`shrike.host.openUrl`); the host adapter supplies the opener.
     pub fn set_open_url(&mut self, opener: impl Fn(&str) -> bool + Send + Sync + 'static) {
         self.open_url = Some(std::sync::Arc::new(opener));
+    }
+
+    /// The owner's `shrike.ini`. The host names it when the extensions live
+    /// outside the VISE package (`root =` in that ini) and the ini stayed
+    /// with the package. Without it Core looks next to the extensions.
+    pub fn set_ini_path(&mut self, path: &std::path::Path) {
+        self.ini_path = Some(path.to_path_buf());
     }
 
     /// Folder for `shrike.storage`: the host's per-user data folder
