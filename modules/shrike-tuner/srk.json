@@ -1,0 +1,14 @@
+{
+  "schema": "shrike.srk.v1",
+  "id": "tuner",
+  "name": "Tuner",
+  "version": "0.1.0",
+  "author": "chencu5958",
+  "repo": "https://github.com/chencu5958/Shrike",
+  "description": "Now playing from the system's media sessions (Windows SMTC): what is playing and play / pause / next / previous / seek",
+  "app": "tuner",
+  "permissions": ["log"],
+  "functions": ["now", "sessions", "play", "pause", "toggle", "next", "previous", "seek"],
+  "dll": "srk_tuner.dll",
+  "sha256": "<sha256>"
+}
