@@ -20,7 +20,7 @@ static int layout_ok(void) {
         && offsetof(srk_module_info, permissions) == 48
         && offsetof(srk_module_info, functions) == 56
         && offsetof(srk_module_info, function_count) == 64
-        && sizeof(srk_host_api_v1) == 128
+        && sizeof(srk_host_api_v1) == 152
         && offsetof(srk_host_api_v1, ctx) == 16
         && offsetof(srk_host_api_v1, log) == 24
         && offsetof(srk_host_api_v1, present) == 32
@@ -35,6 +35,9 @@ static int layout_ok(void) {
         && offsetof(srk_host_api_v1, sound_open) == 104
         && offsetof(srk_host_api_v1, sound_control) == 112
         && offsetof(srk_host_api_v1, sound_state) == 120
+        && offsetof(srk_host_api_v1, radio_station_add) == 128
+        && offsetof(srk_host_api_v1, radio_station_remove) == 136
+        && offsetof(srk_host_api_v1, radio_tile_set) == 144
         && sizeof(srk_game_api_v1) == 40
         && offsetof(srk_game_api_v1, ctx) == 16
         && offsetof(srk_game_api_v1, native) == 24

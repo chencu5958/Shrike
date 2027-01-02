@@ -222,6 +222,15 @@ pub fn tile_ids() -> Vec<(String, u32)> {
     }
 }
 
+/// The uploaded picture key of an app tile, by display label or host name.
+pub fn tile_picture_key(label_or_name: &str) -> Option<u64> {
+    let guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
+    let tiles = guard.as_ref()?;
+    tiles
+        .picture_for_label(label_or_name)
+        .or_else(|| tiles.picture_for_name(label_or_name))
+}
+
 /// Launches of the tile `name` since the previous call.
 pub fn phone_tile_poll(host: &ViseHost, name: &str) -> u32 {
     let mut guard = TILES.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,6 +319,31 @@ impl Host for ViseHost {
 
     fn phone_tile_poll(&mut self, name: &str) -> u32 {
         phone_tile_poll(self, name)
+    }
+
+    /// The game's radio station list / wheel: VISE's `radio_station_add` /
+    /// `radio_station_remove` / `radio_tile_set` (absent on a host table that
+    /// does not carry them: `None` / `false`).
+    fn radio_station_add(&mut self, label: &str, icon_key: u64) -> Option<u32> {
+        // No explicit picture key: reuse the app tile's own icon when a tile
+        // shares this station's label (e.g. "Shrike Music"), so the wheel
+        // shows the Music app's picture instead of a stock station's.
+        let key = if icon_key == 0 {
+            tile_picture_key(label).unwrap_or(0)
+        } else {
+            icon_key
+        };
+        let ui = gameui()?;
+        ui.radio_station_add(label, key)
+            .or_else(|| (key != 0).then(|| ui.radio_station_add(label, 0)).flatten())
+    }
+
+    fn radio_station_remove(&mut self, id: u32) -> bool {
+        gameui().is_some_and(|ui| ui.radio_station_remove(id))
+    }
+
+    fn radio_tile_set(&mut self, id: u32, icon_key: u64) -> bool {
+        gameui().is_some_and(|ui| ui.radio_tile_set(id, icon_key))
     }
 
     /// The game's language, the adapter's business: the native's answer is a

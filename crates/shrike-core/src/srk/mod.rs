@@ -53,6 +53,9 @@ pub enum SrkPermission {
     /// The game's native surface: call any native the loaded build has (the
     /// game table's `native` / `native_hash`).
     Native,
+    /// The game's own UI: add / remove radio stations in the game's radio
+    /// list and wheel (the host table's `radio_*` functions).
+    Ui,
 }
 
 impl SrkPermission {
@@ -64,6 +67,7 @@ impl SrkPermission {
             Self::Log => "log",
             Self::Sound => "sound",
             Self::Native => "native",
+            Self::Ui => "ui",
         }
     }
 
@@ -76,6 +80,7 @@ impl SrkPermission {
             "log" => Some(Self::Log),
             "sound" => Some(Self::Sound),
             "native" => Some(Self::Native),
+            "ui" => Some(Self::Ui),
             _ => None,
         }
     }
@@ -89,6 +94,7 @@ impl SrkPermission {
             Self::Log => srk_abi::SRK_PERM_LOG,
             Self::Sound => srk_abi::SRK_PERM_SOUND,
             Self::Native => srk_abi::SRK_PERM_NATIVE,
+            Self::Ui => srk_abi::SRK_PERM_UI,
         }
     }
 
@@ -102,6 +108,7 @@ impl SrkPermission {
             Self::Log,
             Self::Sound,
             Self::Native,
+            Self::Ui,
         ]
         .into_iter()
         .find(|p| p.bit() == bit)
@@ -820,6 +827,49 @@ impl<'a> SrkContext<'a> {
     /// map (needs [`SrkPermission::Native`]).
     pub fn game_native_hash(&mut self, name: &str) -> Option<u64> {
         self.native_game().ok()?.native_hash(name)
+    }
+
+    /// The host's game UI handle for this call (needs [`SrkPermission::Ui`]):
+    /// the game handle, or the `srk_abi::SRK_UI_*` code to hand back.
+    fn ui_game(&mut self) -> Result<&mut dyn crate::api::GameOps, i32> {
+        if !self.allowed(SrkPermission::Ui) {
+            self.refuse(SrkPermission::Ui);
+            return Err(srk_abi::SRK_UI_REFUSED);
+        }
+        match self.game {
+            Some(p) => Ok(unsafe { &mut *p }),
+            None => Err(srk_abi::SRK_UI_UNAVAILABLE),
+        }
+    }
+
+    /// Add a station to the game's own radio station list and wheel (needs
+    /// [`SrkPermission::Ui`]): `Ok(id)` or a `srk_abi::SRK_UI_*` code.
+    pub fn radio_station_add(&mut self, label: &str, icon_key: u64) -> Result<u32, i32> {
+        let game = match self.ui_game() {
+            Ok(game) => game,
+            Err(code) => return Err(code),
+        };
+        game.radio_station_add(label, icon_key).ok_or(srk_abi::SRK_UI_FAILED)
+    }
+
+    /// Remove an added radio station (needs [`SrkPermission::Ui`]): a
+    /// `srk_abi::SRK_UI_*` code.
+    pub fn radio_station_remove(&mut self, id: u32) -> i32 {
+        let game = match self.ui_game() {
+            Ok(game) => game,
+            Err(code) => return code,
+        };
+        if game.radio_station_remove(id) { srk_abi::SRK_UI_OK } else { srk_abi::SRK_UI_FAILED }
+    }
+
+    /// Set the wheel tile picture of an added radio station (needs
+    /// [`SrkPermission::Ui`]): a `srk_abi::SRK_UI_*` code.
+    pub fn radio_tile_set(&mut self, id: u32, icon_key: u64) -> i32 {
+        let game = match self.ui_game() {
+            Ok(game) => game,
+            Err(code) => return code,
+        };
+        if game.radio_tile_set(id, icon_key) { srk_abi::SRK_UI_OK } else { srk_abi::SRK_UI_FAILED }
     }
 
     /// The module's id.

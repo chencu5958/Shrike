@@ -153,10 +153,13 @@ fn a_c_module_written_against_the_header_works() {
     assert_eq!(size_of::<SrkModuleInfo>(), 72);
     assert_eq!(offset_of!(SrkModuleInfo, id), 16);
     assert_eq!(offset_of!(SrkModuleInfo, functions), 56);
-    assert_eq!(size_of::<SrkHostApiV1>(), 128);
+    assert_eq!(size_of::<SrkHostApiV1>(), 152);
     assert_eq!(offset_of!(SrkHostApiV1, ctx), 16);
     assert_eq!(offset_of!(SrkHostApiV1, log), 24);
     assert_eq!(offset_of!(SrkHostApiV1, sound_state), 120);
+    assert_eq!(offset_of!(SrkHostApiV1, radio_station_add), 128);
+    assert_eq!(offset_of!(SrkHostApiV1, radio_station_remove), 136);
+    assert_eq!(offset_of!(SrkHostApiV1, radio_tile_set), 144);
     assert_eq!(size_of::<SrkModuleV1>(), 48);
     assert_eq!(offset_of!(SrkModuleV1, instance), 16);
     assert_eq!(offset_of!(SrkModuleV1, tick), 32);
@@ -212,6 +215,9 @@ fn a_c_module_written_against_the_header_works() {
         sound_open: Some(h_sound_open),
         sound_control: Some(h_sound_control),
         sound_state: Some(h_sound_state),
+        radio_station_add: None,
+        radio_station_remove: None,
+        radio_tile_set: None,
     };
     let module = unsafe { srk_module_create(&api) };
     assert!(

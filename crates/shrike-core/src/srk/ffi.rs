@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use srk_abi::{
     SRK_ABI_MAJOR, SRK_ABI_MINOR, SRK_SOUND_CLOSE, SRK_SOUND_PAUSE, SRK_SOUND_RESUME,
-    SRK_SOUND_STOP, SRK_SOUND_TOGGLE, SRK_NATIVE_INVALID, SRK_NATIVE_MAX_ARGS,
-    SRK_NATIVE_MAX_RETURNS, SRK_NATIVE_UNAVAILABLE, SrkGameApiV1, SrkHostApiV1,
+    SRK_SOUND_STOP, SRK_SOUND_TOGGLE, SRK_UI_FAILED, SRK_UI_OK, SRK_UI_UNAVAILABLE,
+    SRK_NATIVE_INVALID,
+    SRK_NATIVE_MAX_ARGS, SRK_NATIVE_MAX_RETURNS, SRK_NATIVE_UNAVAILABLE, SrkGameApiV1,
+    SrkHostApiV1,
 };
 
 use super::{SoundOp, SrkContext};
@@ -90,6 +92,9 @@ pub fn host_api(state: &HostState) -> SrkHostApiV1 {
         sound_open: Some(host_sound_open),
         sound_control: Some(host_sound_control),
         sound_state: Some(host_sound_state),
+        radio_station_add: Some(host_radio_station_add),
+        radio_station_remove: Some(host_radio_station_remove),
+        radio_tile_set: Some(host_radio_tile_set),
     }
 }
 
@@ -254,6 +259,37 @@ extern "C" fn host_sound_state(
             *duration = dur;
         }
     }
+}
+
+extern "C" fn host_radio_station_add(
+    host: *mut c_void,
+    label: *const u8,
+    label_len: usize,
+    icon_key: u64,
+    out_id: *mut u32,
+) -> i32 {
+    if out_id.is_null() {
+        return SRK_UI_FAILED;
+    }
+    let Some(label) = (unsafe { view(label, label_len) }) else {
+        return SRK_UI_FAILED;
+    };
+    with(host, |ctx| match ctx.radio_station_add(label, icon_key) {
+        Ok(id) => {
+            unsafe { *out_id = id };
+            SRK_UI_OK
+        }
+        Err(code) => code,
+    })
+    .unwrap_or(SRK_UI_UNAVAILABLE)
+}
+
+extern "C" fn host_radio_station_remove(host: *mut c_void, id: u32) -> i32 {
+    with(host, |ctx| ctx.radio_station_remove(id)).unwrap_or(SRK_UI_UNAVAILABLE)
+}
+
+extern "C" fn host_radio_tile_set(host: *mut c_void, id: u32, icon_key: u64) -> i32 {
+    with(host, |ctx| ctx.radio_tile_set(id, icon_key)).unwrap_or(SRK_UI_UNAVAILABLE)
 }
 
 /// The game table for a module whose state is `state`: the same `ctx` as the

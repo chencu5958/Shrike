@@ -15,7 +15,8 @@
 
 use srk_abi::*;
 use shrike_common::json::{self, Json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use super::command::Update;
 
@@ -40,6 +41,10 @@ const ENTITY_RADIO_STATION: u64 = 0x3834_62BD_52AD_0E50;
 const ENTITY_TUNED_STATION: u64 = 0x54A9_D57A_BE78_4094;
 /// `AUDIO::GET_PLAYER_RADIO_STATION_INDEX()` -> i32 (0xFF = off).
 const STATION_INDEX: u64 = 0x3F95_236C_1750_883B;
+/// `AUDIO::DOES_PLAYER_VEH_HAVE_RADIO()` -> BOOL.
+const PLAYER_VEH_HAS_RADIO: u64 = 0x0045_375E_EF69_681D;
+/// `AUDIO::_REMOVE_ENTITY_RADIO_OVERRIDE(entity)` -> BOOL.
+const REMOVE_ENTITY_OVERRIDE: u64 = 0xA39D_75E2_5DCB_8010;
 /// `AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS()` -> i32.
 const NUM_STATIONS: u64 = 0xAF1F_E218_0E9D_F134;
 /// `AUDIO::GET_RADIO_STATION_NAME(index)` -> u32 JOAAT32 station hash
@@ -108,6 +113,91 @@ fn label_bytes(buf: &[u8], len: i32) -> &[u8] {
     &bytes[..end]
 }
 
+/// Game words carry inline markup such as `~fo|FontName=$font7~` (font),
+/// `~r~` / `~HUD_COLOUR_WHITE~` (colour), `~n~` (newline) and `~s~` (reset).
+/// Strip those `~...~` tags, turn control characters into spaces, collapse
+/// whitespace and trim, so the UI and the media flyout get plain text.
+pub fn clean_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '~'
+            && let Some(end) = (i + 1..chars.len().min(i + 65)).find(|&j| chars[j] == '~')
+        {
+            let tag: String = chars[i + 1..end].iter().collect();
+            if tag.len() <= 64
+                && tag.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '|' | '$' | '_' | '.' | ' ' | '=' | '-' | '+')
+                })
+            {
+                // A line-break tag separates words rather than joining them.
+                if tag == "n" {
+                    out.push(' ');
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        let c = chars[i];
+        out.push(if c.is_control() { ' ' } else { c });
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Station names supplied alongside this module (`map.txt`, one per line:
+/// `Station <hex hash> = Display Name`). The game's station list is data-driven
+/// and the natives only answer hashes, so known names live here; unknown ones
+/// still fall back to `Station <hash>`.
+///
+/// A `##点播` section marks hashes that all share one FM slot (every Podcast
+/// entry resolves to the same station): those names are shown for display only
+/// and must never be tuned from Shrike Music.
+struct StationMap {
+    names: BTreeMap<u32, &'static str>,
+    shared: BTreeSet<u32>,
+}
+
+fn station_map() -> &'static StationMap {
+    static MAP: OnceLock<StationMap> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut names = BTreeMap::new();
+        let mut shared = BTreeSet::new();
+        let mut in_shared = false;
+        for line in include_str!("map.txt").lines() {
+            let line = line.trim();
+            if line.starts_with("##") {
+                in_shared = line.contains("点播");
+                continue;
+            }
+            let Some((left, right)) = line.split_once('=') else { continue };
+            let left = left.trim();
+            let Some(hex) = left.strip_prefix("Station ").or_else(|| left.strip_prefix("station "))
+            else {
+                continue;
+            };
+            if let Ok(hash) = u32::from_str_radix(hex.trim(), 16) {
+                let name = right.trim();
+                if !name.is_empty() {
+                    names.insert(hash, name);
+                }
+                if in_shared {
+                    shared.insert(hash);
+                }
+            }
+        }
+        StationMap { names, shared }
+    })
+}
+
+/// True when `hash` is one of the shared-FM stations listed under `##点播` in
+/// `map.txt`: display its name, never offer it as a tunable station.
+pub fn is_display_only(hash: u32) -> bool {
+    station_map().shared.contains(&hash)
+}
+
 /// The app name the radio is published as (the Windows flyout shows it).
 pub const APP: &str = "Shrike Radio";
 
@@ -161,15 +251,204 @@ impl State {
     }
 }
 
-/// The station's best display name. The station list is data-driven and no
-/// native answers a string, so all the module can say is the hash (the song
-/// and artist text natives carry the real display names).
+/// The station's best display name: the known names from `map.txt`, or the
+/// hash as `Station XXXXXXXX` when the game's data-driven station list has no
+/// entry for it here.
 pub fn station_label(hash: u32) -> String {
     if hash == 0 || hash == OFF_STATION {
         "Radio Off".to_string()
+    } else if let Some(name) = station_map().names.get(&hash) {
+        clean_text(name)
     } else {
         format!("Station {hash:08X}")
     }
+}
+
+/// Read-only snapshot of the 1.0.2.1 player/entity radio natives. Logged on
+/// state changes so the three contexts (in a vehicle, on foot without a
+/// headset, on foot with a headset) can be told apart from the game's own
+/// answers alone — the game has no "is headset on" native.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Probe {
+    pub has_ped: bool,
+    pub in_vehicle: bool,
+    pub player_veh_has_radio: bool,
+    pub local_radio_is_on: bool,
+    pub station_hash: u32,
+    pub station_index: i32,
+    pub entity_radio_is_on: bool,
+    pub entity_station: u32,
+    pub entity_tuned_station: u32,
+}
+
+impl Probe {
+    fn context(&self) -> &'static str {
+        if self.in_vehicle {
+            "vehicle"
+        } else if self.local_radio_is_on || self.entity_radio_is_on {
+            "foot-radio"
+        } else {
+            "foot"
+        }
+    }
+}
+
+/// The result of trying to force the game's FM radio on: the before/after
+/// probes plus the answer of each native call, so a failed attempt is
+/// explainable from `vise.log` rather than a bare "not taken".
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceOn {
+    pub before: Probe,
+    pub after: Probe,
+    /// `(forceOrImmediate arg, native BOOL answer, RADIO_IS_ON observed after)`.
+    pub player_turns: Vec<(bool, Option<bool>, bool)>,
+    /// `(flag arg, native BOOL answer, ENTITY_RADIO_IS_ON observed after)`.
+    pub entity_turns: Vec<(bool, Option<bool>, bool)>,
+}
+
+impl ForceOn {
+    pub fn taken(&self) -> bool {
+        self.after.local_radio_is_on || self.after.entity_radio_is_on
+    }
+}
+
+/// One `_CHANGE_ENTITY_RADIO_STATION` attempt, kept for `vise.log`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TuneAttempt {
+    pub role: &'static str,
+    pub p2: bool,
+    pub p3: bool,
+    pub answer: Option<bool>,
+    pub tuned: bool,
+}
+
+/// The full picture of a station switch: probes before/after, whether turning
+/// the radio on took, the override removal answer, and each native answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TuneReport {
+    pub hash: u32,
+    pub before: Probe,
+    pub on_taken: bool,
+    pub remove_override: Option<bool>,
+    pub attempts: Vec<TuneAttempt>,
+    pub after: Probe,
+}
+
+impl TuneReport {
+    pub fn taken(&self) -> bool {
+        self.after.station_hash == self.hash
+            || self.after.entity_station == self.hash
+            || self.after.entity_tuned_station == self.hash
+            || self
+                .attempts
+                .iter()
+                .any(|a| a.answer == Some(true) || a.tuned)
+    }
+}
+
+fn yn(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+fn opt_bool(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "err",
+    }
+}
+
+/// The compact fields shared by the periodic probe log and the force log.
+pub fn probe_fields(p: &Probe) -> String {
+    format!(
+        "ctx={} veh={} local_on={} hash={:08X} idx={} ent_on={} ent_station={:08X} ent_tuned={:08X}",
+        p.context(),
+        yn(p.player_veh_has_radio),
+        yn(p.local_radio_is_on),
+        p.station_hash,
+        p.station_index,
+        yn(p.entity_radio_is_on),
+        p.entity_station,
+        p.entity_tuned_station
+    )
+}
+
+/// One line for `vise.log` whenever the read-only probe changes.
+pub fn probe_log_line(p: &Probe) -> String {
+    format!("radio probe: {}", probe_fields(p))
+}
+
+/// One line for `vise.log` explaining every FM force-on attempt.
+pub fn force_on_log_line(result: &ForceOn) -> String {
+    let turns = |items: &[(bool, Option<bool>, bool)]| {
+        items
+            .iter()
+            .map(|(arg, answer, on)| {
+                format!(
+                    "{}(ans={},on={})",
+                    yn(*arg),
+                    opt_bool(*answer),
+                    yn(*on)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!(
+        "radio force_on: before[{}] player[{}] entity[{}] after[{}] taken={}",
+        probe_fields(&result.before),
+        turns(&result.player_turns),
+        turns(&result.entity_turns),
+        probe_fields(&result.after),
+        yn(result.taken())
+    )
+}
+
+/// One line for `vise.log` explaining every station-switch attempt.
+pub fn tune_log_line(r: &TuneReport) -> String {
+    let attempts = r
+        .attempts
+        .iter()
+        .map(|a| {
+            format!(
+                "{}({},{},ans={},tuned={})",
+                a.role,
+                yn(a.p2),
+                yn(a.p3),
+                opt_bool(a.answer),
+                yn(a.tuned)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "radio tune: hash={:08X} on={} rm_override={} before[{}] attempts[{}] after[{}] taken={}",
+        r.hash,
+        yn(r.on_taken),
+        opt_bool(r.remove_override),
+        probe_fields(&r.before),
+        attempts,
+        probe_fields(&r.after),
+        yn(r.taken())
+    )
+}
+
+/// The JSON shape `radio_probe` answers with.
+pub fn probe_json(p: &Probe) -> String {
+    let mut map = BTreeMap::new();
+    map.insert("ok".to_string(), Json::Bool(true));
+    map.insert("context".to_string(), Json::Str(p.context().to_string()));
+    map.insert("has_ped".to_string(), Json::Bool(p.has_ped));
+    map.insert("in_vehicle".to_string(), Json::Bool(p.in_vehicle));
+    map.insert("player_veh_has_radio".to_string(), Json::Bool(p.player_veh_has_radio));
+    map.insert("local_radio_is_on".to_string(), Json::Bool(p.local_radio_is_on));
+    map.insert("station_hash".to_string(), Json::Number(f64::from(p.station_hash)));
+    map.insert("station_label".to_string(), Json::Str(station_label(p.station_hash)));
+    map.insert("station_index".to_string(), Json::Number(f64::from(p.station_index)));
+    map.insert("entity_radio_is_on".to_string(), Json::Bool(p.entity_radio_is_on));
+    map.insert("entity_station".to_string(), Json::Number(f64::from(p.entity_station)));
+    map.insert("entity_tuned_station".to_string(), Json::Number(f64::from(p.entity_tuned_station)));
+    json::stringify(&Json::Object(map))
 }
 
 /// The game table as a radio surface. A validated copy of the prefix Core
@@ -255,6 +534,98 @@ impl Radio {
             return Some(veh);
         }
         Some(ped)
+    }
+
+    /// Zero-risk read of the player/entity radio natives, for determining the
+    /// radio context before trying to force anything on.
+    pub fn probe(&self) -> Probe {
+        let ped = self.player_ped();
+        let entity = self.radio_entity();
+        let in_vehicle = ped.is_some() && entity.is_some() && entity != ped;
+        let mut out = Probe {
+            has_ped: ped.is_some(),
+            in_vehicle,
+            player_veh_has_radio: self
+                .call(PLAYER_VEH_HAS_RADIO, NativeArgs::new())
+                .map(|r| r.bool())
+                .unwrap_or(false),
+            local_radio_is_on: self
+                .call(RADIO_IS_ON, NativeArgs::new())
+                .map(|r| r.bool())
+                .unwrap_or(false),
+            station_hash: self
+                .call(STATION_HASH, NativeArgs::new())
+                .map(|r| r.u32())
+                .unwrap_or(0),
+            station_index: self
+                .call(STATION_INDEX, NativeArgs::new())
+                .map(|r| r.i32())
+                .unwrap_or(0xFF),
+            ..Probe::default()
+        };
+        if let Some(e) = entity {
+            out.entity_radio_is_on = self
+                .call(ENTITY_RADIO_IS_ON, NativeArgs::new().handle(e.0, e.1).bool(true))
+                .map(|r| r.bool())
+                .unwrap_or(false);
+            out.entity_station = self
+                .call(ENTITY_RADIO_STATION, NativeArgs::new().handle(e.0, e.1))
+                .map(|r| r.u32())
+                .unwrap_or(0);
+            out.entity_tuned_station = self
+                .call(ENTITY_TUNED_STATION, NativeArgs::new().handle(e.0, e.1))
+                .map(|r| r.u32())
+                .unwrap_or(0);
+        }
+        out
+    }
+
+    /// Tries `_TURN_PLAYER_RADIO_ON` (and the entity equivalent) with both
+    /// BOOL values, checking `RADIO_IS_ON` / `ENTITY_RADIO_IS_ON` after each
+    /// call. The reverse-engineered signature calls the argument
+    /// `forceOrImmediate`, so both meanings are worth probing on foot without
+    /// a headset; every native answer is kept for `vise.log`.
+    pub fn force_on(&self) -> ForceOn {
+        let before = self.probe();
+        let mut player_turns = Vec::new();
+        for arg in [true, false] {
+            let answer = self
+                .call(TURN_RADIO_ON, NativeArgs::new().bool(arg))
+                .map(|r| r.bool());
+            let observed = self
+                .call(RADIO_IS_ON, NativeArgs::new())
+                .map(|r| r.bool())
+                .unwrap_or(false);
+            player_turns.push((arg, answer, observed));
+            if observed {
+                break;
+            }
+        }
+        let mut entity_turns = Vec::new();
+        if let Some(entity) = self.radio_entity() {
+            for arg in [true, false] {
+                let answer = self
+                    .call(
+                        TURN_ENTITY_RADIO_ON,
+                        NativeArgs::new().handle(entity.0, entity.1).bool(arg),
+                    )
+                    .map(|r| r.bool());
+                let observed = self
+                    .call(ENTITY_RADIO_IS_ON, NativeArgs::new().handle(entity.0, entity.1).bool(true))
+                    .map(|r| r.bool())
+                    .unwrap_or(false);
+                entity_turns.push((arg, answer, observed));
+                if observed {
+                    break;
+                }
+            }
+        }
+        ForceOn {
+            before,
+            after: self.probe(),
+            player_turns,
+            entity_turns,
+        }
     }
 
     /// Reads the whole radio state (a handful of natives; the tick throttles
@@ -367,7 +738,7 @@ impl Radio {
             return String::new();
         };
         let bytes = label_bytes(&buf, result.i32());
-        String::from_utf8_lossy(bytes).into_owned()
+        clean_text(&String::from_utf8_lossy(bytes))
     }
 
     /// Every unlocked station as JOAAT32 hashes, in the game's order.
@@ -396,12 +767,19 @@ impl Radio {
             .unwrap_or(0xFF);
         // Off (0xFF) or out of range: start from the first station.
         let index = if current < 0 || current >= count { 0 } else { current };
-        let next = (index + steps).rem_euclid(count);
-        let Some(hash) = self.call(STATION_NAME, NativeArgs::new().i32(next)).map(|r| r.u32())
-        else {
-            return false;
-        };
-        self.tune(hash)
+        // Walk past display-only shared-FM entries so cycling never tunes one.
+        for offset in 1..=count {
+            let next = (index + steps * offset).rem_euclid(count);
+            let Some(hash) =
+                self.call(STATION_NAME, NativeArgs::new().i32(next)).map(|r| r.u32())
+            else {
+                return false;
+            };
+            if !is_display_only(hash) {
+                return self.tune(hash);
+            }
+        }
+        false
     }
 
     /// The next station.
@@ -414,24 +792,104 @@ impl Radio {
         self.cycle(-1)
     }
 
+    /// True when the game's own tuned-station readings say `station_hash`.
+    fn tuned_to(&self, entity: (u64, u64), station_hash: u32) -> bool {
+        let from_entity = self
+            .call(ENTITY_TUNED_STATION, NativeArgs::new().handle(entity.0, entity.1))
+            .map(|r| r.u32())
+            .unwrap_or(0);
+        let from_active = self
+            .call(ENTITY_RADIO_STATION, NativeArgs::new().handle(entity.0, entity.1))
+            .map(|r| r.u32())
+            .unwrap_or(0);
+        let from_player = self.call(STATION_HASH, NativeArgs::new()).map(|r| r.u32()).unwrap_or(0);
+        from_entity == station_hash || from_active == station_hash || from_player == station_hash
+    }
+
     /// Tunes the player's radio to `station_hash` (the playing entity's radio
-    /// when in a vehicle). [`OFF_STATION`] turns it off.
+    /// when in a vehicle). [`OFF_STATION`] turns it off. The game refuses a
+    /// station change on an off radio, so the radio is turned on first; the
+    /// tuned-station readings are a fallback when the native's BOOL says no.
     pub fn tune(&self, station_hash: u32) -> bool {
-        if station_hash == 0 {
+        if station_hash == 0 || is_display_only(station_hash) {
             return false;
         }
         if station_hash == OFF_STATION {
             return self.off();
         }
+        self.tune_report(station_hash).taken()
+    }
+
+    /// The diagnostic form of [`Radio::tune`]: every native answer and both
+    /// probes are kept so `vise.log` shows why a station switch was refused.
+    pub fn tune_report(&self, station_hash: u32) -> TuneReport {
+        let before = self.probe();
+        let on_taken = self.on();
+        let ped = self.player_ped();
         let Some(entity) = self.radio_entity() else {
-            return false;
+            return TuneReport {
+                hash: station_hash,
+                before,
+                on_taken,
+                remove_override: None,
+                attempts: Vec::new(),
+                after: self.probe(),
+            };
         };
-        self.call(
-            CHANGE_STATION,
-            NativeArgs::new().handle(entity.0, entity.1).u32(station_hash).bool(true).bool(false),
-        )
-        .map(|r| r.bool())
-        .unwrap_or(false)
+        // VISE's vicehook radioStationTune clears any scripted radio override
+        // on the entity before calling _CHANGE_ENTITY_RADIO_STATION; a leftover
+        // override also explains a radio that turns on but will not retune.
+        let remove_override = self
+            .call(REMOVE_ENTITY_OVERRIDE, NativeArgs::new().handle(entity.0, entity.1))
+            .map(|r| r.bool());
+        let mut entities = vec![(
+            entity,
+            if ped == Some(entity) { "ped" } else { "vehicle" },
+        )];
+        if let Some(ped) = ped
+            && ped != entity
+        {
+            entities.push((ped, "ped"));
+        }
+        let mut attempts = Vec::new();
+        // VISE's own menu uses (true, false); vicehook uses (true, true).
+        for (ent, role) in entities {
+            for (p2, p3) in [(true, false), (true, true), (false, false)] {
+                let answer = self
+                    .call(
+                        CHANGE_STATION,
+                        NativeArgs::new()
+                            .handle(ent.0, ent.1)
+                            .u32(station_hash)
+                            .bool(p2)
+                            .bool(p3),
+                    )
+                    .map(|r| r.bool());
+                let tuned = self.tuned_to(entity, station_hash);
+                let hit = answer == Some(true) || tuned;
+                attempts.push(TuneAttempt {
+                    role,
+                    p2,
+                    p3,
+                    answer,
+                    tuned,
+                });
+                if hit {
+                    break;
+                }
+            }
+            if attempts.iter().any(|a| a.answer == Some(true) || a.tuned) {
+                break;
+            }
+        }
+        TuneReport {
+            hash: station_hash,
+            before,
+            on_taken,
+            remove_override,
+            attempts,
+            after: self.probe(),
+        }
     }
 
     /// Turns the player's radio off (the vehicle's radio too when driving).
@@ -453,25 +911,47 @@ impl Radio {
     }
 
     /// Turns the player's radio back on (the vehicle's radio too when
-    /// driving). The station is whatever the game last had tuned.
+    /// driving). The station is whatever the game last had tuned. The reverse-
+    /// engineered `forceOrImmediate` BOOL is tried with both values, checking
+    /// the actual on state after each so a native that returns the previous
+    /// state does not hide a successful turn-on.
     pub fn on(&self) -> bool {
-        let player = self
-            .call(TURN_RADIO_ON, NativeArgs::new().bool(true))
-            .map(|r| r.bool())
-            .unwrap_or(false);
+        for arg in [true, false] {
+            if self.call(TURN_RADIO_ON, NativeArgs::new().bool(arg)).is_some_and(|r| r.bool())
+                || self.call(RADIO_IS_ON, NativeArgs::new()).is_some_and(|r| r.bool())
+            {
+                break;
+            }
+        }
         let mut vehicle = false;
         if let (Some(ped), Some(entity)) = (self.player_ped(), self.radio_entity())
             && entity != ped
         {
-            vehicle = self
-                .call(
-                    TURN_ENTITY_RADIO_ON,
-                    NativeArgs::new().handle(entity.0, entity.1).bool(true),
-                )
-                .map(|r| r.bool())
-                .unwrap_or(false);
+            for arg in [true, false] {
+                if self
+                    .call(
+                        TURN_ENTITY_RADIO_ON,
+                        NativeArgs::new().handle(entity.0, entity.1).bool(arg),
+                    )
+                    .is_some_and(|r| r.bool())
+                    || self
+                        .call(
+                            ENTITY_RADIO_IS_ON,
+                            NativeArgs::new().handle(entity.0, entity.1).bool(true),
+                        )
+                        .is_some_and(|r| r.bool())
+                {
+                    vehicle = true;
+                    break;
+                }
+            }
         }
-        player || vehicle
+        self.call(RADIO_IS_ON, NativeArgs::new()).is_some_and(|r| r.bool())
+            || vehicle
+            || self.radio_entity().is_some_and(|e| {
+                self.call(ENTITY_RADIO_IS_ON, NativeArgs::new().handle(e.0, e.1).bool(true))
+                    .is_some_and(|r| r.bool())
+            })
     }
 
     /// Skips 300 s into the current track (the game's own skip step).
@@ -525,6 +1005,7 @@ pub fn stations_json(list: &[u32]) -> String {
             let mut map = BTreeMap::new();
             map.insert("hash".to_string(), Json::Number(f64::from(*hash)));
             map.insert("label".to_string(), Json::Str(station_label(*hash)));
+            map.insert("tunable".to_string(), Json::Bool(!is_display_only(*hash)));
             Json::Object(map)
         })
         .collect();
@@ -563,6 +1044,71 @@ mod tests {
         assert_eq!(label_bytes(b"Trunc", 100), b"Trunc");
         // A NUL inside the length cuts the words there.
         assert_eq!(label_bytes(b"ab\0cd", 5), b"ab");
+    }
+
+    #[test]
+    fn game_markup_is_stripped_from_text() {
+        assert_eq!(
+            clean_text("~fo|FontName=$font7~Stran~s~ger~s~"),
+            "Stranger"
+        );
+        assert_eq!(
+            clean_text("~fo|FontName=$font7~STEPHEN STILLS~fo~"),
+            "STEPHEN STILLS"
+        );
+        assert_eq!(
+            clean_text("~HUD_COLOUR_WHITE~Hello~n~world~r~  \t\n "),
+            "Hello world"
+        );
+        assert_eq!(clean_text("~~"), "");
+        assert_eq!(clean_text("plain  text"), "plain text");
+    }
+
+    #[test]
+    fn known_station_names_come_from_the_map() {
+        assert_eq!(station_label(0xF399_2334), "AfroBank FM / 非洲流行电台");
+        assert_eq!(station_label(0x5869_FB39), "The Chamber 106.6 / 步室106");
+        assert_eq!(station_label(0xE3D4_F136), "CircoLoco Records Radio / CircoLoco Records 电台");
+        assert_eq!(station_label(0xF208_2835), "Back Country Radio / 乡村民谣电台");
+        assert_eq!(station_label(0xACBC_6409), "Worldwide FM / 全球FM");
+        assert_eq!(station_label(OFF_STATION), "Radio Off");
+        assert_eq!(station_label(0x1234_ABCD), "Station 1234ABCD");
+    }
+
+    #[test]
+    fn the_shared_podcast_station_is_display_only() {
+        // map.txt's ##点播 section marks the shared FM slot.
+        assert_eq!(station_label(0x4854_8C26), "Podcast点播");
+        assert!(is_display_only(0x4854_8C26));
+        assert!(!is_display_only(0xF399_2334));
+        assert!(!is_display_only(OFF_STATION));
+        let text = stations_json(&[0xF399_2334, 0x4854_8C26]);
+        assert!(text.contains(r#""tunable":true"#));
+        assert!(text.contains(r#""tunable":false"#));
+        assert!(text.contains("Podcast点播"));
+    }
+
+    #[test]
+    fn force_on_reports_every_native_answer() {
+        let result = ForceOn {
+            before: Probe {
+                in_vehicle: false,
+                ..Probe::default()
+            },
+            after: Probe {
+                local_radio_is_on: true,
+                station_hash: 0xF399_2334,
+                ..Probe::default()
+            },
+            player_turns: vec![(true, Some(false), false), (false, Some(true), true)],
+            entity_turns: vec![(true, Some(true), true)],
+        };
+        assert!(result.taken());
+        let line = force_on_log_line(&result);
+        assert!(line.contains("ctx=foot"));
+        assert!(line.contains("player[1(ans=0,on=0) 0(ans=1,on=1)]"));
+        assert!(line.contains("taken=1"));
+        assert!(probe_json(&result.after).contains(r#""context":"foot-radio""#));
     }
 
     #[test]

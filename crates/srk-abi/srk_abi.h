@@ -34,8 +34,10 @@ extern "C" {
 
 #define SRK_ABI_MAJOR 1u
 /* 1.1: the game table is the game's native surface only (native / native_hash),
- * behind the native permission. */
-#define SRK_ABI_MINOR 1u
+ * behind the native permission.
+ * 1.2: the host table appends the game UI radio slots (radio_station_add /
+ * radio_station_remove / radio_tile_set, behind the ui permission). */
+#define SRK_ABI_MINOR 2u
 
 /* The exported symbols a module DLL must provide. */
 #define SRK_QUERY_SYMBOL  "srk_module_query"
@@ -54,9 +56,10 @@ extern "C" {
 #define SRK_PERM_LOG    8u /* write lines to the log */
 #define SRK_PERM_SOUND  16u /* the phone's audio: open, control, state */
 #define SRK_PERM_NATIVE 32u /* any game native the loaded build has (srk_game_api_v1) */
+#define SRK_PERM_UI     64u /* the game's own UI: radio station list / wheel */
 #define SRK_PERM_ALL \
     (SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND | \
-     SRK_PERM_NATIVE)
+     SRK_PERM_NATIVE | SRK_PERM_UI)
 
 /* One native call: up to 32 argument slots, 4 return slots. */
 #define SRK_NATIVE_MAX_ARGS    32u
@@ -76,6 +79,12 @@ extern "C" {
 #define SRK_SOUND_TOGGLE 2u
 #define SRK_SOUND_STOP   3u
 #define SRK_SOUND_CLOSE  4u
+
+/* radio_* results. */
+#define SRK_UI_OK          0
+#define SRK_UI_REFUSED     1 /* the module did not declare the ui permission */
+#define SRK_UI_UNAVAILABLE 2 /* the host has no game UI bridge */
+#define SRK_UI_FAILED      3 /* the game UI side refused or failed the call */
 
 /* A UTF-8 string view (not NUL-terminated). */
 typedef struct srk_str {
@@ -98,7 +107,7 @@ typedef struct srk_module_info {
 } srk_module_info;
 
 /* The services Core gives a module (srk_module_create). Every function
- * checks the permission it needs. sizeof == 128. */
+ * checks the permission it needs. sizeof == 152. */
 typedef struct srk_host_api_v1 {
     uint32_t size;      /* sizeof(srk_host_api_v1) */
     uint32_t abi_major;
@@ -128,6 +137,13 @@ typedef struct srk_host_api_v1 {
                          const uint8_t *file, size_t file_len);
     int32_t (*sound_control)(void *ctx, uint32_t op);
     void (*sound_state)(void *ctx, int32_t *playing, double *position, double *duration);
+
+    /* ui permission: the game's radio station list and wheel. Returns
+     * SRK_UI_OK or a SRK_UI_* code; label is UTF-8, icon_key 0 for none. */
+    int32_t (*radio_station_add)(void *ctx, const uint8_t *label, size_t label_len,
+                                 uint64_t icon_key, uint32_t *out_id);
+    int32_t (*radio_station_remove)(void *ctx, uint32_t id);
+    int32_t (*radio_tile_set)(void *ctx, uint32_t id, uint64_t icon_key);
 } srk_host_api_v1;
 
 /* The game's native surface: the only thing Core gives a module that declares

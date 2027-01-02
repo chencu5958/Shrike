@@ -25,7 +25,9 @@ use std::ffi::c_void;
 pub const SRK_ABI_MAJOR: u32 = 1;
 /// 1.1: the game table ([`SrkGameApiV1`]) is the game's native surface only
 /// (`native` / `native_hash`), behind the `native` permission.
-pub const SRK_ABI_MINOR: u32 = 1;
+/// 1.2: the host table appends the game UI radio slots (`radio_station_add`
+/// / `radio_station_remove` / `radio_tile_set`, behind the `ui` permission).
+pub const SRK_ABI_MINOR: u32 = 2;
 
 /// The exported symbols a module DLL must provide.
 pub const QUERY_SYMBOL: &str = "srk_module_query";
@@ -46,9 +48,13 @@ pub const SRK_PERM_SOUND: u32 = 1 << 4;
 /// The game's native surface through [`SrkGameApiV1::native`] and
 /// [`SrkGameApiV1::native_hash`]: any native the loaded build's map has.
 pub const SRK_PERM_NATIVE: u32 = 1 << 5;
+/// The game's own UI: adding / removing stations in the game's radio station
+/// list and wheel through the host table's `radio_*` functions.
+pub const SRK_PERM_UI: u32 = 1 << 6;
 /// Every permission there is (what a manifest may grant).
 pub const SRK_PERM_ALL: u32 =
-    SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND | SRK_PERM_NATIVE;
+    SRK_PERM_SCREEN | SRK_PERM_INPUT | SRK_PERM_TICK | SRK_PERM_LOG | SRK_PERM_SOUND | SRK_PERM_NATIVE
+        | SRK_PERM_UI;
 
 /// The most argument slots one native call takes.
 pub const SRK_NATIVE_MAX_ARGS: u32 = 32;
@@ -76,6 +82,15 @@ pub const SRK_SOUND_RESUME: u32 = 1;
 pub const SRK_SOUND_TOGGLE: u32 = 2;
 pub const SRK_SOUND_STOP: u32 = 3;
 pub const SRK_SOUND_CLOSE: u32 = 4;
+
+/// The `radio_*` host function results.
+pub const SRK_UI_OK: i32 = 0;
+/// The module did not declare the `ui` permission (logged once).
+pub const SRK_UI_REFUSED: i32 = 1;
+/// The host has no game UI bridge (no game radio registration on this host).
+pub const SRK_UI_UNAVAILABLE: i32 = 2;
+/// The game UI side refused or failed the call.
+pub const SRK_UI_FAILED: i32 = 3;
 
 /// A UTF-8 string view (not NUL-terminated).
 #[repr(C)]
@@ -197,6 +212,27 @@ pub struct SrkHostApiV1 {
     pub sound_state: Option<
         extern "C" fn(ctx: *mut c_void, playing: *mut i32, position: *mut f64, duration: *mut f64),
     >,
+
+    /// Add a station to the game's own radio station list and wheel (needs
+    /// `ui`): `label` is UTF-8 (a station with the same label answers its
+    /// existing id), `icon_key` a host picture key for the wheel tile (0 for
+    /// none), `out_id` receives the station id. Returns [`SRK_UI_OK`] or a
+    /// `SRK_UI_*` code.
+    pub radio_station_add: Option<
+        extern "C" fn(
+            ctx: *mut c_void,
+            label: *const u8,
+            label_len: usize,
+            icon_key: u64,
+            out_id: *mut u32,
+        ) -> i32,
+    >,
+    /// Remove a station added with [`Self::radio_station_add`] (needs `ui`).
+    /// Returns [`SRK_UI_OK`] or a `SRK_UI_*` code.
+    pub radio_station_remove: Option<extern "C" fn(ctx: *mut c_void, id: u32) -> i32>,
+    /// Set the wheel tile picture of an added station (needs `ui`); 0 clears
+    /// it. Returns [`SRK_UI_OK`] or a `SRK_UI_*` code.
+    pub radio_tile_set: Option<extern "C" fn(ctx: *mut c_void, id: u32, icon_key: u64) -> i32>,
 }
 
 /// The game's native surface: the only thing Core gives a module that
@@ -490,6 +526,7 @@ mod tests {
             SRK_PERM_LOG,
             SRK_PERM_SOUND,
             SRK_PERM_NATIVE,
+            SRK_PERM_UI,
         ];
         for (i, a) in bits.iter().enumerate() {
             assert!(SRK_PERM_ALL & a == *a);

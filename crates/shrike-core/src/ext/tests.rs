@@ -273,6 +273,73 @@ fn http_fetch_resolves_with_the_response_on_a_later_tick() {
 }
 
 #[test]
+fn a_fetch_continuation_is_attributed_to_the_extension_that_made_the_request() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        let start = std::time::Instant::now();
+        let mut served = 0;
+        while served < 2 {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let body = "{}";
+                    let head = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                    served += 1;
+                }
+                Err(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let ext = new_test_runtime();
+    // "b" ticks first (load order) and has no allowlist; "a" made the request.
+    ext.load("b", "shrike.onTick(function () {});").unwrap();
+    ext.set_net_policy("a", vec!["127.0.0.1".to_string()]);
+    ext.load(
+        "a",
+        &format!(
+            r#"
+            shrike.http.fetch("http://127.0.0.1:{port}/one").then(function (r) {{
+              shrike.http.fetch("http://127.0.0.1:{port}/two").then(function (r2) {{ shrike.log("second " + r2.status); }});
+            }});
+            "#
+        ),
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..400 {
+        ext.tick(0.01);
+        logs.extend(ext.take_logs());
+        if logs.iter().any(|l| l.starts_with("second ")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = server.join();
+    let two = format!("ext a http: GET http://127.0.0.1:{port}/two");
+    assert!(logs.iter().any(|l| l.starts_with(&two)), "{logs:?}");
+    assert!(!logs.iter().any(|l| l.starts_with("ext b http: refused")), "{logs:?}");
+    assert!(logs.iter().any(|l| l == "second 200"), "{logs:?}");
+}
+
+#[test]
 fn load_error_is_reported_not_thrown() {
     let ext = new_test_runtime();
     let err = ext.load("bad", "this is not js !!").unwrap_err();

@@ -174,6 +174,12 @@ impl<H: Host> Engine<H> {
         self.open_url = Some(std::sync::Arc::new(opener));
     }
 
+    /// Set the loudness target of Shrike's own audio mixer (called from
+    /// `shrike.ini` before extensions open tracks).
+    pub fn set_audio_loudness(&self, cfg: crate::audio::LoudnessConfig) {
+        self.phone.mixer.set_config(cfg);
+    }
+
     /// The owner's `shrike.ini`. The host names it when the extensions live
     /// outside the VISE package (`root =` in that ini) and the ini stayed
     /// with the package. Without it Core looks next to the extensions.

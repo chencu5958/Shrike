@@ -91,7 +91,7 @@ var shrike = (function () {
       var st = raw ? JSON.parse(raw) : null;
       if (!st) {
         httpPending.splice(i, 1);
-        p.reject(httpError("the request is gone", 0));
+        settle(p, function () { p.reject(httpError("the request is gone", 0)); });
         continue;
       }
       if (st.state === "pending") {
@@ -106,18 +106,38 @@ var shrike = (function () {
       if (st.state === "done") body = __shrike_http_text(p.id);
       __shrike_http_release(p.id);
       if (st.state === "done") {
-        p.resolve({
-          ok: !!st.ok,
-          status: st.status,
-          size: st.size,
-          type: st.type || "",
-          path: st.path || null,
-          text: function () { return body; },
-          json: function () { return JSON.parse(body); }
+        settle(p, function () {
+          p.resolve({
+            ok: !!st.ok,
+            status: st.status,
+            size: st.size,
+            type: st.type || "",
+            path: st.path || null,
+            text: function () { return body; },
+            json: function () { return JSON.parse(body); }
+          });
         });
       } else {
-        p.reject(httpError(st.error || ("HTTP " + st.status), st.status));
+        settle(p, function () { p.reject(httpError(st.error || ("HTTP " + st.status), st.status)); });
       }
+    }
+  }
+
+  // Settle one request with its own extension current, so the promise
+  // continuations it queues (`shrike.http.fetch` inside `.then`, usually) are
+  // attributed to the extension that made the request, not to whichever
+  // extension happens to be ticking when the job queue is drained.
+  function settle(p, run) {
+    var owner = p.ext || cur;
+    var prev = cur;
+    cur = owner;
+    __shrike_ext_begin(owner);
+    try {
+      run();
+      __shrike_jobs();
+    } finally {
+      __shrike_ext_end();
+      cur = prev;
     }
   }
 
@@ -338,7 +358,22 @@ var shrike = (function () {
           toggle: function () { __shrike_phone_audio_control(ext, sid, "toggle", 0); },
           seek: function (seconds) { __shrike_phone_audio_control(ext, sid, "seek", Number(seconds) || 0); },
           stop: function () { __shrike_phone_audio_control(ext, sid, "stop", 0); },
-          close: function () { __shrike_phone_audio_control(ext, sid, "close", 0); }
+          close: function () { __shrike_phone_audio_control(ext, sid, "close", 0); },
+          // Route this track into the game's own radio (the wave player
+          // hook) instead of the default output device: the game then plays
+          // it with the radio's own volume/spatial mix. `false` restores the
+          // device output. `title` / `artist` are what the radio wheel's
+          // song and artist lines should read while it plays.
+          // Returns { ok, radio, error?, status? }.
+          radio: function (on, title, artist) {
+            var t = __shrike_phone_audio_radio(ext, sid, on ? 1 : 0, title || "", artist || "");
+            return t ? JSON.parse(t) : null;
+          },
+          // Current radio-injection status without changing anything.
+          radioStatus: function () {
+            var t = __shrike_phone_audio_radio(ext, sid, 2);
+            return t ? JSON.parse(t) : null;
+          }
         };
       },
       // Register an app: a tile `label` on the phone home grid plus `draw(w, h, taps)`,
@@ -412,6 +447,7 @@ var shrike = (function () {
         return new Promise(function (resolve, reject) {
           httpPending.push({
             id: id,
+            ext: cur,
             resolve: resolve,
             reject: reject,
             onProgress: typeof o.onProgress === "function" ? o.onProgress : null

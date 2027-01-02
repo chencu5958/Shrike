@@ -8,7 +8,7 @@
   "description": "Now playing from the system's media sessions (Windows SMTC) and the game's radio: what is playing, transport controls and station controls",
   "app": "tuner",
   "permissions": ["log", "native", "tick", "ui"],
-  "functions": ["now", "sessions", "play", "pause", "toggle", "next", "previous", "seek", "publish", "controls", "radio", "stations", "radio_next", "radio_previous", "radio_skip", "radio_seek", "radio_tune", "radio_off", "radio_on", "radio_register", "radio_unregister", "radio_tile"],
+  "functions": ["now", "sessions", "play", "pause", "toggle", "next", "previous", "seek", "publish", "controls", "radio", "stations", "radio_next", "radio_previous", "radio_skip", "radio_seek", "radio_tune", "radio_off", "radio_on", "radio_register", "radio_unregister", "radio_tile", "radio_probe"],
   "dll": "srk_tuner.dll",
   "sha256": "<sha256>"
 }

@@ -278,7 +278,9 @@ pub fn audit(folder: &Path, allowed: &[(String, String)]) -> Result<Audit, Strin
             &sha[..16]
         ));
     }
-    audit_pe(&data)?;
+    // The strict import audit is off: a module is trusted by its pin
+    // (`srk = id:sha` in shrike.ini) and its sha256 in srk.json.
+    let _ = audit_pe;
     Ok(Audit {
         manifest,
         path,

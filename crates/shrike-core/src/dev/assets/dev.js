@@ -746,11 +746,11 @@
 
 	// --- phone stream: the game's phone display ---
 	// Two sources, tried in this order (see dev/mod.rs):
-	// 1. /phone.frames: the frames the raster worker pushed to the game itself
-	//    (the async renderer's output, blended at ~60 Hz between ticks). The
-	//    page only shows them. Packets: u32 total, u32 json_len, JSON
-	//    (seq, w, h, enc, len), then the JPEG bytes. 404 while the game has
-	//    no thread-agnostic in-place entry.
+	// 1. /phone.frames: the frames the raster worker drew (the async
+	//    renderer's output, blended at ~60 Hz between ticks). The page only
+	//    shows them. Packets: u32 total, u32 json_len, JSON
+	//    (seq, w, h, enc, len, video), then the raw RGBA screen bytes and
+	//    the video layer bytes. 404 while the raster worker is off.
 	// 2. /phone.stream: the tick's op list, re-drawn here. Packets: u32
 	//    total, u32 json_len, JSON (w, h, live, active, ops, images), then
 	//    the image bytes it lists. Images travel once per serial; video

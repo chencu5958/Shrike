@@ -1106,6 +1106,47 @@ pub(super) fn install(
         )?;
     }
     {
+        let phone = phone.clone();
+        globals.set(
+            "__shrike_phone_audio_radio",
+            Function::new(
+                ctx.clone(),
+                move |ext: String,
+                      id: String,
+                      on: f64,
+                      title: Option<String>,
+                      artist: Option<String>|
+                 -> String {
+                    let Some(audio) = phone.track(&ext) else {
+                        return "{\"ok\":false,\"error\":\"no audio track\"}".to_string();
+                    };
+                    if audio.id() != id {
+                        return "{\"ok\":false,\"error\":\"not the open track\"}".to_string();
+                    }
+                    if (1.5..2.5).contains(&on) {
+                        // Status only (2): no route change.
+                        return format!(
+                            "{{\"ok\":true,\"radio\":{},\"status\":{}}}",
+                            audio.radio_routed(),
+                            crate::media::radio_inject::status_json()
+                        );
+                    }
+                    crate::media::radio_inject::set_now_playing_text(
+                        title.as_deref().unwrap_or("").trim(),
+                        artist.as_deref().unwrap_or("").trim(),
+                    );
+                    match audio.set_radio_route(on != 0.0) {
+                        Ok(active) => format!(
+                            "{{\"ok\":true,\"radio\":{active},\"status\":{}}}",
+                            crate::media::radio_inject::status_json()
+                        ),
+                        Err(e) => format!("{{\"ok\":false,\"error\":{e:?}}}"),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
         let ui = ui.clone();
         let phone = phone.clone();
         let shared = shared.clone();

@@ -57,6 +57,25 @@ pub trait GameOps {
         let _ = name;
         None
     }
+
+    /// Add a station to the game's own radio station list and wheel; the
+    /// station's id when the host's game UI took it, `None` otherwise.
+    fn radio_station_add(&mut self, label: &str, icon_key: u64) -> Option<u32> {
+        let _ = (label, icon_key);
+        None
+    }
+
+    /// Remove a station added with [`Self::radio_station_add`].
+    fn radio_station_remove(&mut self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Set the wheel tile picture of an added station (0 clears it).
+    fn radio_tile_set(&mut self, id: u32, icon_key: u64) -> bool {
+        let _ = (id, icon_key);
+        false
+    }
 }
 
 /// The [`GameOps`] a host provides, over the [`Host`] trait.
@@ -80,6 +99,18 @@ impl<H: Host> GameOps for HostGame<'_, H> {
 
     fn native_hash(&mut self, name: &str) -> Option<u64> {
         Host::native_hash(self.0, name)
+    }
+
+    fn radio_station_add(&mut self, label: &str, icon_key: u64) -> Option<u32> {
+        Host::radio_station_add(self.0, label, icon_key)
+    }
+
+    fn radio_station_remove(&mut self, id: u32) -> bool {
+        Host::radio_station_remove(self.0, id)
+    }
+
+    fn radio_tile_set(&mut self, id: u32, icon_key: u64) -> bool {
+        Host::radio_tile_set(self.0, id, icon_key)
     }
 }
 
@@ -247,6 +278,27 @@ pub trait Host {
         false
     }
 
+    /// Add a station to the game's own radio station list and wheel (`label`
+    /// is its display name; a station with the same label answers its
+    /// existing id); `icon_key` is a host picture key for the wheel tile, 0
+    /// for none. `None` when the host has no game UI radio bridge or the
+    /// call failed.
+    fn radio_station_add(&mut self, label: &str, icon_key: u64) -> Option<u32> {
+        let _ = (label, icon_key);
+        None
+    }
+
+    /// Remove a station added with [`Self::radio_station_add`].
+    fn radio_station_remove(&mut self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Set the wheel tile picture of an added station (0 clears it).
+    fn radio_tile_set(&mut self, id: u32, icon_key: u64) -> bool {
+        let _ = (id, icon_key);
+        false
+    }
 }
 
 #[cfg(test)]

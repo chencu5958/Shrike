@@ -3,6 +3,7 @@
 //! Nothing here knows about a host or the engine.
 
 pub mod audio;
+pub mod radio_inject;
 pub mod logo;
 pub mod picture;
 pub mod video;

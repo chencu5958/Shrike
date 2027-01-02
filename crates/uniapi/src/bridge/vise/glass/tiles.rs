@@ -21,6 +21,8 @@ struct TileEntry {
     label: String,
     /// The RGBA8 icon the extension supplied (`None`: the generated one).
     icon: Option<shrike_core::phone::TileIcon>,
+    /// The host picture key of the uploaded icon, once the tile was added.
+    icon_key: Option<u64>,
     id: Option<u32>,
     retry_at: f64,
     /// Launches seen but not yet taken by the caller.
@@ -52,6 +54,7 @@ impl Tiles {
             name: name.to_string(),
             label: label.to_string(),
             icon,
+            icon_key: None,
             id: None,
             retry_at: 0.0,
             taps: 0,
@@ -100,6 +103,7 @@ impl Tiles {
                         }
                     },
                 };
+                self.entries[i].icon_key = Some(key);
                 ui.phone_app_add(&self.entries[i].name, &self.entries[i].label, key)
             });
             match added {
@@ -157,5 +161,23 @@ impl Tiles {
             .iter()
             .filter_map(|e| e.id.map(|id| (e.name.clone(), id)))
             .collect()
+    }
+
+    /// The uploaded host picture key of the tile `name`, when it has one.
+    pub fn picture_for_name(&self, name: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.name == name)
+            .and_then(|e| e.icon_key)
+    }
+
+    /// The uploaded host picture key of the tile with the display `label`.
+    /// A radio station registered under the same label (e.g. "Shrike Music")
+    /// then shares the app's own icon on the wheel.
+    pub fn picture_for_label(&self, label: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.label.eq_ignore_ascii_case(label))
+            .and_then(|e| e.icon_key)
     }
 }

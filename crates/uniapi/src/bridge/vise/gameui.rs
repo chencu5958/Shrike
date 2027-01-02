@@ -169,6 +169,54 @@ impl GameUi {
         }
     }
 
+    /// Add a station to the game's radio station list and wheel; returns its
+    /// station id. A station with the same label answers its existing id.
+    /// `picture_key` is a picture key (0 for no tile). `None` on an older
+    /// host (the slot reads as `None`) or when the host refused the call.
+    pub fn radio_station_add(&self, label: &str, picture_key: u64) -> Option<u32> {
+        let f = self.table.radio_station_add?;
+        let clabel = CString::new(label).ok()?;
+        let mut id: u32 = 0;
+        let status = unsafe { f(self.ctx, clabel.as_ptr(), picture_key, &mut id) };
+        if status == 0 && id != 0 { Some(id) } else { None }
+    }
+
+    /// Remove a station added with [`Self::radio_station_add`].
+    pub fn radio_station_remove(&self, id: u32) -> bool {
+        let Some(f) = self.table.radio_station_remove else {
+            return false;
+        };
+        unsafe { f(self.ctx, id) == 0 }
+    }
+
+    /// Set the wheel tile picture of an added station (0 clears it).
+    pub fn radio_tile_set(&self, id: u32, picture_key: u64) -> bool {
+        let Some(f) = self.table.radio_tile_set else {
+            return false;
+        };
+        unsafe { f(self.ctx, id, picture_key) == 0 }
+    }
+
+    /// A text-hook key serving `text` (1..255 bytes, no control characters),
+    /// answered by VISE's text lookup hook. Equal text shares one key; each
+    /// call takes a reference (release with [`Self::text_key_release`]).
+    pub fn text_key(&self, text: &str) -> Option<u32> {
+        let f = self.table.text_key?;
+        let ctext = CString::new(text).ok()?;
+        let mut hash: u32 = 0;
+        let status = unsafe { f(self.ctx, ctext.as_ptr(), &mut hash) };
+        (status == 0 && hash != 0).then_some(hash)
+    }
+
+    /// Drop one reference taken by [`Self::text_key`].
+    pub fn text_key_release(&self, hash: u32) {
+        if let Some(f) = self.table.text_key_release {
+            unsafe {
+                let _ = f(self.ctx, hash);
+            }
+        }
+    }
+
     /// VISE's own script-sprite counter for this game frame (ABI 1.11).
     /// `None` on an older host (the slot is past the end of its table).
     pub fn sprite_budget(&self) -> Option<SpriteBudget> {

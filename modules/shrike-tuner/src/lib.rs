@@ -50,6 +50,7 @@ static FUNCTION_NAMES: Names = Names([
     SrkStr::from_str(FUNCTIONS[19]),
     SrkStr::from_str(FUNCTIONS[20]),
     SrkStr::from_str(FUNCTIONS[21]),
+    SrkStr::from_str(FUNCTIONS[22]),
 ]);
 
 /// Set when a call panicked once: one line to stderr, not one per tick.

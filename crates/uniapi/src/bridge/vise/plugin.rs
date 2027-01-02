@@ -469,6 +469,9 @@ impl VisePlugin for ShrikePlugin {
             );
         }
         self.engine.tick(dt);
+        // Keep the custom radio stations' sound ids fresh for the radio
+        // injection hook (the game assigns one the first time one plays).
+        shrike_core::media::radio_inject::refresh_stations();
 
         // Host adapter work after the tick, timed and reported to Core's
         // telemetry (`frame.<phase>` spans on the tick's clock, see
@@ -655,6 +658,42 @@ impl VisePlugin for ShrikePlugin {
     }
 }
 
+/// Audio loudness settings from `shrike.ini`:
+/// `audio.target_lufs` (default -14), `audio.gain_db` (default 0),
+/// `audio.normalize = off` to play at unity gain.
+fn audio_loudness_from_ini(path: &std::path::Path) -> shrike_core::audio::LoudnessConfig {
+    let mut cfg = shrike_core::audio::LoudnessConfig::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return cfg;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let value = value.split('#').next().unwrap_or("").trim();
+        match key {
+            "audio.target_lufs" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    cfg.target_lufs = v.clamp(-30.0, -6.0);
+                }
+            }
+            "audio.gain_db" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    cfg.gain_db = v.clamp(-12.0, 12.0);
+                }
+            }
+            "audio.normalize" => {
+                cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no");
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
 /// The CJK fallback font shipped in the package asset tier
 /// (`textures/media/fonts/`). Prefers the canonical `HarmonyOS_Sans_SC.ttf`;
 /// otherwise takes the first `.ttf`/`.otf` by name, so a renamed subset
@@ -677,6 +716,26 @@ fn cjk_font_in(dir: &std::path::Path) -> Option<PathBuf> {
         .collect();
     names.sort();
     names.into_iter().next()
+}
+
+#[test]
+fn audio_loudness_settings_come_from_the_ini() {
+    let dir = std::env::temp_dir().join(format!("shrike-audio-ini-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shrike.ini");
+    std::fs::write(
+        &path,
+        "# comment\naudio.target_lufs = -14.5 # game radio\naudio.gain_db = -2\nsrk = tuner:abc\n",
+    )
+    .unwrap();
+    let cfg = audio_loudness_from_ini(&path);
+    assert_eq!(cfg.target_lufs, -14.5);
+    assert_eq!(cfg.gain_db, -2.0);
+    assert!(cfg.enabled);
+    std::fs::write(&path, "audio.normalize = off\n").unwrap();
+    let cfg = audio_loudness_from_ini(&path);
+    assert!(!cfg.enabled);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -718,6 +777,17 @@ pub fn create(host: ViseHost) -> ShrikePlugin {
     // package while the extensions, modules and media live in another folder.
     if let Some(layout) = paths::layout() {
         engine.set_ini_path(&layout.ini);
+        let loudness = audio_loudness_from_ini(&layout.ini);
+        engine.set_audio_loudness(loudness);
+        engine.host().log(
+            VISE_LOG_INFO,
+            &format!(
+                "audio loudness: target {} LUFS, gain {:+} dB, normalize {}",
+                loudness.target_lufs,
+                loudness.gain_db,
+                if loudness.enabled { "on" } else { "off" }
+            ),
+        );
     }
     if let Some(dir) = paths::extensions_dir() {
         // The embedded face carries ASCII only; the CJK glyphs come from a

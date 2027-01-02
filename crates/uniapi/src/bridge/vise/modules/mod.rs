@@ -45,6 +45,9 @@ pub const TABLE: &[Entry] = &[
     Entry { table: "gameui", vise: "phone_app_add", uniapi: "GameUi::phone_app_add" },
     Entry { table: "gameui", vise: "phone_app_poll", uniapi: "GameUi::phone_app_poll" },
     Entry { table: "gameui", vise: "picture_rgba", uniapi: "GameUi::picture_rgba" },
+    Entry { table: "gameui", vise: "radio_station_add", uniapi: "GameUi::radio_station_add" },
+    Entry { table: "gameui", vise: "radio_station_remove", uniapi: "GameUi::radio_station_remove" },
+    Entry { table: "gameui", vise: "radio_tile_set", uniapi: "GameUi::radio_tile_set" },
     // --- vise_core.dll exports ---
     Entry { table: "core", vise: "vise_core_get_gameui_api", uniapi: "GameUi::acquire" },
 ];

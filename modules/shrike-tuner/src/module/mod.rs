@@ -39,7 +39,7 @@ pub const ID: &str = "tuner";
 /// (while this app's screen is up); the app is the one that shows it.
 pub const APP: &str = "tuner";
 /// The functions exposed under `shrike.srk["tuner"]`.
-pub const FUNCTIONS: [&str; 22] = [
+pub const FUNCTIONS: [&str; 23] = [
     "now",
     "sessions",
     "play",
@@ -62,6 +62,7 @@ pub const FUNCTIONS: [&str; 22] = [
     "radio_register",
     "radio_unregister",
     "radio_tile",
+    "radio_probe",
 ];
 /// The permissions the module declares (`srk_abi::SRK_PERM_*`); `srk.json`
 /// must say the same or Core refuses to load it. `native` for the game's
@@ -94,6 +95,10 @@ pub struct Tuner {
     /// own tick).
     radio_last_poll: Option<Instant>,
     radio_last_publish: Option<Instant>,
+    /// When the script thread last logged the read-only radio probe.
+    probe_last_log: Option<Instant>,
+    /// The last probe line logged, so only context changes write to the log.
+    probe_signature: Option<String>,
     /// Ticks Core drove while the app's screen was up.
     ticks: u64,
 }
@@ -173,6 +178,8 @@ impl Tuner {
             radio_published: None,
             radio_last_poll: None,
             radio_last_publish: None,
+            probe_last_log: None,
+            probe_signature: None,
             ticks: 0,
         };
         tuner.log(&format!(
@@ -268,6 +275,10 @@ impl Tuner {
                 Some(radio) => radio::stations_json(&radio.stations()),
                 None => error("stations: the module has no game native bridge"),
             },
+            "radio_probe" => match &self.game {
+                Some(radio) => radio::probe_json(&radio.probe()),
+                None => error("radio_probe: the module has no game native bridge"),
+            },
             "radio_next" => self.radio_action(|radio| radio.next()),
             "radio_previous" => self.radio_action(|radio| radio.previous()),
             "radio_skip" => self.radio_action(|radio| radio.skip()),
@@ -279,12 +290,18 @@ impl Tuner {
             },
             "radio_tune" => match list.first().and_then(Json::as_f64) {
                 Some(hash) if hash >= 0.0 && hash <= f64::from(u32::MAX) => {
-                    self.radio_action(|radio| radio.tune(hash as u32))
+                    let hash = hash as u32;
+                    if radio::is_display_only(hash) {
+                        return error("radio_tune: this station shares one FM slot and is display-only");
+                    }
+                    self.radio_action(|radio| radio.tune(hash))
                 }
                 _ => error("radio_tune: the first argument must be a station hash (u32)"),
             },
             "radio_off" => self.radio_action(|radio| radio.off()),
-            "radio_on" => self.radio_action(|radio| radio.on()),
+            // "开启电台" is also the FM force-on experiment: try the player
+            // native with both BOOL meanings and log every answer + probe.
+            "radio_on" => self.radio_force_on(),
             // The game's own radio station list / wheel (the host's game UI
             // table; needs the `ui` permission).
             "radio_register" => {
@@ -350,16 +367,33 @@ impl Tuner {
             return error("radio: the module has no game native bridge");
         };
         let taken = action(radio);
-        if taken {
-            // The action may have changed the station: refresh and publish.
-            let state = self.poll_radio();
-            self.radio_state = Some(state.clone());
-            self.radio_last_poll = Some(Instant::now());
-            self.radio_consider(state);
-        }
+        // Always re-read: a refused action still needs the UI to show the
+        // game's actual state instead of the reading from before the press.
+        let state = self.poll_radio();
+        self.radio_state = Some(state.clone());
+        self.radio_last_poll = Some(Instant::now());
+        self.radio_consider(state);
         json::stringify(&object(vec![
             ("ok", flag(true)),
             ("taken", flag(taken)),
+        ]))
+    }
+
+    /// The FM force-on experiment on the script thread: log the native answers
+    /// and the before/after probes, then refresh and publish the radio state.
+    fn radio_force_on(&mut self) -> String {
+        let Some(radio) = self.game.as_ref() else {
+            return error("radio: the module has no game native bridge");
+        };
+        let result = radio.force_on();
+        self.log(&radio::force_on_log_line(&result));
+        let state = self.poll_radio();
+        self.radio_state = Some(state.clone());
+        self.radio_last_poll = Some(Instant::now());
+        self.radio_consider(state);
+        json::stringify(&object(vec![
+            ("ok", flag(true)),
+            ("taken", flag(result.taken())),
         ]))
     }
 
@@ -440,6 +474,23 @@ impl Tuner {
         self.radio_state = Some(state.clone());
         self.radio_last_poll = Some(Instant::now());
         self.radio_consider(state);
+
+        // Read-only probe: log only when the context/answers change so a
+        // session in the car, on foot without a headset and on foot with one
+        // leaves three distinct lines in vise.log.
+        let probe_due = self
+            .probe_last_log
+            .is_none_or(|t| t.elapsed().as_secs_f64() >= 0.5);
+        if probe_due
+            && let Some(radio) = &self.game
+        {
+            self.probe_last_log = Some(Instant::now());
+            let line = radio::probe_log_line(&radio.probe());
+            if self.probe_signature.as_deref() != Some(line.as_str()) {
+                self.probe_signature = Some(line.clone());
+                self.log(&line);
+            }
+        }
     }
 
     /// The publish decision shared by the tick and the `radio` call path: a
