@@ -36,6 +36,20 @@ static FUNCTION_NAMES: Names = Names([
     SrkStr::from_str(FUNCTIONS[5]),
     SrkStr::from_str(FUNCTIONS[6]),
     SrkStr::from_str(FUNCTIONS[7]),
+    SrkStr::from_str(FUNCTIONS[8]),
+    SrkStr::from_str(FUNCTIONS[9]),
+    SrkStr::from_str(FUNCTIONS[10]),
+    SrkStr::from_str(FUNCTIONS[11]),
+    SrkStr::from_str(FUNCTIONS[12]),
+    SrkStr::from_str(FUNCTIONS[13]),
+    SrkStr::from_str(FUNCTIONS[14]),
+    SrkStr::from_str(FUNCTIONS[15]),
+    SrkStr::from_str(FUNCTIONS[16]),
+    SrkStr::from_str(FUNCTIONS[17]),
+    SrkStr::from_str(FUNCTIONS[18]),
+    SrkStr::from_str(FUNCTIONS[19]),
+    SrkStr::from_str(FUNCTIONS[20]),
+    SrkStr::from_str(FUNCTIONS[21]),
 ]);
 
 /// Set when a call panicked once: one line to stderr, not one per tick.
@@ -64,6 +78,9 @@ fn str_at<'a>(data: *const u8, len: usize) -> Option<&'a str> {
 
 /// `int srk_module_query(srk_module_info* out)`: what the module is. The
 /// manifest `srk.json` must say exactly the same.
+// C ABI boundary: `out` is null-checked before the deref, so the clippy lint
+// is a false positive.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn srk_module_query(out: *mut SrkModuleInfo) -> i32 {
     if out.is_null() {
@@ -86,16 +103,70 @@ pub extern "C" fn srk_module_query(out: *mut SrkModuleInfo) -> i32 {
 
 /// `srk_module_v1* srk_module_create(const srk_host_api_v1* host)`: one
 /// instance, or null when the host is not something this module understands.
+/// Without the game table the radio functions answer an error.
+// C ABI boundary: `host` is null-checked before the deref, so the clippy lint
+// is a false positive.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn srk_module_create(host: *const SrkHostApiV1) -> *mut SrkModuleV1 {
-    if host.is_null() {
-        return std::ptr::null_mut();
+    create(host, std::ptr::null())
+}
+
+/// `srk_module_v1* srk_module_create2(const srk_host_api_v1* host, const srk_game_api_v1* game)`:
+/// the same, plus the game table the radio functions read.
+// C ABI boundary: `host` is null-checked before the deref, so the clippy lint
+// is a false positive.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn srk_module_create2(
+    host: *const SrkHostApiV1,
+    game: *const SrkGameApiV1,
+) -> *mut SrkModuleV1 {
+    create(host, game)
+}
+
+/// The smallest host table this module can work with: the general services
+/// through `active_app` (the sound and game UI slots are optional: a host
+/// that does not carry them reads as `None`).
+const MIN_HOST_SIZE: usize =
+    std::mem::offset_of!(SrkHostApiV1, active_app) + std::mem::size_of::<usize>();
+
+/// A validated copy of the host table: the prefix the host filled (its
+/// `size`), zeroed beyond it, so a slot an older host does not have reads as
+/// `None` instead of running past its table.
+// C ABI boundary: `api` is null-checked before the deref, so the clippy lint
+// is a false positive.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+fn copy_host(api: *const SrkHostApiV1) -> Option<SrkHostApiV1> {
+    if api.is_null() {
+        return None;
     }
-    let host = unsafe { *host };
-    if host.size < std::mem::size_of::<SrkHostApiV1>() as u32 || host.abi_major != SRK_ABI_MAJOR {
-        return std::ptr::null_mut();
+    let size = unsafe { (*api).size } as usize;
+    if size < MIN_HOST_SIZE {
+        return None;
     }
-    let instance = Box::into_raw(Box::new(Tuner::new(host)));
+    // SAFETY: plain data (integers, raw pointers, `Option<fn>`).
+    let mut table: SrkHostApiV1 = unsafe { std::mem::zeroed() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            api as *const u8,
+            &mut table as *mut SrkHostApiV1 as *mut u8,
+            size.min(std::mem::size_of::<SrkHostApiV1>()),
+        );
+    }
+    if table.abi_major != SRK_ABI_MAJOR {
+        return None;
+    }
+    Some(table)
+}
+
+/// The checks both creates share; `game` may be null (no native bridge).
+fn create(host: *const SrkHostApiV1, game: *const SrkGameApiV1) -> *mut SrkModuleV1 {
+    let Some(host) = copy_host(host) else {
+        return std::ptr::null_mut();
+    };
+    let game = module::radio::Radio::new(game);
+    let instance = Box::into_raw(Box::new(Tuner::new(host, game)));
     let api = SrkModuleV1 {
         size: std::mem::size_of::<SrkModuleV1>() as u32,
         abi_major: SRK_ABI_MAJOR,
@@ -136,10 +207,11 @@ extern "C" fn tuner_tick(instance: *mut c_void, dt: f64) {
     if instance.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         let tuner = unsafe { &mut *(instance as *mut Tuner) };
         tuner.tick(dt);
-    }));
+    }))
+    .unwrap_or_else(|payload| note_panic("tick", Some(&*payload)));
 }
 
 extern "C" fn tuner_destroy(instance: *mut c_void) {

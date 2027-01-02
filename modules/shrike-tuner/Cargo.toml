@@ -7,12 +7,16 @@ authors.workspace = true
 description = "Tuner SRK module: the system's now-playing media session (Windows SMTC) inside the phone — what is playing, and play / pause / next / previous / seek"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "shrike_media"
+path = "src/bin/shrike_media.rs"
 
 [dependencies]
 shrike-common = { path = "../../crates/shrike-common" }
 srk-abi = { path = "../../crates/srk-abi" }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Media_Control", "Foundation", "Storage_Streams", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows = { version = "0.62", features = ["Media_Control", "Foundation", "Storage_Streams", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 windows-future = "0.3"
